@@ -1,0 +1,24 @@
+# Z# project workflow
+
+## Roles
+
+- The user provides feature ideas, bug reports, and language design decisions.
+- Codex implements the requested changes in this workspace, verifies them, and handles publishing when the user says the version is ready.
+- When a request leaves routine implementation details open, use the repository's conventions and make a reasonable choice. Ask the user when competing interpretations would change how Z# behaves for its users.
+
+## Development
+
+1. Check the workspace and existing changes. Read the relevant project docs, code, and tests before editing.
+2. Implement the requested behavior through the normal entry points. Preserve existing behavior outside the requested change and keep the user's existing edits.
+3. Run the relevant build and tests. If the change affects Z# syntax, APIs, or behavior, also try a small Z# program that uses it and update the relevant docs or examples.
+4. Summarize what changed, which checks passed, and anything that still needs attention.
+
+### CMake
+
+Configure with `cmake -S . -B build`, build with `cmake --build build`, and test with `ctest --test-dir build --output-on-failure`. For a multi-config generator, pass the chosen configuration to the build with `--config` and to CTest with `-C`. Use a fresh build directory if an existing CMake cache records an older workspace path.
+
+## Publishing
+
+- Wait until the user says it is time to release the version. The user will provide the publishing steps.
+- Follow those steps and verify that the expected version and artifacts appear at the release destination. Report the release link and version when available.
+- If an essential release detail is missing, ask for that detail before publishing.

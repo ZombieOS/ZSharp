@@ -676,6 +676,34 @@ expect_success("developer experience syntax" "${PROJECT_ROOT}"
                check tests/DeveloperExperience.zsharp)
 expect_success("custom JSON schema syntax" "${PROJECT_ROOT}"
                check tests/JsonSchema.zsharp)
+set(nested_json_dir "${CMAKE_CURRENT_BINARY_DIR}/nested-json-project")
+file(COPY "${PROJECT_ROOT}/tests/nested-json/" DESTINATION "${nested_json_dir}")
+expect_success("compile nested JSON schemas" "${nested_json_dir}"
+               compile Main.zsharp -o Main.zbc)
+foreach(mode run run-bytecode)
+    if(mode STREQUAL "run")
+        set(nested_json_input Main.zsharp)
+    else()
+        set(nested_json_input Main.zbc)
+    endif()
+    execute_process(
+        COMMAND "${ZSHARP_BIN}" ${mode} ${nested_json_input}
+        WORKING_DIRECTORY "${nested_json_dir}"
+        RESULT_VARIABLE nested_json_result
+        OUTPUT_VARIABLE nested_json_output
+        ERROR_VARIABLE nested_json_error)
+    string(STRIP "${nested_json_output}" nested_json_output)
+    string(REGEX REPLACE "\r\n" "\n" nested_json_output "${nested_json_output}")
+    if(NOT nested_json_result EQUAL 0 OR
+       NOT nested_json_output STREQUAL "localhost\ndead\n4d\n900719925474099312345\n900719925474099398765\n0\n25566\nfrom text\n42\n12/40\n7/20")
+        message(FATAL_ERROR "Nested JSON ${mode} failed: ${nested_json_output}\n${nested_json_error}")
+    endif()
+endforeach()
+file(READ "${nested_json_dir}/status.json" nested_json_content)
+string(REPLACE "\"4d\"" "4" nested_json_content "${nested_json_content}")
+file(WRITE "${nested_json_dir}/status.json" "${nested_json_content}")
+expect_failure("mixed types in nested JSON text array" "schema"
+               "${nested_json_dir}" run Main.zsharp)
 expect_failure("new syntax requires declared project version"
                "requires ZSharp: [1.0.2.3]: or newer"
                "${PROJECT_ROOT}"

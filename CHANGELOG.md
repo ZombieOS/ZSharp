@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.0.0 - 2026-12-01
+
+- Add nested objects and typed `text()` and `number()` arrays to JSON schemas
+  in bZVM, ZVM, and dZVM. Parse JSON already in memory with `JSON.parse`
+  or pass JSON object text to `JSON.load` in an expression.
+- Initialize room text fields from JSON expressions before `Start`, including
+  chained reads and text concatenation.
+
+## 1.4.1.2 - 2026-11-17
+
+- Reuse verified files in extracted source packages. Faster CRC checks reduce
+  overhead and the loader repairs only the files that are missing or changed.
+- Let users pin Z# app launchers from the Linux desktop menu. Pass the launcher
+  identity and icon to hosted language integrations so their windows match the
+  app's taskbar entry.
+
 ## 1.4.1.1 - 2026-11-16
 
 - Add an installable standalone Python package with `from zsharp import call`

@@ -339,6 +339,29 @@ static char *browser_event(const char *id,const char *event) {
     if(result) {if(!strcmp(event,"clicked"))snprintf(result,n,"%s",id);else snprintf(result,n,"%s|%s",id,event);}return result;
 }
 
+static int parse_value_postfix(Parser *parser, ZSharpFunction *function) {
+    for (;;) {
+        if (match_type(parser, ZTOKEN_LEFT_BRACKET)) {
+            if (!parse_expression(parser, function) ||
+                !consume_type(parser, ZTOKEN_RIGHT_BRACKET,
+                              "']' after the index") ||
+                emit(parser, function, ZOP_GET_INDEX) == NULL) return 0;
+        } else if (match_type(parser, ZTOKEN_DOT)) {
+            char *member = consume_name(parser, "a member name after '.'");
+            ZSharpInstruction *instruction;
+            if (member == NULL) return 0;
+            instruction = emit(parser, function, ZOP_GET_MEMBER);
+            if (instruction == NULL) {
+                free(member);
+                return 0;
+            }
+            instruction->operand = member;
+        } else {
+            return 1;
+        }
+    }
+}
+
 static int parse_primary(Parser *parser, ZSharpFunction *function) {
     ZSharpToken token = parser->current;
     ZSharpInstruction *instruction;
@@ -370,7 +393,8 @@ static int parse_primary(Parser *parser, ZSharpFunction *function) {
     if (match_type(parser, ZTOKEN_LEFT_PAREN)) {
         if (!parse_expression(parser, function)) return 0;
         return consume_type(parser, ZTOKEN_RIGHT_PAREN,
-                            "')' after the expression");
+                            "')' after the expression") &&
+               parse_value_postfix(parser, function);
     }
     if (zsharp_token_equals(&token, "alive") ||
         zsharp_token_equals(&token, "dead")) {
@@ -386,7 +410,7 @@ static int parse_primary(Parser *parser, ZSharpFunction *function) {
     }
     if (token.type == ZTOKEN_IDENTIFIER) {
         char *name;
-        char *parts[5] = {0};
+        char *parts[ZSHARP_JSON_PATH_MAX_PARTS] = {0};
         size_t part_count = 1;
         size_t part_index;
         int qualified = zsharp_token_equals(&token, "number") ||
@@ -404,26 +428,34 @@ static int parse_primary(Parser *parser, ZSharpFunction *function) {
         if (zsharp_token_equals(&token, "JSON") &&
             match_type(parser, ZTOKEN_DOT)) {
             char *schema_name;
-            if (!consume_word(parser, "load") ||
-                !consume_type(parser, ZTOKEN_LEFT_PAREN,
-                              "'(' after JSON.load")) return 0;
+            ZSharpOpCode operation;
+            if (match_word(parser, "load")) operation = ZOP_JSON_LOAD;
+            else if (match_word(parser, "parse")) operation = ZOP_JSON_PARSE;
+            else {
+                fail_at(parser, &parser->current, "expected 'load' or 'parse' after JSON.");
+                return 0;
+            }
+            if (!consume_type(parser, ZTOKEN_LEFT_PAREN,
+                    operation == ZOP_JSON_LOAD ? "'(' after JSON.load"
+                                               : "'(' after JSON.parse")) return 0;
             schema_name = consume_name(parser, "a JSON schema name");
             if (schema_name == NULL ||
                 !consume_type(parser, ZTOKEN_COMMA,
                               "',' after the JSON schema") ||
                 !parse_expression(parser, function) ||
                 !consume_type(parser, ZTOKEN_RIGHT_PAREN,
-                              "')' after the JSON path")) {
+                    operation == ZOP_JSON_LOAD ? "')' after the JSON path"
+                                               : "')' after the JSON text")) {
                 free(schema_name);
                 return 0;
             }
-            instruction = emit(parser, function, ZOP_JSON_LOAD);
+            instruction = emit(parser, function, operation);
             if (instruction == NULL) {
                 free(schema_name);
                 return 0;
             }
             instruction->operand = schema_name;
-            return 1;
+            return parse_value_postfix(parser, function);
         }
         if (zsharp_token_equals(&token, "File") &&
             match_type(parser, ZTOKEN_DOT)) {
@@ -621,12 +653,13 @@ static int parse_primary(Parser *parser, ZSharpFunction *function) {
         }
         parts[0] = name;
         while (!qualified && match_type(parser, ZTOKEN_DOT)) {
-            if (part_count == 5) {
+            if (part_count == ZSHARP_JSON_PATH_MAX_PARTS) {
                 for (part_index = 0; part_index < part_count; part_index++) {
                     free(parts[part_index]);
                 }
                 fail_at(parser, &parser->current,
-                        "a value path can contain at most five names");
+                        "a value path can contain at most %u names",
+                        (unsigned)ZSHARP_JSON_PATH_MAX_PARTS);
                 return 0;
             }
             parts[part_count] =
@@ -673,25 +706,7 @@ static int parse_primary(Parser *parser, ZSharpFunction *function) {
         if (reads_length &&
             emit(parser, function, ZOP_ARRAY_LENGTH) == NULL) return 0;
         }
-        if (match_type(parser, ZTOKEN_LEFT_BRACKET)) {
-            if (!parse_expression(parser, function) ||
-                !consume_type(parser, ZTOKEN_RIGHT_BRACKET,
-                              "']' after the array index") ||
-                emit(parser, function, ZOP_GET_INDEX) == NULL) {
-                return 0;
-            }
-            if (match_type(parser, ZTOKEN_DOT)) {
-                char *member = consume_name(
-                    parser, "a member name after the indexed object");
-                instruction = emit(parser, function, ZOP_GET_MEMBER);
-                if (instruction == NULL) {
-                    free(member);
-                    return 0;
-                }
-                instruction->operand = member;
-            }
-        }
-        return 1;
+        return parse_value_postfix(parser, function);
     }
     fail_at(parser, &parser->current, "expected a value or expression");
     return 0;
@@ -1035,8 +1050,8 @@ static int parse_number_statement(Parser *parser, ZSharpFunction *function) {
             !consume_type(parser, ZTOKEN_COLON, "':' after 'number.set'")) {
             return 0;
         }
-        name = consume_dotted_path(parser, "the number variable to set", 4,
-                                   &path_count);
+        name = consume_dotted_path(parser, "the number variable to set",
+                                   ZSHARP_JSON_PATH_MAX_PARTS, &path_count);
         if (!consume_type(parser, ZTOKEN_EQUAL,
                           "'=' after the number variable") ||
             !parse_expression(parser, function) ||
@@ -1078,8 +1093,8 @@ static int parse_text_statement(Parser *parser, ZSharpFunction *function) {
             !consume_type(parser, ZTOKEN_DOT, "'.' after 'text.set'")) {
             return 0;
         }
-        name = consume_dotted_path(parser, "the text value to set", 4,
-                                   &path_count);
+        name = consume_dotted_path(parser, "the text value to set",
+                                   ZSHARP_JSON_PATH_MAX_PARTS, &path_count);
         if (!consume_type(parser, ZTOKEN_EQUAL, "'=' after the text field") ||
             !parse_expression(parser, function) ||
             !consume_type(parser, ZTOKEN_COLON,
@@ -3005,6 +3020,46 @@ static int append_text_item(Parser *parser, ZSharpVariable *variable,
     return 1;
 }
 
+static int parse_text_initializer(Parser *parser, ZSharpRoom *room,
+                                  ZSharpVariable *variable) {
+    ZSharpFunction *function = NULL;
+    ZSharpInstruction *store;
+    size_t index;
+    for (index = 0; index < room->function_count; index++) {
+        if (strcmp(room->functions[index].name, ZSHARP_TEXT_INITIALIZER_NAME) == 0) {
+            function = &room->functions[index];
+            break;
+        }
+    }
+    if (function == NULL) {
+        function = zsharp_room_add_function(room);
+        if (function != NULL) {
+            function->name = zsharp_copy_text(ZSHARP_TEXT_INITIALIZER_NAME,
+                                              sizeof(ZSHARP_TEXT_INITIALIZER_NAME) - 1);
+            function->disable_auto_run = 1;
+        }
+        if (function == NULL || function->name == NULL) {
+            fail_at(parser, &parser->current, "out of memory");
+            return 0;
+        }
+    }
+    variable->text_value = zsharp_copy_text("", 0);
+    if (variable->text_value == NULL) {
+        fail_at(parser, &parser->current, "out of memory");
+        return 0;
+    }
+    if (!parse_expression(parser, function) ||
+        !consume_type(parser, ZTOKEN_COLON, "':' after the text initializer")) return 0;
+    store = emit(parser, function, ZOP_STORE_FIELD);
+    if (store == NULL) return 0;
+    store->operand = zsharp_copy_text(variable->name, strlen(variable->name));
+    if (store->operand == NULL) {
+        fail_at(parser, &parser->current, "out of memory");
+        return 0;
+    }
+    return 1;
+}
+
 static int parse_text_member(Parser *parser, ZSharpRoom *room, int is_public) {
     int is_array = 0;
     ZSharpVariable *variable;
@@ -3045,6 +3100,11 @@ static int parse_text_member(Parser *parser, ZSharpRoom *room, int is_public) {
     }
     if (!is_array) {
         ZSharpToken token = parser->current;
+        if (zsharp_token_equals(&token, "JSON")) {
+            ZSharpLexer lexer = parser->lexer;
+            if (zsharp_lexer_next(&lexer).type == ZTOKEN_DOT)
+                return parse_text_initializer(parser, room, variable);
+        }
         if (!consume_type(parser, ZTOKEN_STRING, "a quoted text value")) {
             return 0;
         }
@@ -3311,13 +3371,85 @@ static char *consume_json_field_name(Parser *parser) {
         parts[count++] = consume_name(parser, "a name after '-' ");
         if (parts[count - 1] == NULL) break;
     }
-    name = join_path_parts(parser, parts, count);
+    name = parser->failed ? NULL : join_path_parts(parser, parts, count);
     if (name != NULL && count > 1) {
         char *cursor = name;
         while ((cursor = strchr(cursor, '.')) != NULL) *cursor++ = '-';
     }
     while (count > 0) free(parts[--count]);
     return name;
+}
+
+static int parse_json_schema_fields(Parser *parser, ZSharpJsonField **fields,
+                                    size_t *field_count, size_t depth) {
+    ZSharpTokenType end = depth == 0 ? ZTOKEN_RIGHT_PAREN
+                                    : ZTOKEN_RIGHT_BRACKET;
+    while (!parser->failed && parser->current.type != end &&
+           parser->current.type != ZTOKEN_EOF) {
+        ZSharpToken name_token = parser->current;
+        char *name = consume_json_field_name(parser);
+        ZSharpJsonField *field;
+        ZSharpValueType type;
+        size_t index;
+        if (name == NULL ||
+            !consume_type(parser, ZTOKEN_COLON,
+                          "':' after the JSON field name")) {
+            free(name);
+            return 0;
+        }
+        for (index = 0; index < *field_count; index++) {
+            if (strcmp((*fields)[index].name, name) == 0) {
+                fail_at(parser, &name_token, "JSON field '%s' is already defined",
+                        name);
+                free(name);
+                return 0;
+            }
+        }
+        if (match_word(parser, "text")) type = ZVALUE_TEXT;
+        else if (match_word(parser, "number")) type = ZVALUE_NUMBER;
+        else if (match_word(parser, "status")) type = ZVALUE_STATUS;
+        else if (match_type(parser, ZTOKEN_LEFT_BRACKET)) type = ZVALUE_OBJECT;
+        else {
+            fail_at(parser, &parser->current,
+                    "JSON fields must use text, number, status, text(), "
+                    "number(), or a bracketed object");
+            free(name);
+            return 0;
+        }
+        if ((type == ZVALUE_TEXT || type == ZVALUE_NUMBER) &&
+            match_type(parser, ZTOKEN_LEFT_PAREN)) {
+            if (!consume_type(parser, ZTOKEN_RIGHT_PAREN,
+                              "')' in the JSON array type")) {
+                free(name);
+                return 0;
+            }
+            type = type == ZVALUE_TEXT ? ZVALUE_TEXT_ARRAY : ZVALUE_NUMBER_ARRAY;
+        }
+        if (type == ZVALUE_OBJECT && depth >= ZSHARP_JSON_SCHEMA_MAX_DEPTH) {
+            fail_at(parser, &name_token,
+                    "JSON schemas can nest at most %u object levels",
+                    (unsigned)ZSHARP_JSON_SCHEMA_MAX_DEPTH);
+            free(name);
+            return 0;
+        }
+        field = zsharp_json_fields_add_field(fields, field_count);
+        if (field == NULL) {
+            fail_at(parser, &name_token, "out of memory");
+            free(name);
+            return 0;
+        }
+        field->name = name;
+        field->type = type;
+        if (type == ZVALUE_OBJECT &&
+            !parse_json_schema_fields(parser, &field->fields,
+                                      &field->field_count, depth + 1)) return 0;
+        if (!consume_type(parser, ZTOKEN_COLON, type == ZVALUE_OBJECT
+                    ? "':' after the JSON object fields"
+                    : "':' after the JSON field type")) return 0;
+    }
+    return consume_type(parser, end, depth == 0
+                ? "')' after the JSON schema fields"
+                : "']' after the JSON object fields");
 }
 
 static int parse_json_schema_member(Parser *parser, ZSharpRoom *room,
@@ -3346,50 +3478,8 @@ static int parse_json_schema_member(Parser *parser, ZSharpRoom *room,
                       "']' after the JSON schema options") ||
         !consume_type(parser, ZTOKEN_LEFT_PAREN,
                       "'(' before the JSON schema fields")) return 0;
-    while (!parser->failed && parser->current.type != ZTOKEN_RIGHT_PAREN &&
-           parser->current.type != ZTOKEN_EOF) {
-        ZSharpJsonField *field;
-        char *field_name = consume_json_field_name(parser);
-        ZSharpValueType type;
-        if (field_name == NULL ||
-            !consume_type(parser, ZTOKEN_COLON,
-                          "':' after the JSON field name")) {
-            free(field_name);
-            return 0;
-        }
-        if (match_word(parser, "text")) type = ZVALUE_TEXT;
-        else if (match_word(parser, "number")) type = ZVALUE_NUMBER;
-        else if (match_word(parser, "status")) type = ZVALUE_STATUS;
-        else {
-            fail_at(parser, &parser->current,
-                    "JSON fields must use text, number, or status");
-            free(field_name);
-            return 0;
-        }
-        if (!consume_type(parser, ZTOKEN_COLON,
-                          "':' after the JSON field type")) {
-            free(field_name);
-            return 0;
-        }
-        for (index = 0; index < schema->field_count; index++) {
-            if (strcmp(schema->fields[index].name, field_name) == 0) {
-                fail_at(parser, &parser->current,
-                        "JSON field '%s' is already defined", field_name);
-                free(field_name);
-                return 0;
-            }
-        }
-        field = zsharp_json_schema_add_field(schema);
-        if (field == NULL) {
-            free(field_name);
-            fail_at(parser, &parser->current, "out of memory");
-            return 0;
-        }
-        field->name = field_name;
-        field->type = type;
-    }
-    return consume_type(parser, ZTOKEN_RIGHT_PAREN,
-                        "')' after the JSON schema fields");
+    return parse_json_schema_fields(parser, &schema->fields,
+                                    &schema->field_count, 0);
 }
 
 static int parse_json_member(Parser *parser, ZSharpRoom *room,
@@ -3713,7 +3803,9 @@ static int parse_member(Parser *parser, ZSharpRoom *room) {
         room->variables[room->variable_count - 1].is_horde = is_horde;
     }
     if (room->function_count > function_count) {
-        room->functions[room->function_count - 1].is_horde = is_horde;
+        ZSharpFunction *function = &room->functions[room->function_count - 1];
+        if (strcmp(function->name, ZSHARP_TEXT_INITIALIZER_NAME) != 0)
+            function->is_horde = is_horde;
     }
     return 1;
 }

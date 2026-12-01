@@ -1,0 +1,42 @@
+zsharp = type.script
+
+noticed room Main[] (
+ import ZSharp.JSON():
+
+ noticed JSON Status[] (
+  src_record: [
+   host: text:
+   port: number:
+   item: text():
+   samples: number():
+   details: [ eula-blocked: status: ]:
+  ]:
+  port: number:
+  empty: number():
+  players: [ online: number: max: number: ]:
+ )
+
+ noticed JSON Saved = JSON.load(Status, "status.json"):
+ noticed text ServerData = "{\"src_record\":{\"host\":\"from text\",\"port\":80,\"item\":[],\"samples\":[42],\"details\":{\"eula-blocked\":false}},\"port\":80,\"empty\":[],\"players\":{\"online\":12,\"max\":40}}":
+ noticed text ServerFile = "status.json":
+ noticed text OnlinePlayers = JSON.load(Status, ServerData).players.online + "/" + JSON.load(Status, ServerData).players.max:
+ noticed text FilePlayers = JSON.load(Status, ServerFile).players.online + "/" + JSON.load(Status, ServerFile).players.max:
+
+ noticed brain Start[] (
+  JSON Current = JSON.load(Status, "status.json"):
+  Print(Main.Saved.src_record.host):
+  Print(Current["src_record"].details["eula-blocked"]):
+  Print(Current.src_record.item[3]):
+  Print(Current.src_record.samples[1]):
+  Print(Current.port):
+  Print(Current.empty.Length):
+  number.set:Current.src_record.port = 25566:
+  Print(Current.src_record.port):
+  text Raw = ServerData:
+  JSON FromText = JSON.parse(Status, Raw):
+  Print(FromText.src_record.host):
+  Print(FromText.src_record.samples[0]):
+  Print(OnlinePlayers):
+  Print(FilePlayers):
+ )
+)

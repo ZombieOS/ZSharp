@@ -1067,6 +1067,97 @@ static int validate_file_object_member(
     return ok;
 }
 
+static const ZSharpJsonSchema *model_find_json_variable(
+    const ZSharpRoom *room, const char *name) {
+    const ZSharpVariable *variable = model_find_variable(room, name);
+    if (variable == NULL || variable->object_type == NULL ||
+        strncmp(variable->object_type, "$json:", 6) != 0) return NULL;
+    return model_find_json_schema(room, variable->object_type + 6);
+}
+
+static int validate_json_fields(const ZSharpJsonSchema *schema, char **parts,
+                                size_t count, const char *last, int write,
+                                char *error, size_t error_size) {
+    const ZSharpJsonField *fields = schema->fields;
+    size_t field_count = schema->field_count;
+    size_t member;
+    for (member = 0; member < count + (last != NULL); member++) {
+        const char *name = member < count ? parts[member] : last;
+        const ZSharpJsonField *field = NULL;
+        size_t index;
+        for (index = 0; index < field_count; index++) {
+            if (strcmp(fields[index].name, name) == 0) {
+                field = &fields[index];
+                break;
+            }
+        }
+        if (field == NULL) {
+            snprintf(error, error_size, "JSON schema '%s' has no field named '%s' here",
+                     schema->name, name);
+            return 0;
+        }
+        if (write && member + 1 == count + (last != NULL) &&
+            field->type == ZVALUE_OBJECT) {
+            snprintf(error, error_size,
+                     "JSON object fields cannot be replaced; assign a nested field");
+            return 0;
+        }
+        fields = field->fields;
+        field_count = field->field_count;
+    }
+    return 1;
+}
+
+static int validate_json_value_path(
+    const ZSharpProgram *program, const ZSharpSettings *settings,
+    const ZSharpRoom *room, const char *project_root, char **parts, size_t count,
+    const char *last, int write, int local_shadow, char *error,
+    size_t error_size) {
+    const ZSharpJsonSchema *schema;
+    const ZSharpRoom *holder;
+    ZSharpProgram module;
+    const ZSharpProgram *target = program;
+    char *source_path = NULL;
+    size_t holder_index = 0;
+    int cross_file = 0;
+    int result = 0;
+
+    schema = local_shadow ? NULL : model_find_json_variable(room, parts[0]);
+    if (schema != NULL)
+        return validate_json_fields(schema, parts + 1, count - 1, last, write,
+                                    error, error_size) ? 1 : -1;
+    if (count < 2 || (count == 2 && last == NULL)) return 0;
+    holder = model_find_room(program, parts[0]);
+    schema = holder != NULL ? model_find_json_variable(holder, parts[1]) : NULL;
+    if (schema == NULL && count >= 3 && (count > 3 || last != NULL)) {
+        holder_index = 1;
+        cross_file = strcmp(parts[0], program->source_name) != 0;
+        if (cross_file) {
+            char file_error[512];
+            if (holder != NULL || import_matches_project_file(room, parts[0], parts[1]) ||
+                !import_matches_project_file(room, settings->project_id, parts[0]) ||
+                !load_model_file(project_root, parts[0], &module, &source_path,
+                                 file_error, sizeof(file_error))) return 0;
+            target = &module;
+        }
+        holder = model_find_room(target, parts[1]);
+        schema = holder != NULL ? model_find_json_variable(holder, parts[2]) : NULL;
+    }
+    if (schema != NULL) {
+        result = validate_variable_access(target, room, parts[holder_index],
+                                          parts[holder_index + 1], cross_file,
+                                          NULL, error, error_size) &&
+                 validate_json_fields(schema, parts + holder_index + 2,
+                                      count - holder_index - 2, last, write,
+                                      error, error_size) ? 1 : -1;
+    }
+    if (target == &module) {
+        zsharp_program_free(&module);
+        free(source_path);
+    }
+    return result;
+}
+
 static int is_window_input_read_name(const char *name) {
     return strcmp(name, "contents") == 0 ||
            strcmp(name, "selected") == 0 ||
@@ -1466,7 +1557,7 @@ static int validate_instruction(const ZSharpProgram *program,
                                 ZSharpValidationContext *context, char *error,
                                 size_t error_size) {
     char *storage = NULL;
-    char *parts[5] = {0};
+    char *parts[ZSHARP_JSON_PATH_MAX_PARTS] = {0};
     size_t count = 0;
     int ok = 1;
     /* A generic local/parameter carries a runtime value or retained foreign
@@ -1485,6 +1576,22 @@ static int validate_instruction(const ZSharpProgram *program,
                    function_has_dynamic_object(function, instruction_index, instruction->operand)) {
             return 1;
         }
+    }
+    if (instruction->op == ZOP_JSON_PARSE) {
+        size_t index;
+        for (index = 0; index < room->import_count; index++) {
+            if (strcmp(room->imports[index].path, "ZSharp.JSON") == 0) break;
+        }
+        if (index == room->import_count) {
+            snprintf(error, error_size, "JSON.parse requires import ZSharp.JSON()");
+            return 0;
+        }
+        if (model_find_json_schema(room, instruction->operand) == NULL) {
+            snprintf(error, error_size, "room '%s' has no JSON schema named '%s'",
+                     room->name, instruction->operand);
+            return 0;
+        }
+        return 1;
     }
     if (instruction->op == ZOP_SYSTEM) {
         const ZSharpSystemOperation *operation =
@@ -1730,9 +1837,28 @@ static int validate_instruction(const ZSharpProgram *program,
         instruction->op != ZOP_CALL_METHOD_PATH) {
         return 1;
     }
-    if (!split_model_path(instruction->operand, &storage, parts, 5, &count)) {
+    if (!split_model_path(instruction->operand, &storage, parts,
+                          ZSHARP_JSON_PATH_MAX_PARTS, &count)) {
         snprintf(error, error_size, "invalid qualified path '%s'",
                  instruction->operand);
+        return 0;
+    }
+    if (instruction->op != ZOP_CALL_METHOD_PATH) {
+        int json = validate_json_value_path(
+            program, settings, room, project_root, parts, count,
+            instruction->op == ZOP_SET_MEMBER_PATH ? instruction->call_function : NULL,
+            instruction->op != ZOP_LOAD_PATH,
+            function_has_prior_local(function, instruction_index, parts[0]),
+            error, error_size);
+        if (json != 0) {
+            free(storage);
+            return json > 0;
+        }
+    }
+    if (count > 5) {
+        snprintf(error, error_size, "invalid qualified path '%s'",
+                 instruction->operand);
+        free(storage);
         return 0;
     }
     if (instruction->op == ZOP_LOAD_PATH &&
@@ -1768,26 +1894,11 @@ static int validate_instruction(const ZSharpProgram *program,
                                      parts[0])) {
             ok = 1;
         } else if (base != NULL && base->type == ZVALUE_OBJECT) {
-            const ZSharpRoom *class_room = NULL;
-            const ZSharpVariable *field = NULL;
-            int found_json_field = 0;
-            if (base->object_type != NULL &&
-                strncmp(base->object_type, "$json:", 6) == 0) {
-                const ZSharpJsonSchema *schema = model_find_json_schema(
-                    room, base->object_type + 6);
-                size_t field_index;
-                for (field_index = 0;
-                     schema != NULL && field_index < schema->field_count;
-                     field_index++) {
-                    if (strcmp(schema->fields[field_index].name,
-                               parts[1]) == 0) found_json_field = 1;
-                }
-            } else {
-                class_room = model_find_room(program, base->object_type);
-                field = class_room == NULL ? NULL :
-                    model_find_variable(class_room, parts[1]);
-            }
-            if (field == NULL && !found_json_field) {
+            const ZSharpRoom *class_room =
+                model_find_room(program, base->object_type);
+            const ZSharpVariable *field = class_room == NULL ? NULL :
+                model_find_variable(class_room, parts[1]);
+            if (field == NULL) {
                 snprintf(error, error_size,
                          "object '%s' has no field named '%s'", parts[0],
                          parts[1]);
@@ -1942,6 +2053,7 @@ static int validate_feature_version(const ZSharpSettings *settings,
         return 0;
     }
     if ((instruction->op == ZOP_JSON_LOAD ||
+         instruction->op == ZOP_JSON_PARSE ||
          instruction->op == ZOP_STORE_LOCAL_VALUE) &&
         project_version_before(settings, 1, 0, 2, 4)) {
         snprintf(error, error_size,

@@ -57,7 +57,7 @@ assert.equal(decode(instance.exports.bzvm_project_name()), 'Browser Test');
 for (const [source, expected] of [
   [settingsText.replace('PID: "browser_test":', ''), 'must define'],
   [settingsText.replace('Dependencies ():', 'Dependencies ( playfab:1.0.0.0: ):'), 'Store dependencies'],
-  [settingsText.replace('[1.2.2.0]', '[1.4.0.1]'), 'newer bZVM']
+  [settingsText.replace('[1.2.2.0]', '[1.99.0.0]'), 'newer bZVM']
 ]) {
   const pointer=put(source);
   try {assert.equal(instance.exports.bzvm_settings(pointer),0);assert.ok(decode(instance.exports.bzvm_error()).includes(expected));}

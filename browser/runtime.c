@@ -54,7 +54,7 @@ typedef struct Array Array;
 typedef struct Object Object;
 typedef struct Value { int type; char *text; double number; Array *array; Object *object; } Value;
 struct Array { unsigned references; size_t count; Value *items; };
-struct Object { unsigned references; size_t count; const ZSharpJsonSchema *schema; Value *fields; };
+struct Object { unsigned references; size_t count; const ZSharpJsonField *schema_fields; Value *fields; };
 typedef struct Global { ZSharpVariable *definition; Value value; struct Global *next; } Global;
 static Global *globals;
 typedef struct Local { const char *name; Value value; } Local;
@@ -69,6 +69,8 @@ typedef struct Frame {
 typedef struct Task {
     unsigned id; double delay; Frame *head, *tail; struct Task *next;
     Value returned; int has_return;
+    int initializing_text;
+    size_t initializer_module, initializer_room;
 } Task;
 static Task *tasks, *active;
 static unsigned next_task_id;
@@ -129,10 +131,42 @@ static const char *string(Value *v, char *buffer) {
     snprintf(buffer,64,"%.17g",v->number); return buffer;
 }
 static int fail(const char *message) { snprintf(failure,sizeof(failure),"%s",message); return 0; }
-static Value *json_field(Value *base,const char *key) {
-    size_t i;if(!base || !base->object)return NULL;
-    for(i=0;i<base->object->count;i++)if(!strcmp(base->object->schema->fields[i].name,key))return &base->object->fields[i];
-    fail("JSON object has no field with that name");return NULL;
+static Value *json_field(Value *base, const char *key, size_t length) {
+    size_t i;
+    if (!base->object) {
+        fail("JSON field path requires an object");
+        return NULL;
+    }
+    for (i = 0; i < base->object->count; i++) {
+        const char *name = base->object->schema_fields[i].name;
+        if (strlen(name) == length && !memcmp(name, key, length))
+            return &base->object->fields[i];
+    }
+    fail("JSON object has no field with that name");
+    return NULL;
+}
+
+static Value *json_member_path(Value *base, const char *path) {
+    const char *dot = strchr(path, '.');
+    while (dot) {
+        base = json_field(base, path, (size_t)(dot - path));
+        if (!base) return NULL;
+        path = dot + 1;
+        dot = strchr(path, '.');
+    }
+    return json_field(base, path, strlen(path));
+}
+
+static int assign_json_field(Value *field, Value *value) {
+    if (!field) return 0;
+    if (field->type == ZVALUE_OBJECT)
+        return fail("assign to individual fields of a nested JSON object");
+    if (field->type != value->type)
+        return fail("JSON field assignment requires the declared type");
+    drop(field);
+    *field = *value;
+    memset(value, 0, sizeof(*value));
+    return 1;
 }
 static int safe_asset_path(const char *path) {
     const char *part=path,*p=path;if(!path || !*path)return 0;
@@ -146,67 +180,236 @@ static int safe_asset_path(const char *path) {
         }
     }
 }
-// Keep the original decimal token, not QuickJS's rounded IEEE-754 conversion.
-static char *json_number_token(JSContext *ctx,const char *source,const char *wanted) {
-    const char *p=source;char *result=NULL;while(*p && *p!='{')p++;if(*p)p++;
-    while(*p) {
-        const char *key,*end,*value;JSValue decoded;const char *name;int match;
-        while(*p && (unsigned char)*p<=32)p++;if(*p!='"')return result;
-        key=p++;while(*p && *p!='"'){if(*p=='\\' && p[1])p++;p++;}if(!*p)return NULL;end=++p;
-        char *key_copy=zsharp_copy_text(key,(size_t)(end-key));if(!key_copy)return NULL;
-        decoded=JS_ParseJSON(ctx,key_copy,(size_t)(end-key),"JSON key");free(key_copy);name=JS_ToCString(ctx,decoded);
-        match=name && !strcmp(name,wanted);JS_FreeCString(ctx,name);JS_FreeValue(ctx,decoded);
-        while(*p && (unsigned char)*p<=32)p++;if(*p++!=':')return NULL;
-        while(*p && (unsigned char)*p<=32)p++;value=p;
-        if(*p=='"'){p++;while(*p && *p!='"'){if(*p=='\\' && p[1])p++;p++;}if(*p)p++;}
-        else while(*p && *p!=',' && *p!='}')p++;
-        end=p;while(end>value && (unsigned char)end[-1]<=32)end--;
-        if(match){free(result);result=zsharp_copy_text(value,(size_t)(end-value));}
-        while(*p && (unsigned char)*p<=32)p++;if(*p!=',')return result;p++;
-    }return result;
+static void json_skip_space(const char **cursor) {
+    *cursor += strspn(*cursor, " \t\r\n");
 }
+
+static int json_object_text(const char *source) {
+    json_skip_space(&source);
+    if (*source++ != '{') return 0;
+    json_skip_space(&source);
+    if (*source == '"') return 1;
+    if (*source++ != '}') return 0;
+    json_skip_space(&source);
+    return !*source;
+}
+
+static int json_take(const char **cursor, char token) {
+    json_skip_space(cursor);
+    if (**cursor != token) return 0;
+    ++*cursor;
+    return 1;
+}
+
+static const char *json_string_end(const char *source) {
+    const char *p;
+    if (*source != '"') return NULL;
+    for (p = source + 1; *p; p++) {
+        if (*p == '"') return p + 1;
+        if (*p == '\\' && !*++p) return NULL;
+    }
+    return NULL;
+}
+
+static size_t json_schema_key(JSContext *ctx, const char **cursor,
+                              const ZSharpJsonField *fields, size_t count) {
+    const char *end, *key;
+    char *raw;
+    JSValue decoded;
+    size_t index, length;
+    json_skip_space(cursor);
+    end = json_string_end(*cursor);
+    if (!end) return count;
+    length = (size_t)(end - *cursor);
+    raw = zsharp_copy_text(*cursor, length);
+    if (!raw) return count;
+    *cursor = end;
+    decoded = JS_ParseJSON(ctx, raw, length, "JSON key");
+    free(raw);
+    key = JS_IsString(decoded) ? JS_ToCStringLen(ctx, &length, decoded) : NULL;
+    index = count;
+    if (key) {
+        for (index = 0; index < count; index++) {
+            if (strlen(fields[index].name) == length &&
+                !memcmp(fields[index].name, key, length)) break;
+        }
+    }
+    JS_FreeCString(ctx, key);
+    JS_FreeValue(ctx, decoded);
+    return index;
+}
+
+static int json_schema_scalar(JSContext *ctx, JSValue value, const char **cursor,
+                              ZSharpValueType type, Value *out) {
+    json_skip_space(cursor);
+    if (type == ZVALUE_NUMBER && JS_IsNumber(value)) {
+        /* Keep the source digits instead of QuickJS's rounded conversion. */
+        size_t length = strspn(*cursor, "-+0123456789.eE");
+        if (!length) return 0;
+        out->text = zsharp_copy_text(*cursor, length);
+        if (!out->text) return 0;
+        out->type = ZVALUE_NUMBER;
+        out->number = strtod(out->text, NULL);
+        *cursor += length;
+        return 1;
+    }
+    if (type == ZVALUE_TEXT && JS_IsString(value)) {
+        const char *end = json_string_end(*cursor);
+        const char *string_value;
+        size_t length;
+        if (!end) return 0;
+        string_value = JS_ToCStringLen(ctx, &length, value);
+        if (string_value && !memchr(string_value, 0, length))
+            *out = text(string_value);
+        JS_FreeCString(ctx, string_value);
+        *cursor = end;
+        return out->text != NULL;
+    }
+    if (type == ZVALUE_STATUS && JS_IsBool(value)) {
+        int boolean = JS_ToBool(ctx, value);
+        const char *literal = boolean ? "true" : "false";
+        size_t length = strlen(literal);
+        if (strncmp(*cursor, literal, length)) return 0;
+        *cursor += length;
+        out->type = ZVALUE_STATUS;
+        out->number = boolean;
+        return 1;
+    }
+    return 0;
+}
+
+static int json_schema_array(JSContext *ctx, JSValue value, const char **cursor,
+                             ZSharpValueType type, Value *out) {
+    uint32_t count, index;
+    JSValue length;
+    int converted;
+    ZSharpValueType item_type = type == ZVALUE_TEXT_ARRAY ? ZVALUE_TEXT : ZVALUE_NUMBER;
+    if (!JS_IsArray(value) || !json_take(cursor, '[')) return 0;
+    length = JS_GetPropertyStr(ctx, value, "length");
+    converted = JS_ToUint32(ctx, &count, length);
+    JS_FreeValue(ctx, length);
+    if (converted < 0) return 0;
+    out->array = calloc(1, sizeof(Array));
+    if (!out->array) return 0;
+    out->type = type;
+    out->array->references = 1;
+    out->array->items = calloc(count ? count : 1, sizeof(Value));
+    if (!out->array->items) return 0;
+    out->array->count = count;
+    for (index = 0; index < count; index++) {
+        JSValue item;
+        int valid;
+        if (index && !json_take(cursor, ',')) return 0;
+        item = JS_GetPropertyUint32(ctx, value, index);
+        valid = json_schema_scalar(ctx, item, cursor, item_type,
+                                   &out->array->items[index]);
+        JS_FreeValue(ctx, item);
+        if (!valid) return 0;
+    }
+    return json_take(cursor, ']');
+}
+
+/* Walk the validated JSON and its source together so nested numbers keep their
+   exact digits and every object is checked against its own field list. */
+static int json_schema_object(JSContext *ctx, JSValue value, const char **cursor,
+                              const ZSharpJsonField *fields, size_t count,
+                              Value *out) {
+    size_t index;
+    if (!JS_IsObject(value) || JS_IsArray(value) || !json_take(cursor, '{'))
+        return 0;
+    out->object = calloc(1, sizeof(Object));
+    if (!out->object) return 0;
+    out->type = ZVALUE_OBJECT;
+    out->object->references = 1;
+    out->object->schema_fields = fields;
+    out->object->fields = calloc(count ? count : 1, sizeof(Value));
+    if (!out->object->fields) return 0;
+    out->object->count = count;
+    for (index = 0; index < count; index++) {
+        size_t field_index;
+        const ZSharpJsonField *field;
+        Value *result;
+        JSValue member;
+        int valid;
+        if (index && !json_take(cursor, ',')) return 0;
+        field_index = json_schema_key(ctx, cursor, fields, count);
+        if (field_index == count || !json_take(cursor, ':')) return 0;
+        field = &fields[field_index];
+        result = &out->object->fields[field_index];
+        if (result->type) return 0;
+        member = JS_GetPropertyStr(ctx, value, field->name);
+        if (field->type == ZVALUE_OBJECT)
+            valid = json_schema_object(ctx, member, cursor, field->fields,
+                                       field->field_count, result);
+        else if (field->type == ZVALUE_TEXT_ARRAY || field->type == ZVALUE_NUMBER_ARRAY)
+            valid = json_schema_array(ctx, member, cursor, field->type, result);
+        else
+            valid = json_schema_scalar(ctx, member, cursor, field->type, result);
+        JS_FreeValue(ctx, member);
+        if (!valid) return 0;
+    }
+    return json_take(cursor, '}');
+}
+static const ZSharpJsonSchema *resolve_json_schema(const ZSharpRoom *room,
+                                                   const char *name, int from_text) {
+    size_t i;
+    for (i = 0; i < room->import_count; i++)
+        if (!strcmp(room->imports[i].path, "ZSharp.JSON")) break;
+    if (i == room->import_count) {
+        fail(from_text ? "JSON.parse requires import ZSharp.JSON()" :
+                         "JSON.load requires import ZSharp.JSON()");
+        return NULL;
+    }
+    for (i = 0; i < room->json_schema_count; i++)
+        if (!strcmp(room->json_schemas[i].name, name)) return &room->json_schemas[i];
+    fail("JSON schema does not exist in this room");
+    return NULL;
+}
+
+static int parse_schema_json(const ZSharpJsonSchema *schema, const char *source,
+                            size_t length, const char *label, Value *out) {
+    JSRuntime *runtime;
+    JSContext *context;
+    JSValue parsed;
+    const char *cursor = source;
+    int ok;
+    if (memchr(source, 0, length))
+        return fail("JSON data does not match schema (embedded NUL byte)");
+    runtime = JS_NewRuntime();
+    if (!runtime) return fail("out of memory");
+    JS_SetMemoryLimit(runtime, 4 * 1024 * 1024);
+    context = JS_NewContext(runtime);
+    if (!context) {
+        JS_FreeRuntime(runtime);
+        return fail("out of memory");
+    }
+    parsed = JS_ParseJSON(context, source, length, label);
+    ok = json_schema_object(context, parsed, &cursor, schema->fields,
+                            schema->field_count, out);
+    if (ok) {
+        json_skip_space(&cursor);
+        ok = !*cursor;
+    }
+    JS_FreeValue(context, parsed);
+    JS_FreeContext(context);
+    JS_FreeRuntime(runtime);
+    if (ok) return 1;
+    drop(out);
+    return fail("JSON data does not match schema (required keys and field types must match exactly)");
+}
+
 static int load_json(ZSharpRoom *room,const char *schema_name,const char *path,Value *out) {
-    size_t i;ZSharpJsonSchema *schema=NULL;int imported=0,read_result,ok=0;
-    char request[4096],source[65536];JSRuntime *rt=NULL;JSContext *ctx=NULL;JSValue parsed=JS_UNDEFINED;
-    for(i=0;i<room->import_count;i++)if(!strcmp(room->imports[i].path,"ZSharp.JSON"))imported=1;
-    if(!imported)return fail("JSON.load requires import ZSharp.JSON()");
-    for(i=0;i<room->json_schema_count;i++)if(!strcmp(room->json_schemas[i].name,schema_name))schema=&room->json_schemas[i];
-    if(!schema)return fail("JSON schema does not exist in this room");
+    const ZSharpJsonSchema *schema = resolve_json_schema(room, schema_name, 0);
+    int read_result;
+    char request[4096], source[65536];
+    if (!schema) return 0;
     if(!safe_asset_path(path) || strlen(path)>4000)return fail("JSON.load requires a safe project-relative path");
     snprintf(request,sizeof(request),"JSON.file:%s",path);
     read_result=host_read(request,source,sizeof(source),active ? active->id : 0,"JSON.load");
     if(read_result==-2)return 2;
-    if(read_result<0)return fail("could not read JSON file (safe project-relative path and at most 64 KiB required)");
-    rt=JS_NewRuntime();if(!rt)return fail("out of memory");JS_SetMemoryLimit(rt,4*1024*1024);ctx=JS_NewContext(rt);
-    if(!ctx)goto done;
-    parsed=JS_ParseJSON(ctx,source,strlen(source),path);
-    if(JS_IsException(parsed) || !JS_IsObject(parsed) || JS_IsArray(parsed) || JS_IsNull(parsed))goto done;
-    {JSPropertyEnum *keys=NULL;uint32_t count=0;
-        if(JS_GetOwnPropertyNames(ctx,&keys,&count,parsed,JS_GPN_STRING_MASK|JS_GPN_ENUM_ONLY)<0)goto done;
-        JS_FreePropertyEnum(ctx,keys,count);if(count!=schema->field_count)goto done;
-    }
-    out->type=ZVALUE_OBJECT;out->object=calloc(1,sizeof(Object));if(!out->object)goto done;
-    out->object->references=1;out->object->schema=schema;
-    out->object->fields=calloc(schema->field_count ? schema->field_count : 1,sizeof(Value));if(!out->object->fields)goto done;
-    out->object->count=schema->field_count;
-    for(i=0;i<schema->field_count;i++) {
-        JSValue field=JS_GetPropertyStr(ctx,parsed,schema->fields[i].name);Value *v=&out->object->fields[i];int valid=0;
-        if(schema->fields[i].type==ZVALUE_STATUS && JS_IsBool(field)){v->type=ZVALUE_STATUS;v->number=JS_ToBool(ctx,field);valid=1;}
-        else if(schema->fields[i].type==ZVALUE_NUMBER && JS_IsNumber(field)) {
-            char *raw=json_number_token(ctx,source,schema->fields[i].name);
-            if(raw){*v=number(raw);valid=v->text!=NULL;free(raw);}
-        }
-        else if(schema->fields[i].type==ZVALUE_TEXT && JS_IsString(field)) {
-            size_t length;const char *s=JS_ToCStringLen(ctx,&length,field);
-            if(s && !memchr(s,0,length)){*v=text(s);valid=v->text!=NULL;}
-            JS_FreeCString(ctx,s);
-        }
-        JS_FreeValue(ctx,field);if(!valid)goto done;
-    }
-    ok=1;
-done:
-    if(ctx){JS_FreeValue(ctx,parsed);JS_FreeContext(ctx);}JS_FreeRuntime(rt);
-    if(!ok){drop(out);return fail("JSON file does not match schema (required keys and text/number/status types must match exactly)");}return 1;
+    if(read_result<0 || (size_t)read_result>=sizeof(source))return fail("could not read JSON file (safe project-relative path and at most 64 KiB required)");
+    source[read_result] = '\0';
+    return parse_schema_json(schema, source, (size_t)read_result, path, out);
 }
 static int engine_interrupt(JSRuntime *runtime,void *opaque){(void)runtime;return host_now()>*(double *)opaque;}
 static int regex_execute(const ZSharpInstruction *in,Value *arguments,Value *result){
@@ -287,6 +490,7 @@ static Global *global_value(ZSharpRoom *room,const char *name){size_t i;Global *
 }
 static int execute(ZSharpRoom *, ZSharpFunction *);
 static int execute_frame(ZSharpRoom *, ZSharpFunction *, Frame *);
+static int start_entry_programs(void);
 static ZSharpProgram *find_module(const char *name){size_t i;
     for(i=0;i<module_count;i++)if(!strcmp(modules[i].source_name,name))return &modules[i];
     return NULL;
@@ -314,17 +518,26 @@ static Global *path_global(ZSharpRoom *caller,const char *path){
     return g;
 }
 static Value *json_path_field(ZSharpRoom *room,Local *locals,size_t count,const char *path,int *found) {
-    char prefix[1024];const char *dot=strchr(path,'.');size_t i,n;Global *g;
+    char prefix[1024], *cut;const char *dot=strchr(path,'.');size_t i,n;Global *g;
     *found=0;if(!dot)return NULL;n=(size_t)(dot-path);
     for(i=count;i>0;i--)if(strlen(locals[i-1].name)==n && !strncmp(locals[i-1].name,path,n))break;
-    if(i && locals[i-1].value.object){*found=1;return json_field(&locals[i-1].value,dot+1);}
+    if(i && locals[i-1].value.object){*found=1;return json_member_path(&locals[i-1].value,dot+1);}
     for(i=0;i<room->variable_count;i++)if(strlen(room->variables[i].name)==n && !strncmp(room->variables[i].name,path,n))break;
     if(i<room->variable_count && room->variables[i].object_type && !strncmp(room->variables[i].object_type,"$json:",6)) {
-        *found=1;g=global_value(room,room->variables[i].name);return g ? json_field(&g->value,dot+1) : NULL;
+        *found=1;g=global_value(room,room->variables[i].name);return g ? json_member_path(&g->value,dot+1) : NULL;
     }
-    dot=strrchr(path,'.');n=(size_t)(dot-path);if(n>=sizeof(prefix))return NULL;
-    memcpy(prefix,path,n);prefix[n]=0;g=path_global(room,prefix);
-    if(g && g->value.object){*found=1;return json_field(&g->value,dot+1);}
+    if (strlen(path) >= sizeof(prefix)) return NULL;
+    strcpy(prefix, path);
+    /* The qualified variable may be followed by more than one JSON field. */
+    while ((cut = strrchr(prefix, '.'))) {
+        *cut = '\0';
+        if (!strchr(prefix, '.')) break;
+        g = path_global(room, prefix);
+        if (g && g->value.object) {
+            *found = 1;
+            return json_member_path(&g->value, path + (cut - prefix) + 1);
+        }
+    }
     failure[0]=0;return NULL;
 }
 static ZSharpProgram *resolve_target(ZSharpRoom *caller,const ZSharpInstruction *in){
@@ -427,13 +640,27 @@ static int execute_frame(ZSharpRoom *room, ZSharpFunction *function, Frame *save
             if(buffer[0]==30){if(!json_value(buffer+1,&v))ok=fail("invalid typed Browser result");else stack[sp++]=v;}
             else stack[sp++]=text(buffer);break;
         }
-        case ZOP_STORE_PATH: {
+        case ZOP_STORE_PATH: case ZOP_SET_MEMBER_PATH: {
             Global *g;int found=0;Value *field;if(!sp){ok=fail("assignment stack underflow");break;}
-            field=json_path_field(room,locals,nl,in->operand,&found);
+            char member_path[1024];
+            const char *path = in->operand;
+            if (in->op == ZOP_SET_MEMBER_PATH) {
+                int length = snprintf(member_path, sizeof(member_path), "%s.%s",
+                                      path, in->call_function);
+                if (length < 0 || (size_t)length >= sizeof(member_path)) {
+                    ok = fail("JSON member path is too long");
+                    break;
+                }
+                path = member_path;
+            }
+            field=json_path_field(room,locals,nl,path,&found);
             if(found){
                 v=stack[--sp];memset(&stack[sp],0,sizeof(Value));
-                if(!field)ok=0;else if(field->type!=v.type)ok=fail("JSON field assignment requires the declared type");
-                else {drop(field);*field=v;memset(&v,0,sizeof(v));}drop(&v);break;
+                ok=assign_json_field(field,&v);drop(&v);break;
+            }
+            if (in->op == ZOP_SET_MEMBER_PATH) {
+                ok = fail("object member assignment requires a loaded JSON object");
+                break;
             }
             v=stack[--sp];memset(&stack[sp],0,sizeof(Value));g=path_global(room,in->operand);
             if(!g)ok=0;else if(g->value.type!=v.type)ok=fail("qualified assignment has the wrong type");
@@ -446,17 +673,43 @@ static int execute_frame(ZSharpRoom *room, ZSharpFunction *function, Frame *save
             if(!a.array)ok=fail("Length is only available on arrays");
             else {char count[32];snprintf(count,sizeof(count),"%zu",a.array->count);stack[sp++]=number(count);}
             drop(&a);break;
+        case ZOP_GET_MEMBER: case ZOP_SET_MEMBER: {
+            int setter = in->op == ZOP_SET_MEMBER;
+            Value *field;
+            if (sp < (setter ? 2u : 1u)) {
+                ok = fail("object member stack underflow");
+                break;
+            }
+            if (setter) {
+                v = stack[--sp];
+                memset(&stack[sp], 0, sizeof(Value));
+            }
+            a = stack[--sp];
+            memset(&stack[sp], 0, sizeof(Value));
+            if (!setter && a.array && !strcmp(in->operand, "Length")) {
+                char count[32];
+                snprintf(count, sizeof(count), "%zu", a.array->count);
+                stack[sp++] = number(count);
+            } else {
+                field = json_field(&a, in->operand, strlen(in->operand));
+                if (setter) ok = assign_json_field(field, &v);
+                else if (field) stack[sp++] = copy(*field);
+                else ok = 0;
+            }
+            drop(&a);
+            drop(&v);
+            break;
+        }
         case ZOP_GET_INDEX: case ZOP_SET_INDEX: {
             size_t index;
             if(sp<(in->op==ZOP_SET_INDEX ? 3u : 2u)){ok=fail("array stack underflow");break;}
             if(in->op==ZOP_SET_INDEX){v=stack[--sp];memset(&stack[sp],0,sizeof(Value));}
             b=stack[--sp];a=stack[--sp];memset(&stack[sp],0,2*sizeof(Value));
-            if(a.object && b.type==ZVALUE_TEXT){
-                Value *field=json_field(&a,b.text);
+            if(a.object && b.type==ZVALUE_TEXT && b.text){
+                Value *field=json_field(&a,b.text,strlen(b.text));
                 if(!field)ok=0;
                 else if(in->op==ZOP_GET_INDEX)stack[sp++]=copy(*field);
-                else if(field->type!=v.type)ok=fail("JSON field assignment requires the declared type");
-                else {drop(field);*field=v;memset(&v,0,sizeof(v));}
+                else ok=assign_json_field(field,&v);
                 drop(&a);drop(&b);drop(&v);break;
             }
             if(!a.array || b.type!=ZVALUE_NUMBER || !zsharp_decimal_to_size(b.text,&index) || index>=a.array->count)ok=fail("array index must be a whole nonnegative number inside the array");
@@ -530,9 +783,23 @@ static int execute_frame(ZSharpRoom *room, ZSharpFunction *function, Frame *save
             else {v.type=ZVALUE_STATUS;v.number=!strcmp(source,"alive");stack[sp++]=v;}
             break;
         }
-        case ZOP_JSON_LOAD: {
-            if(!sp || stack[sp-1].type!=ZVALUE_TEXT){ok=fail("JSON.load requires a text file path");break;}
-            int loaded=load_json(room,in->operand,stack[sp-1].text,&v);
+        case ZOP_JSON_LOAD: case ZOP_JSON_PARSE: {
+            int from_text = in->op == ZOP_JSON_PARSE;
+            const char *source;
+            int loaded;
+            if (!sp || stack[sp-1].type != ZVALUE_TEXT || !stack[sp-1].text) {
+                ok = fail(from_text ? "JSON.parse requires JSON text" :
+                                      "JSON.load requires a text file path");
+                break;
+            }
+            source = stack[sp-1].text;
+            if (from_text || json_object_text(source)) {
+                const ZSharpJsonSchema *schema = resolve_json_schema(room, in->operand, from_text);
+                loaded = schema && parse_schema_json(schema, source, strlen(source),
+                                                     from_text ? "JSON.parse" : "JSON.load", &v);
+            } else {
+                loaded = load_json(room, in->operand, source, &v);
+            }
             if(loaded==2){active->delay=10;pc--;ok=2;break;}
             drop(&stack[--sp]);if(!loaded)ok=0;else stack[sp++]=v;break;
         }
@@ -557,6 +824,9 @@ static int execute_frame(ZSharpRoom *room, ZSharpFunction *function, Frame *save
         case ZOP_STORE_NAME: case ZOP_STORE_GLOBAL: case ZOP_STORE_FIELD:
             if(!sp){ok=fail("stack underflow");break;}
             v=stack[--sp]; memset(&stack[sp],0,sizeof(Value));
+            if (in->op == ZOP_STORE_FIELD && v.type == ZVALUE_NUMBER &&
+                !strcmp(function->name, ZSHARP_TEXT_INITIALIZER_NAME))
+                v.type = ZVALUE_TEXT;
             for(i=nl;i>0;i--)if(!strcmp(locals[i-1].name,in->operand))break;
             if(in->op==ZOP_STORE_LOCAL && v.type!=ZVALUE_NUMBER){drop(&v);v=number("0");host_print("runtime warning: local number received a non-number; assignment skipped");}
             if(in->op==ZOP_STORE_LOCAL_TEXT && v.type!=ZVALUE_TEXT){drop(&v);v=text("");host_print("runtime warning: local text received non-text; assignment skipped");}
@@ -721,6 +991,41 @@ static Task *new_task(void) {
     if(!task){fail("out of memory");return NULL;}
     task->id=++next_task_id;host_input_session(task->id,1);task->next=tasks;tasks=task;active=task;return task;
 }
+
+static ZSharpFunction *text_initializer(ZSharpRoom *room) {
+    size_t index;
+    for (index = 0; index < room->function_count; index++)
+        if (!strcmp(room->functions[index].name, ZSHARP_TEXT_INITIALIZER_NAME))
+            return &room->functions[index];
+    return NULL;
+}
+
+static int continue_text_startup(Task *task, int result) {
+    int completed;
+    /* Resume an initializer before advancing to the next room. Entry scripts
+       start only after all room text is initialized, even when file reads wait. */
+    while (result == 1 && task->initializer_module < module_count) {
+        ZSharpProgram *owner = &modules[task->initializer_module];
+        ZSharpRoom *room;
+        ZSharpFunction *function;
+        if (task->initializer_room == owner->room_count) {
+            task->initializer_module++;
+            task->initializer_room = 0;
+            continue;
+        }
+        room = &owner->rooms[task->initializer_room++];
+        function = text_initializer(room);
+        if (function) {
+            current_program = owner;
+            result = execute(room, function);
+        }
+    }
+    completed = result == 1;
+    current_program = &modules[0];
+    if (!finish_task(task, result)) return 0;
+    return !completed || start_entry_programs();
+}
+
 __attribute__((visibility("default"))) int bzvm_resume(unsigned id) {
     Task *task;int result=1;
     for(task=tasks;task && task->id!=id;task=task->next){}
@@ -733,6 +1038,7 @@ __attribute__((visibility("default"))) int bzvm_resume(unsigned id) {
         if(task->tail)task->tail->next=remaining;else task->head=remaining;
         if(remaining)task->tail=tail;
     }
+    if (task->initializing_text) return continue_text_startup(task, result);
     return finish_task(task,result);
 }
 __attribute__((visibility("default"))) void bzvm_cancel(void) {
@@ -840,13 +1146,7 @@ __attribute__((visibility("default"))) const char *bzvm_json_path(unsigned modul
         }
     }return "";
 }
-__attribute__((visibility("default"))) int bzvm_run(void){size_t e,r,f;
-    if(!module_count)return fail("no browser startup script loaded");
-    current_program=&modules[0];initialized=1;budget=100000;depth=0;
-    {size_t m,v;for(m=0;m<module_count;m++)for(r=0;r<modules[m].room_count;r++)for(v=0;v<modules[m].rooms[r].variable_count;v++) {
-        ZSharpVariable *definition=&modules[m].rooms[r].variables[v];
-        if(definition->object_type && !strncmp(definition->object_type,"$json:",6) && !global_value(&modules[m].rooms[r],definition->name))return 0;
-    }}
+static int start_entry_programs(void){size_t e,r,f;
     /* Only HTML entries auto-start. Imported modules remain callable without
        auto-running Start, and older hosts retain their module-zero entry. */
     for(e=0;e<(entry_count ? entry_count : 1);e++) {
@@ -865,6 +1165,33 @@ __attribute__((visibility("default"))) int bzvm_run(void){size_t e,r,f;
     }
     current_program=&modules[0];
     return 1;
+}
+__attribute__((visibility("default"))) int bzvm_run(void) {
+    size_t m, r, v;
+    int has_initializers = 0;
+    if (!module_count) return fail("no browser startup script loaded");
+    current_program = &modules[0];
+    initialized = 1;
+    budget = 100000;
+    depth = 0;
+    for (m = 0; m < module_count; m++) {
+        for (r = 0; r < modules[m].room_count; r++) {
+            ZSharpRoom *room = &modules[m].rooms[r];
+            for (v = 0; v < room->variable_count; v++) {
+                ZSharpVariable *definition = &room->variables[v];
+                if (definition->object_type && !strncmp(definition->object_type, "$json:", 6) &&
+                    !global_value(room, definition->name)) return 0;
+            }
+            if (text_initializer(room)) has_initializers = 1;
+        }
+    }
+    if (has_initializers) {
+        Task *task = new_task();
+        if (!task) return 0;
+        task->initializing_text = 1;
+        return continue_text_startup(task, 1);
+    }
+    return start_entry_programs();
 }
 __attribute__((visibility("default"))) int bzvm_start(const char *source,const char *name){
     bzvm_reset();if(!bzvm_load(source,name))return 0;return bzvm_run();

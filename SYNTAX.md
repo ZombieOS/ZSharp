@@ -2350,8 +2350,7 @@ operations described in [PROVIDERS.md](PROVIDERS.md).
 
 ## Typed JSON
 
-Z# 1.0.2.4 can define a schema for flat JSON objects. Import the built-in JSON
-feature and declare the expected keys and their Z# types:
+Import the built-in JSON feature and declare the expected keys and their Z# types.
 
 ```zsharp
 noticed room JSONCustom[] (
@@ -2388,8 +2387,71 @@ silent JSON PrivateUser = JSON.load(PersonSchema, "Data/Private.json"):
 
 Loading fails with a runtime error if the file is missing, leaves the project,
 contains undeclared keys, omits required keys, or uses a value with the wrong
-type. Schemas currently support `text`, `number`, and `status`; JSON booleans
-become Z# `alive` and `dead` values.
+type. JSON booleans become Z# `alive` and `dead` values.
+
+### Nested objects and arrays (1.5.0.0)
+
+Use `[ ... ]:` around the fields of a nested object. Use `text()` for an array
+of strings and `number()` for an array of numbers. These schema types work in
+bZVM and the native ZVM and dZVM.
+
+```zsharp
+noticed JSON Status[] (
+ online: status:
+ src_record: [
+  host: text:
+  port: number:
+  item: text():
+  samples: number():
+ ]:
+)
+```
+
+In the JSON file, `src_record` is an object written with braces.
+
+```json
+{
+  "online": true,
+  "src_record": {
+    "host": "localhost",
+    "port": 25565,
+    "item": ["1d", "2d", "3d", "4d"],
+    "samples": [16, 20, 24]
+  }
+}
+```
+
+```zsharp
+JSON Current = JSON.load(Status, "Data/Status.json"):
+Print(Current.src_record.host):
+Print(Current["src_record"].item[0]):
+Print(Current.src_record.samples.Length):
+number.set:Current.src_record.port = 25566:
+```
+
+Each object must have exactly its declared keys and types. Arrays can be empty,
+and every element must match the array's type. Indexes start at zero. You can
+nest objects up to 32 levels below the schema root.
+
+### Parse JSON from text (1.5.0.0)
+
+Inside a brain, use `JSON.parse(Schema, RawText)` when the JSON is already in
+a text value. It applies the same schema as `JSON.load` without opening a file.
+
+```zsharp
+text Raw = "{\"online\":true,\"src_record\":{\"host\":\"localhost\",\"port\":25565,\"item\":[],\"samples\":[]}}":
+JSON Current = JSON.parse(Status, Raw):
+Print(Current.src_record.host):
+```
+
+`JSON.load` in an expression also accepts JSON object text. A room-level
+`text` field can use a JSON expression as its initial value. For a schema
+with a nested `players` object containing two numbers, the following
+declaration runs before `Start` and stores a string such as `12/40`.
+
+```zsharp
+noticed text OnlinePlayers = JSON.load(Status, ServerData).players.online + "/" + JSON.load(Status, ServerData).players.max:
+```
 
 ## Text file I/O
 
@@ -4933,8 +4995,10 @@ noticed room Data[] (
 
 Room-level JSON values, bracket keys and typed field reads/writes use the
 desktop syntax too. Field changes affect the loaded value, not its source file.
-Required keys and text/number/status types must match the schema; undeclared
-keys, malformed JSON and wrong types fail. Decimal tokens preserve their digits.
+See [nested objects and arrays](#nested-objects-and-arrays-1500) for schemas
+with child fields, string arrays, and number arrays. Decimal tokens preserve
+their digits. Use [`JSON.parse`](#parse-json-from-text-1500) for a JSON string
+already in memory.
 
 The browser fetches public assets from the same-origin project root (or page
 directory without settings). Paths cannot escape that root. Downloads yield

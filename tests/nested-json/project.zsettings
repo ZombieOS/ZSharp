@@ -1,0 +1,10 @@
+zsharp = type.settings
+
+Project: "Nested JSON regression":
+PID: "nested_json_test":
+Version: [1.0.0.0]:
+Authors: ["Z# Tests"]:
+Description: "Tests nested JSON schema fields.":
+ZSharp: [1.5.0.0]:
+Dependencies (
+):

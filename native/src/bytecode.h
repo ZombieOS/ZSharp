@@ -75,9 +75,14 @@ typedef struct ZSharpImport {
     uint32_t part_count;
 } ZSharpImport;
 
+#define ZSHARP_JSON_SCHEMA_MAX_DEPTH 32
+#define ZSHARP_JSON_PATH_MAX_PARTS (ZSHARP_JSON_SCHEMA_MAX_DEPTH + 5)
+
 typedef struct ZSharpJsonField {
     char *name;
     ZSharpValueType type;
+    struct ZSharpJsonField *fields;
+    size_t field_count;
 } ZSharpJsonField;
 
 typedef struct ZSharpJsonSchema {
@@ -224,7 +229,8 @@ typedef enum ZSharpOpCode {
     ZOP_NETWORK = 70,
     ZOP_APPLICATION_QUIT_MODE = 71,
     ZOP_STORE_LOCAL_STATUS = 72,
-    ZOP_SYSTEM = 73
+    ZOP_SYSTEM = 73,
+    ZOP_JSON_PARSE = 74
 } ZSharpOpCode;
 
 typedef struct ZSharpInstruction {
@@ -244,6 +250,8 @@ typedef struct ZSharpInstruction {
 int zsharp_call_target_decode(const char *text, ZSharpInstruction *target,
                              char *storage, size_t storage_size,
                              char *error, size_t error_size);
+
+#define ZSHARP_TEXT_INITIALIZER_NAME "$text.init"
 
 typedef struct ZSharpFunction {
     int is_public;
@@ -294,7 +302,8 @@ char *zsharp_copy_text(const char *text, size_t length);
 ZSharpRoom *zsharp_program_add_room(ZSharpProgram *program);
 ZSharpImport *zsharp_room_add_import(ZSharpRoom *room);
 ZSharpJsonSchema *zsharp_room_add_json_schema(ZSharpRoom *room);
-ZSharpJsonField *zsharp_json_schema_add_field(ZSharpJsonSchema *schema);
+ZSharpJsonField *zsharp_json_fields_add_field(ZSharpJsonField **fields,
+                                             size_t *field_count);
 ZSharpVariable *zsharp_room_add_variable(ZSharpRoom *room);
 ZSharpFunction *zsharp_room_add_function(ZSharpRoom *room);
 ZSharpParameter *zsharp_function_add_parameter(ZSharpFunction *function);

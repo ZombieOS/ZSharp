@@ -1,5 +1,12 @@
 # Z# bytecode identity and integrity
 
+Format `0.27` adds nested object and array types to JSON schema fields.
+An object field (type 5) carries a u32 field count followed by its recursively
+encoded fields. Text arrays (type 3) and number arrays (type 6) carry only the
+field name and type, like scalar fields. `ZOP_JSON_PARSE` (74) carries a schema
+name, consumes a JSON text value, and pushes the typed object. Readers retain
+support for `0.26` and previously supported formats.
+
 Format `0.26` adds `ZOP_SYSTEM` (73), carrying an operation-name string and
 a u32 argument count. Arguments are evaluated and pushed in source order;
 the opcode consumes them and, for property reads, pushes the result type

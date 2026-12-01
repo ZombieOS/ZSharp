@@ -332,6 +332,28 @@ await test('room JSON preloading in a later entry completes before any Start exe
   assert.equal(canonicalFetchCount(result, '/missing.json'), 1);
 });
 
+await test('computed JSON room text waits for its file before entry startup', async () => {
+  let finishDownload;
+  const players = new Promise(resolve => { finishDownload = resolve; });
+  const declarations = `import ZSharp.JSON():
+   noticed JSON Status[] (players: [ online: number: max: number: ]:)
+   noticed text ServerData = "players.json":
+   noticed text OnlinePlayers = JSON.load(Status, ServerData).players.online + "/" + JSON.load(Status, ServerData).players.max:`;
+  const result = await page({scripts: [
+    inline(program('First', 'Print("first"):'), 'First'),
+    inline(program('Second', 'Print(OnlinePlayers):', declarations), 'Second')
+  ], files: {'/players.json': () => players}});
+  succeeded(result);
+  assert.deepEqual(result.prints, []);
+  finishDownload('{"players":{"online":12,"max":40}}');
+  await new Promise(resolve => setImmediate(resolve));
+  result.resume();
+  assert.deepEqual(result.prints, ['first', '12/40']);
+  assert.deepEqual(result.reports, []);
+  assert.equal(canonicalFetchCount(result, '/players.json'), 1);
+  result.close();
+});
+
 await test('a later startup failure disposes already-started entry tasks and bindings', async () => {
   const result = await page({scripts: [external('/First.zsharp'), external('/Second.zsharp')], files: {
     '/First.zsharp': program('First', 'Browser.button.clicked: ( Print("must not click"): ): wait(5s): Print("must not resume"): '),

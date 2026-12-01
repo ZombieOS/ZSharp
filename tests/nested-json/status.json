@@ -1,0 +1,12 @@
+{
+  "src_record": {
+    "details": { "eula-blocked": false },
+    "samples": [3, 900719925474099312345],
+    "item": ["1d", "2d", "3d", "4d"],
+    "port": 25565,
+    "host": "localhost"
+  },
+  "port": 900719925474099398765,
+  "empty": [],
+  "players": { "online": 7, "max": 20 }
+}

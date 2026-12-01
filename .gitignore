@@ -1,9 +1,9 @@
 # Native builds
 /build/
+/build-*/
 /out/
 /_CPack_Packages/
-/build-interop-managed/
-/build-tools/
+/a.out
 /native/interop/csharp/bin/
 /native/interop/csharp/obj/
 /tests/interop-managed/bin/

@@ -9,7 +9,7 @@
 
 static const unsigned char BYTECODE_MAGIC[4] = {'Z', 'S', 'B', 'C'};
 static const uint16_t BYTECODE_MAJOR = 0;
-static const uint16_t BYTECODE_MINOR = 26;
+static const uint16_t BYTECODE_MINOR = 27;
 
 int zsharp_call_target_decode(const char *text, ZSharpInstruction *target,
                              char *storage, size_t storage_size,
@@ -169,6 +169,15 @@ static void free_window(ZSharpWindow *window) {
     free(window->name);
 }
 
+static void free_json_fields(ZSharpJsonField *fields, size_t field_count) {
+    size_t index;
+    for (index = 0; index < field_count; index++) {
+        free(fields[index].name);
+        free_json_fields(fields[index].fields, fields[index].field_count);
+    }
+    free(fields);
+}
+
 void zsharp_program_free(ZSharpProgram *program) {
     size_t room_index;
     free(program->project_id);
@@ -190,13 +199,8 @@ void zsharp_program_free(ZSharpProgram *program) {
         for (import_index = 0; import_index < room->json_schema_count;
              import_index++) {
             ZSharpJsonSchema *schema = &room->json_schemas[import_index];
-            size_t field_index;
             free(schema->name);
-            for (field_index = 0; field_index < schema->field_count;
-                 field_index++) {
-                free(schema->fields[field_index].name);
-            }
-            free(schema->fields);
+            free_json_fields(schema->fields, schema->field_count);
         }
         free(room->json_schemas);
         for (variable_index = 0; variable_index < room->variable_count;
@@ -266,8 +270,16 @@ ZSharpJsonSchema *zsharp_room_add_json_schema(ZSharpRoom *room) {
     ADD_ITEM(room, json_schemas, json_schema_count, ZSharpJsonSchema);
 }
 
-ZSharpJsonField *zsharp_json_schema_add_field(ZSharpJsonSchema *schema) {
-    ADD_ITEM(schema, fields, field_count, ZSharpJsonField);
+ZSharpJsonField *zsharp_json_fields_add_field(ZSharpJsonField **fields,
+                                             size_t *field_count) {
+    ZSharpJsonField *resized =
+        realloc(*fields, (*field_count + 1) * sizeof(**fields));
+    ZSharpJsonField *field;
+    if (resized == NULL) return NULL;
+    *fields = resized;
+    field = &resized[(*field_count)++];
+    memset(field, 0, sizeof(*field));
+    return field;
 }
 
 ZSharpFunction *zsharp_room_add_function(ZSharpRoom *room) {
@@ -324,6 +336,23 @@ static int write_string(FILE *file, const char *text) {
     size_t length = text == NULL ? 0 : strlen(text);
     return length <= UINT32_MAX && write_u32(file, (uint32_t)length) &&
            (length == 0 || write_bytes(file, text, length));
+}
+
+static int write_json_fields(FILE *file, const ZSharpJsonField *fields,
+                             size_t field_count, size_t depth) {
+    size_t index;
+    if (field_count > UINT32_MAX ||
+        !write_u32(file, (uint32_t)field_count)) return 0;
+    for (index = 0; index < field_count; index++) {
+        const ZSharpJsonField *field = &fields[index];
+        if (!write_string(file, field->name) ||
+            !write_u8(file, (uint8_t)field->type)) return 0;
+        if (field->type == ZVALUE_OBJECT &&
+            (depth >= ZSHARP_JSON_SCHEMA_MAX_DEPTH ||
+             !write_json_fields(file, field->fields, field->field_count,
+                                depth + 1))) return 0;
+    }
+    return 1;
 }
 
 static int write_instruction(FILE *file,
@@ -398,6 +427,7 @@ static int write_instruction(FILE *file,
         case ZOP_UI_SET_VALUE:
             return write_string(file, instruction->operand);
         case ZOP_JSON_LOAD:
+        case ZOP_JSON_PARSE:
             return write_string(file, instruction->operand);
         case ZOP_RANDOM:
         case ZOP_MATH:
@@ -667,17 +697,10 @@ int zsharp_bytecode_write(
              ok && import_index < room->json_schema_count; import_index++) {
             const ZSharpJsonSchema *schema =
                 &room->json_schemas[import_index];
-            size_t field_index;
             ok = write_u8(file, (uint8_t)(schema->is_public != 0)) &&
                  write_string(file, schema->name) &&
-                 schema->field_count <= UINT32_MAX &&
-                 write_u32(file, (uint32_t)schema->field_count);
-            for (field_index = 0;
-                 ok && field_index < schema->field_count; field_index++) {
-                ok = write_string(file, schema->fields[field_index].name) &&
-                     write_u8(file,
-                              (uint8_t)schema->fields[field_index].type);
-            }
+                 write_json_fields(file, schema->fields, schema->field_count,
+                                   0);
         }
         ok = ok &&
              room->variable_count <= UINT32_MAX &&
@@ -802,7 +825,40 @@ static int read_string(FILE *file, char **text) {
     return 1;
 }
 
-static int read_instruction(FILE *file, ZSharpInstruction *instruction) {
+static int read_json_fields(FILE *file, ZSharpJsonField **fields,
+                            size_t *field_count, size_t depth, uint16_t minor) {
+    uint32_t count, index;
+    if (!read_u32(file, &count) || count > 1000000u) return 0;
+    for (index = 0; index < count; index++) {
+        ZSharpJsonField *field = zsharp_json_fields_add_field(fields,
+                                                         field_count);
+        uint8_t type;
+        if (field == NULL || !read_string(file, &field->name) ||
+            !read_u8(file, &type)) return 0;
+        field->type = (ZSharpValueType)type;
+        switch (field->type) {
+            case ZVALUE_TEXT:
+            case ZVALUE_NUMBER:
+            case ZVALUE_STATUS:
+                break;
+            case ZVALUE_TEXT_ARRAY:
+            case ZVALUE_NUMBER_ARRAY:
+                if (minor < 27) return 0;
+                break;
+            case ZVALUE_OBJECT:
+                if (minor < 27 || depth >= ZSHARP_JSON_SCHEMA_MAX_DEPTH ||
+                    !read_json_fields(file, &field->fields, &field->field_count,
+                                      depth + 1, minor)) return 0;
+                break;
+            default:
+                return 0;
+        }
+    }
+    return 1;
+}
+
+static int read_instruction(FILE *file, ZSharpInstruction *instruction,
+                            uint16_t minor) {
     uint8_t op = 0;
     uint32_t value = 0;
     if (!read_u8(file, &op)) {
@@ -881,6 +937,8 @@ static int read_instruction(FILE *file, ZSharpInstruction *instruction) {
             return read_string(file, &instruction->operand);
         case ZOP_JSON_LOAD:
             return read_string(file, &instruction->operand);
+        case ZOP_JSON_PARSE:
+            return minor >= 27 && read_string(file, &instruction->operand);
         case ZOP_RANDOM:
         case ZOP_MATH:
         case ZOP_REGEX:
@@ -1170,8 +1228,8 @@ int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
          memcmp(magic, BYTECODE_MAGIC, sizeof(magic)) == 0 &&
          read_u16(file, &major) && read_u16(file, &minor) &&
          major == BYTECODE_MAJOR &&
-         (minor == 14 || minor == 15 || minor == 16 || minor == 18 || minor == 19 || minor == 20 || minor == 21 || minor == 22 || minor == 23 || minor == 24 || minor == 25 ||
-          minor == BYTECODE_MINOR) &&
+         (minor == 14 || minor == 15 || minor == 16 ||
+          (minor >= 18 && minor <= BYTECODE_MINOR)) &&
          read_string(file, &program->project_id) &&
          read_bytes(file, program->project_identity,
                     sizeof(program->project_identity));
@@ -1252,25 +1310,11 @@ int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
              schema_index++) {
             ZSharpJsonSchema *schema = zsharp_room_add_json_schema(room);
             uint8_t is_public = 0;
-            uint32_t field_count = 0;
-            uint32_t field_index;
             ok = schema != NULL && read_u8(file, &is_public) &&
                  read_string(file, &schema->name) &&
-                 read_u32(file, &field_count) && field_count <= 1000000u;
+                 read_json_fields(file, &schema->fields, &schema->field_count,
+                                  0, minor);
             if (schema != NULL) schema->is_public = is_public != 0;
-            for (field_index = 0; ok && field_index < field_count;
-                 field_index++) {
-                ZSharpJsonField *field =
-                    zsharp_json_schema_add_field(schema);
-                uint8_t field_type = 0;
-                ok = field != NULL && read_string(file, &field->name) &&
-                     read_u8(file, &field_type) &&
-                     (field_type == ZVALUE_TEXT ||
-                      field_type == ZVALUE_NUMBER ||
-                      field_type == ZVALUE_STATUS);
-                if (field != NULL)
-                    field->type = (ZSharpValueType)field_type;
-            }
         }
         ok = ok &&
              read_u32(file, &variable_count) && variable_count <= 1000000u;
@@ -1347,7 +1391,8 @@ int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
                  instruction_index++) {
                 ZSharpInstruction *instruction =
                     zsharp_function_add_instruction(function);
-                ok = instruction != NULL && read_instruction(file, instruction);
+                ok = instruction != NULL &&
+                     read_instruction(file, instruction, minor);
             }
         }
     }
