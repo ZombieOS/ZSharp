@@ -1,0 +1,11 @@
+zsharp = type.settings
+
+Project: "Native web example":
+PID: "native_web_example":
+Version: [1.0.0.0]:
+Authors: ["Z#"]:
+Description: "Loopback HTTP, routing and session example":
+ZSharp: [2.0.0.0]:
+
+Dependencies (
+):

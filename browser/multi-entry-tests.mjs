@@ -445,6 +445,17 @@ await test('desktop Application.Quit instructions are explicitly rejected by bro
   failed(result, /Application.Quit.*desktop.*not supported in bZVM/i);
 });
 
+await test('OnSceneChange is explicitly rejected by browser WASM', async () => {
+  const result = await page({scripts: [inline(program('Main', 'OnSceneChange ( Print("entered"): )'))]});
+  failed(result, /OnSceneChange.*native Z# game.*not supported in bZVM/i);
+});
+
+await test('object script Attr is explicitly rejected by browser WASM', async () => {
+  const source = 'zsharp = type.script noticed room GameObject[] ( noticed Attr[type]: noticed brain Start[] ( Print(Attr[type]): ) )';
+  const result = await page({scripts: [inline(source)]});
+  failed(result, /Attr.*native game object.*not supported in bZVM/i);
+});
+
 await test('desktop speech, microphone, speaker and desktop imports are rejected before browser startup', async () => {
   for (const family of ['Speech', 'Microphone', 'Speaker', 'Desktop']) {
     const result = await page({scripts: [inline(program('Main', 'Print("must not run"):', `import ZSharp.${family}():`))]});
@@ -462,6 +473,17 @@ await test('desktop system instructions cannot execute in browser WASM', async (
   ]) {
     const result = await page({scripts: [inline(program('Main', body, `import ZSharp.${family}():`))]});
     failed(result, /desktop.*(?:not supported|not available) in bZVM/i);
+    assert.deepEqual(result.prints, []);
+  }
+});
+
+await test('native Multiplayer imports and instructions are rejected before any browser entry starts', async () => {
+  for (const body of ['Print("must not run"):', 'Multiplayer.host(24567):']) {
+    const result = await page({scripts: [
+      inline(program('First', 'Print("first entry must not run"):')),
+      inline(program('Second', body, 'import ZSharp.Multiplayer():'))
+    ]});
+    failed(result, /Multiplayer.*native ZVM.*not supported in bZVM/i);
     assert.deepEqual(result.prints, []);
   }
 });

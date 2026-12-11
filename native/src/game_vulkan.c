@@ -1,6 +1,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "game_vulkan.h"
+#include "game_avatar.h"
 #include "game_projection.h"
 
 #ifdef ZSHARP_HAS_GAME_RUNTIME
@@ -87,6 +88,7 @@ typedef struct ZSharpCachedTriangle {
 typedef struct ZSharpMeshCache {
     char *path;
     ufbx_scene *scene;
+    ZSharpGameAvatarRig *avatar_rig;
     ZSharpCachedTriangle *triangles;
     size_t triangle_count;
     float source_extent[3];
@@ -1117,6 +1119,16 @@ static int compare_bone_overrides(const void *left, const void *right) {
     return (a->node_id > b->node_id) - (a->node_id < b->node_id);
 }
 
+static ufbx_scene *evaluate_avatar_pose(ZSharpMeshCache *mesh,
+                                       const ZSharpGameRenderFrame *frame,
+                                       const ZSharpGameRenderObject *object,
+                                       char *error, size_t error_size) {
+    if (mesh->avatar_rig == NULL)
+        mesh->avatar_rig = zsharp_game_avatar_rig(mesh->scene);
+    return zsharp_game_avatar_skin(mesh->scene, mesh->avatar_rig, frame->avatar_frame,
+        object, mesh->source_extent, error, error_size);
+}
+
 /* ufbx evaluates the entire bone hierarchy and performs weighted vertex
    skinning. This keeps child bones and vertices with multiple influences in
    sync, rather than rotating each mesh triangle around a single pivot. */
@@ -1229,7 +1241,9 @@ static int render_mesh(ZSharpGameVulkan *renderer,
     char pose_error[256] = {0};
     size_t face_count = 0, index;
     if (mesh == NULL) return 0;
-    posed = evaluate_bone_pose(mesh, object, pose_error, sizeof(pose_error));
+    posed = object->xr_avatar
+        ? evaluate_avatar_pose(mesh, frame, object, pose_error, sizeof(pose_error))
+        : evaluate_bone_pose(mesh, object, pose_error, sizeof(pose_error));
     if (pose_error[0] != '\0') {
         renderer_error(error, error_size, pose_error);
         return 0;
@@ -1246,6 +1260,8 @@ static int render_mesh(ZSharpGameVulkan *renderer,
         float points[3][3];
         const char *texture_path;
         int corner;
+        if (object->xr_avatar && zsharp_game_avatar_hides_material(triangle->material))
+            continue;
         for (corner = 0; corner < 3; corner++) {
             if (posed != NULL && triangle->node->mesh != NULL &&
                 triangle->node->mesh->skin_deformers.count > 0) {
@@ -1338,16 +1354,16 @@ static int render_before(const ZSharpGameRenderFrame *frame,
     return a_depth > b_depth;
 }
 
-static SDL_Texture *load_sprite(ZSharpGameVulkan *renderer,
-                                const ZSharpGameRenderFrame *frame,
-                                const char *relative, char *error,
-                                size_t error_size) {
+static ZSharpTextureCache *cache_sprite(ZSharpGameVulkan *renderer,
+                                       const ZSharpGameRenderFrame *frame,
+                                       const char *relative, char *error,
+                                       size_t error_size) {
     ZSharpTextureCache *cached;
     size_t root_length;
     size_t relative_length;
     char *path;
     SDL_Surface *surface;
-    SDL_Texture *texture;
+    SDL_Texture *texture = NULL;
     if (relative == NULL || relative[0] == '\0' ||
         frame->project_root == NULL) {
         renderer_error(error, error_size,
@@ -1366,7 +1382,7 @@ static SDL_Texture *load_sprite(ZSharpGameVulkan *renderer,
     for (cached = renderer->textures; cached != NULL; cached = cached->next) {
         if (strcmp(cached->path, path) == 0) {
             free(path);
-            return cached->texture;
+            return cached;
         }
     }
     surface = SDL_LoadBMP(path);
@@ -1389,18 +1405,20 @@ static SDL_Texture *load_sprite(ZSharpGameVulkan *renderer,
         free(path);
         return NULL;
     }
-    texture = renderer->gpu.device ? SDL_CreateTexture(renderer->renderer,
-        SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STATIC,surface->w,surface->h) :
-        SDL_CreateTextureFromSurface(renderer->renderer, surface);
-    if(texture && renderer->gpu.device && !game_gpu_upload(&renderer->gpu,texture,
-         surface->pixels,surface->w,surface->h,surface->pitch)) {
-        SDL_DestroyTexture(texture);texture=NULL;
-    }
-    if (texture == NULL) {
-        renderer_error(error, error_size, SDL_GetError());
-        SDL_DestroySurface(surface);
-        free(path);
-        return NULL;
+    if (renderer->renderer) {
+        texture = renderer->gpu.device ? SDL_CreateTexture(renderer->renderer,
+            SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STATIC,surface->w,surface->h) :
+            SDL_CreateTextureFromSurface(renderer->renderer, surface);
+        if(texture && renderer->gpu.device && !game_gpu_upload(&renderer->gpu,texture,
+             surface->pixels,surface->w,surface->h,surface->pitch)) {
+            SDL_DestroyTexture(texture);texture=NULL;
+        }
+        if (texture == NULL) {
+            renderer_error(error, error_size, SDL_GetError());
+            SDL_DestroySurface(surface);
+            free(path);
+            return NULL;
+        }
     }
     cached = (ZSharpTextureCache *)calloc(1, sizeof(*cached));
     if (cached == NULL) {
@@ -1415,7 +1433,15 @@ static SDL_Texture *load_sprite(ZSharpGameVulkan *renderer,
     cached->surface = surface;
     cached->next = renderer->textures;
     renderer->textures = cached;
-    return texture;
+    return cached;
+}
+
+static SDL_Texture *load_sprite(ZSharpGameVulkan *renderer,
+                                const ZSharpGameRenderFrame *frame,
+                                const char *relative, char *error,
+                                size_t error_size) {
+    ZSharpTextureCache *cached = cache_sprite(renderer, frame, relative, error, error_size);
+    return cached ? cached->texture : NULL;
 }
 
 static int world_triangle(ZSharpGameVulkan *renderer,
@@ -1444,9 +1470,9 @@ static int world_triangle(ZSharpGameVulkan *renderer,
     triangle.color[0]=color.r;triangle.color[1]=color.g;triangle.color[2]=color.b;triangle.color[3]=color.a;
     memcpy(triangle.points,points,sizeof(triangle.points));memcpy(triangle.uv,uv,sizeof(triangle.uv));
     if(texture_path && *texture_path) {
-        SDL_Texture *texture=load_sprite(renderer,frame,texture_path,error,capacity);
-        SDL_Surface *surface;if(!texture)return 0;surface=raster_surface(renderer,texture);
-        if(!surface){renderer_error(error,capacity,"missing cached texture surface");return 0;}
+        ZSharpTextureCache *cached = cache_sprite(renderer, frame, texture_path, error, capacity);
+        if (!cached) return 0;
+        SDL_Surface *surface = cached->surface;
         triangle.texture_key=surface;triangle.pixels=surface->pixels;
         triangle.texture_width=surface->w;triangle.texture_height=surface->h;triangle.texture_pitch=surface->pitch;
     }
@@ -1693,10 +1719,15 @@ int zsharp_game_vulkan_world_filtered(ZSharpGameVulkan *renderer,const ZSharpGam
             }
         } else if(o->shape==ZGAME_SHAPE_MESH) {
             ZSharpMeshCache *mesh=load_mesh(renderer,&frame,o->mesh_path,error,capacity);ufbx_scene *posed;char pose_error[256]={0};size_t t;
-            if(!mesh)return 0;posed=evaluate_bone_pose(mesh,o,pose_error,sizeof(pose_error));
+            if (!mesh) return 0;
+            posed = o->xr_avatar
+                ? evaluate_avatar_pose(mesh, &frame, o, pose_error, sizeof(pose_error))
+                : evaluate_bone_pose(mesh, o, pose_error, sizeof(pose_error));
             if(*pose_error){renderer_error(error,capacity,pose_error);return 0;}
             for(t=0;t<mesh->triangle_count;t++) {
                 const ZSharpCachedTriangle *source=&mesh->triangles[t];float points[3][3],tex[3][2];int ok;
+                if (o->xr_avatar && zsharp_game_avatar_hides_material(source->material))
+                    continue;
                 for(corner=0;corner<3;corner++) {
                     if(posed && source->node->mesh && source->node->mesh->skin_deformers.count) {
                         const ufbx_node *node=posed->nodes.data[source->node->typed_id];const ufbx_mesh *skinned=node->mesh;
@@ -2110,6 +2141,15 @@ static int raster_regression(void) {
     return ok;
 }
 
+#ifdef ZSHARP_HAS_OPENXR
+ZSharpGameVulkan *zsharp_game_vulkan_create_world(char *error, size_t capacity) {
+    ZSharpGameVulkan *renderer = calloc(1, sizeof(*renderer));
+    if (!renderer) renderer_error(error, capacity, "out of memory");
+    else renderer->shadows.uncached_shadows = getenv("ZSHARP_GAME_UNCACHED_SHADOWS") != NULL;
+    return renderer;
+}
+#endif
+
 ZSharpGameVulkan *zsharp_game_vulkan_create(SDL_Window *window, char *error,
                                              size_t error_size) {
     ZSharpGameVulkan *renderer;
@@ -2493,6 +2533,7 @@ void zsharp_game_vulkan_destroy(ZSharpGameVulkan *renderer) {
     while (mesh != NULL) {
         ZSharpMeshCache *next = mesh->next;
         ufbx_free_scene(mesh->scene);
+        free(mesh->avatar_rig);
         free(mesh->triangles);
         free(mesh->path);
         free(mesh);

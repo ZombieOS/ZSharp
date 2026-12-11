@@ -4,6 +4,9 @@
 #include "zsharp_cpp.h"
 #include "zsharp_c.h"
 #include "decimal.h"
+#include "game_model.h"
+#include "game_addons.h"
+#include "lexer.h"
 #include "game_runtime.h"
 #include "time_api.h"
 #include "system_ops.h"
@@ -16,6 +19,16 @@
 #include "interop_script.h"
 #include "hash.h"
 #include "project.h"
+#include "multiplayer.h"
+#include "web_ops.h"
+#ifdef ZSHARP_NATIVE_WEB
+#include "web_env.h"
+#include "web_data.h"
+#include "web_server.h"
+#endif
+#ifdef ZSHARP_PLAYER_ONLY
+#include "player_runtime.h"
+#endif
 #include "updater.h"
 #include "window.h"
 #include "window_style.h"
@@ -28,6 +41,7 @@
 #include <math.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,6 +115,7 @@ typedef struct RuntimeField {
     ZSharpVariable *definition;
     RuntimeValue value;
     int is_json_object;
+    int json_omitted;
 } RuntimeField;
 
 typedef struct RuntimeObject {
@@ -113,7 +128,16 @@ typedef struct RuntimeObject {
     int foreign_released;
 } RuntimeObject;
 
+typedef struct RuntimeTextBlock {
+    struct RuntimeTextBlock *previous;
+    size_t used;
+    size_t capacity;
+    char bytes[];
+} RuntimeTextBlock;
+
 typedef struct RuntimeHeap {
+    RuntimeTextBlock *text_block;
+    /* Large buffers and smaller buffers already referenced by a waiting task. */
     char **texts;
     size_t text_count;
     ZSharpVariable **arrays;
@@ -134,6 +158,8 @@ typedef struct RuntimeForeignScope {
     char *module;
     char *resolved_root;
     char *local_module;
+    char *packaged_library;
+    int quest_cpp;
 } RuntimeForeignScope;
 
 typedef struct RuntimeSpeechService {
@@ -142,11 +168,19 @@ typedef struct RuntimeSpeechService {
 } RuntimeSpeechService;
 
 typedef struct RuntimeModuleCache {
+#ifdef ZSHARP_NATIVE_WEB
+    ZSharpWebServer *web_server;
+    ZSharpWebServer **shared_server;
+    ZSharpWebRequest *web_request;
+    ZSharpWebData *web_data;
+    struct WebDispatch *web_dispatch;
+#endif
     RuntimeModule *modules;
     size_t module_count;
     RuntimeForeignScope *foreign_scopes;
     size_t foreign_scope_count;
     const ZSharpWindowRuntime *window_runtime;
+    const ZSharpActivePlacement *placement;
     ZSharpSettings callback_settings;
     int callback_settings_loaded;
     struct RuntimeNativeService *services;
@@ -155,12 +189,25 @@ typedef struct RuntimeModuleCache {
     struct RuntimeNetworkService *network;
     size_t network_count;
     uint64_t network_poll;
+    ZSharpMultiplayer *multiplayer;
+    int headless;
+    char multiplayer_sender[32];
     struct WindowTaskYield *window_yield;
     RuntimeSpeechService *speech;
     size_t speech_count;
     struct InteropVMState *interop;
     struct RuntimeModuleCache *interop_owner;
 } RuntimeModuleCache;
+
+#ifdef _WIN32
+static SRWLOCK multiplayer_lock = SRWLOCK_INIT;
+#define LOCK_MULTIPLAYER() AcquireSRWLockExclusive(&multiplayer_lock)
+#define UNLOCK_MULTIPLAYER() ReleaseSRWLockExclusive(&multiplayer_lock)
+#else
+static pthread_mutex_t multiplayer_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK_MULTIPLAYER() pthread_mutex_lock(&multiplayer_lock)
+#define UNLOCK_MULTIPLAYER() pthread_mutex_unlock(&multiplayer_lock)
+#endif
 
 typedef struct RuntimeNetworkService {
     ZSharpProgram *owner;
@@ -189,18 +236,39 @@ static int system_operation_blocks(const ZSharpSystemOperation *operation);
 static char *heap_add_text(RuntimeHeap *heap, char *text);
 
 static int resolve_foreign_scope(RuntimeModuleCache *cache, const char *root, const char *module,
-    const char **resolved_root, const char **local_module, char *error, size_t error_size) {
+    const char *language,
+    const char **resolved_root, const char **local_module, const char **packaged_library,
+    char *error, size_t error_size) {
     RuntimeForeignScope scope = {0}, *resized;
     const char *local;
     size_t index;
+#if defined(ZSHARP_PLAYER_ONLY) && defined(ZSHARP_ANDROID_OPENXR)
+    scope.quest_cpp = strcmp(language, "cpp") == 0;
+#else
+    (void)language;
+#endif
+    if (root == NULL || module == NULL || *module == '\0') {
+        snprintf(error, error_size, "invalid foreign module path");
+        return 0;
+    }
     for (index = 0; index < cache->foreign_scope_count; index++) {
         RuntimeForeignScope *item = &cache->foreign_scopes[index];
-        if (strcmp(item->owner_root, root) == 0 && strcmp(item->module, module) == 0) {
+        if (item->quest_cpp == scope.quest_cpp &&
+            strcmp(item->owner_root, root) == 0 && strcmp(item->module, module) == 0) {
             *resolved_root = item->resolved_root; *local_module = item->local_module;
+            *packaged_library = item->packaged_library;
             return 1;
         }
     }
     if (!zsharp_project_foreign_root(root, module, &scope.resolved_root, &local, error, error_size)) return 0;
+#if defined(ZSHARP_PLAYER_ONLY) && defined(ZSHARP_ANDROID_OPENXR)
+    scope.packaged_library = zsharp_player_quest_native_module(scope.resolved_root, local,
+                                                               language, error, error_size);
+    if (scope.packaged_library == NULL) {
+        free(scope.resolved_root);
+        return 0;
+    }
+#endif
     scope.owner_root = zsharp_copy_text(root, strlen(root));
     scope.module = zsharp_copy_text(module, strlen(module));
     scope.local_module = zsharp_copy_text(local, strlen(local));
@@ -211,9 +279,11 @@ static int resolve_foreign_scope(RuntimeModuleCache *cache, const char *root, co
     cache->foreign_scopes = resized;
     resized[cache->foreign_scope_count++] = scope;
     *resolved_root = scope.resolved_root; *local_module = scope.local_module;
+    *packaged_library = scope.packaged_library;
     return 1;
 failed:
     free(scope.owner_root); free(scope.module); free(scope.local_module); free(scope.resolved_root);
+    free(scope.packaged_library);
     snprintf(error, error_size, "out of memory"); return 0;
 }
 static ZSharpVariable *heap_add_array(RuntimeHeap *heap,
@@ -560,7 +630,7 @@ static int python_worker_start(const char *python, const char *bridge) {
     startup.hStdInput = child_input;
     startup.hStdOutput = child_output;
     startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    snprintf(command, sizeof(command), "\"%s\" -u \"%s\" --worker", python, bridge);
+    snprintf(command, sizeof(command), "\"%s\" -B -u \"%s\" --worker", python, bridge);
     if (!CreateProcessA(NULL, command, NULL, NULL, TRUE,
                         CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &startup, &process)) goto fail;
     python_worker_job = CreateJobObjectA(NULL, NULL);
@@ -590,7 +660,7 @@ static int python_worker_start(const char *python, const char *bridge) {
         close(sockets[0]);
         dup2(sockets[1], STDIN_FILENO); dup2(sockets[1], STDOUT_FILENO);
         if (sockets[1] > STDERR_FILENO) close(sockets[1]);
-        execlp(python, python, "-u", bridge, "--worker", (char *)NULL);
+        execlp(python, python, "-B", "-u", bridge, "--worker", (char *)NULL);
         _exit(127);
     }
     close(sockets[1]);
@@ -611,13 +681,51 @@ fail:
 #endif
 }
 
+static int python_worker_write(const char *data, size_t size) {
+    size_t sent = 0;
+    while (sent < size) {
+#ifdef _WIN32
+        DWORD count;
+        if (!WriteFile(python_worker_input, data + sent, (DWORD)(size - sent), &count, NULL) || !count) return 0;
+#else
+        ssize_t count = send(python_worker_socket, data + sent, size - sent,
+#ifdef MSG_NOSIGNAL
+                             MSG_NOSIGNAL
+#else
+                             0
+#endif
+        );
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return 0;
+#endif
+        sent += count;
+    }
+    return 1;
+}
+
+static int python_worker_read(char *data, size_t size) {
+    size_t index = 0;
+    while (index < size) {
+#ifdef _WIN32
+        DWORD count;
+        if (!ReadFile(python_worker_output, data + index, (DWORD)(size - index), &count, NULL) || !count) return 0;
+#else
+        ssize_t count = recv(python_worker_socket, data + index, size - index, 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return 0;
+#endif
+        index += count;
+    }
+    return 1;
+}
+
 static int python_worker_request(const char *python, const char *bridge,
                                  const char *module, const char *function,
                                  const char *input, const char *output) {
     const char *fields[4] = {module, function, input, output};
     const char *hex = "0123456789abcdef";
     char request[22000], ack[5];
-    size_t used = 0, field, index, sent = 0;
+    size_t used = 0, field, index;
     if (!python_worker_start(python, bridge)) return 0;
     for (field = 0; field < 4; field++) {
         for (index = 0; fields[field][index]; index++) {
@@ -627,38 +735,60 @@ static int python_worker_request(const char *python, const char *bridge,
         }
         request[used++] = field == 3 ? '\n' : '\t';
     }
-    while (sent < used) {
-#ifdef _WIN32
-        DWORD count;
-        if (!WriteFile(python_worker_input, request + sent, (DWORD)(used - sent), &count, NULL) || !count) goto failed;
-#else
-        ssize_t count = send(python_worker_socket, request + sent, used - sent,
-#ifdef MSG_NOSIGNAL
-                             MSG_NOSIGNAL
-#else
-                             0
-#endif
-        );
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) goto failed;
-#endif
-        sent += count;
-    }
-    for (index = 0; index < sizeof(ack);) {
-#ifdef _WIN32
-        DWORD count;
-        if (!ReadFile(python_worker_output, ack + index, (DWORD)(sizeof(ack) - index), &count, NULL) || !count) goto failed;
-#else
-        ssize_t count = recv(python_worker_socket, ack + index, sizeof(ack) - index, 0);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) goto failed;
-#endif
-        index += count;
-    }
-    if (memcmp(ack, "DONE\n", sizeof(ack)) == 0) return 1;
-failed:
+    if (python_worker_write(request, used) && python_worker_read(ack, sizeof(ack)) &&
+        memcmp(ack, "DONE\n", sizeof(ack)) == 0) return 1;
     python_worker_cleanup();
     return 0;
+}
+
+/* Network data uses the private worker transport. In particular, request
+ * headers and bodies never enter the generic foreign-call file protocol. */
+static char *python_worker_network(const char *scope, const char *operation,
+                                  const char *payload, char *error,
+                                  size_t error_size) {
+    enum { frame_limit = 8 * 1024 * 1024 };
+    char python[2048] = {0}, bridge[2048] = {0};
+    char header[14], *reply = NULL;
+    size_t scope_size = strlen(scope) + 1, op_size = strlen(operation) + 1;
+    size_t payload_size = strlen(payload), size = 0, index;
+    int good;
+    if (payload_size > frame_limit - scope_size - op_size) {
+        snprintf(error, error_size, "network request exceeds the worker limit");
+        return NULL;
+    }
+    if (!python_runtime_paths(python, sizeof(python), bridge, sizeof(bridge),
+                              error, error_size)) {
+        if (error[0] == '\0') snprintf(error, error_size, "the bundled Python bridge is missing");
+        return NULL;
+    }
+    snprintf(header, sizeof(header), "NET %08lx\n", (unsigned long)(scope_size + op_size + payload_size));
+    PYTHON_LOCK();
+    if (!python_worker_start(python, bridge) || !python_worker_write(header, 13) ||
+        !python_worker_write(scope, scope_size) || !python_worker_write(operation, op_size) ||
+        !python_worker_write(payload, payload_size) || !python_worker_read(header, 13)) goto failed;
+    good = memcmp(header, "OK  ", 4) == 0;
+    if (header[12] != '\n' || (!good && memcmp(header, "ERR ", 4) != 0)) goto failed;
+    for (index = 4; index < 12; index++) {
+        int digit = hex_value((unsigned char)header[index]);
+        if (digit < 0) goto failed;
+        size = (size << 4) | (size_t)digit;
+    }
+    if (size > frame_limit || (reply = malloc(size + 1)) == NULL ||
+        !python_worker_read(reply, size) || memchr(reply, '\0', size) != NULL) goto failed;
+    reply[size] = '\0';
+    if (!good) {
+        snprintf(error, error_size, "network worker: %s", reply);
+        free(reply);
+        reply = NULL;
+    }
+    PYTHON_UNLOCK();
+    return reply;
+failed:
+    free(reply);
+    python_worker_cleanup();
+    PYTHON_UNLOCK();
+    snprintf(error, error_size, "network worker communication failed; verify that the bundled helper matches ZVM");
+    return NULL;
 }
 
 static int execute_python_call_unlocked(const ZSharpProgram *program,
@@ -703,16 +833,6 @@ static int execute_python_call_unlocked(const ZSharpProgram *program,
              '/',
 #endif
              relative);
-    if(!strcmp(instruction->call_file,"@zsharp-network")) {
-        char *slash;
-        snprintf(module,sizeof(module),"%s",bridge);
-        slash=strrchr(module,'/');
-#ifdef _WIN32
-        {char *back=strrchr(module,'\\');if(back && (!slash || back>slash))slash=back;}
-#endif
-        if(!slash){snprintf(error,error_size,"networking worker path is invalid");return 0;}
-        strcpy(slash+1,"zsharp_network.py");
-    }
     snprintf(input_path, sizeof(input_path), "%s%c.zsharp-python-%lu-%lu.in",
              project_root,
 #ifdef _WIN32
@@ -797,7 +917,8 @@ static int execute_python_call_unlocked(const ZSharpProgram *program,
     memset(result, 0, sizeof(*result));
     if (strcmp(first_tab, "text") == 0) {
         decoded = hex_decode(second_tab);
-        if (decoded == NULL || heap_add_text(heap, decoded) == NULL) {
+        decoded = heap_add_text(heap, decoded);
+        if (decoded == NULL) {
             snprintf(error, error_size, "out of memory");
             free(response);
             return 0;
@@ -806,7 +927,8 @@ static int execute_python_call_unlocked(const ZSharpProgram *program,
         result->text = decoded;
     } else if (strcmp(first_tab, "number") == 0) {
         decoded = zsharp_copy_text(second_tab, strlen(second_tab));
-        if (decoded == NULL || heap_add_text(heap, decoded) == NULL) {
+        decoded = heap_add_text(heap, decoded);
+        if (decoded == NULL) {
             snprintf(error, error_size, "out of memory");
             free(response);
             return 0;
@@ -903,12 +1025,13 @@ static void *load_retained_native_library(const char *path) {
 static int execute_native_bridge_call(const ZSharpProgram *program,
                             const ZSharpInstruction *instruction,
                             const RuntimeValue *arguments,
-                            const char *project_root, RuntimeHeap *heap,
+                            const char *project_root, const char *packaged_library, RuntimeHeap *heap,
                             RuntimeModuleCache *cache, const char *owner_root,
                             int native_language, RuntimeValue *result, char *error,
                             size_t error_size) {
     char relative[1024];
-    char library_path[2048];
+    char desktop_library[2048];
+    const char *library_path = packaged_library;
     const char *module_name = instruction->call_file;
     size_t project_length = program->project_id == NULL ? 0
         : strlen(program->project_id);
@@ -929,28 +1052,31 @@ static int execute_native_bridge_call(const ZSharpProgram *program,
                          native_language == 2 ? "zc" :
                          native_language == 3 ? "zkt" : "zcpp";
     int ok = 0;
-    if (project_length > 0 &&
-        strncmp(module_name, program->project_id, project_length) == 0 &&
-        module_name[project_length] == '.')
-        module_name += project_length + 1;
-    snprintf(relative, sizeof(relative), "%s", module_name);
-    for (index = 0; relative[index] != '\0'; index++)
-        if (relative[index] == '.') relative[index] =
+    if (library_path == NULL) {
+        if (project_length > 0 &&
+            strncmp(module_name, program->project_id, project_length) == 0 &&
+            module_name[project_length] == '.')
+            module_name += project_length + 1;
+        snprintf(relative, sizeof(relative), "%s", module_name);
+        for (index = 0; relative[index] != '\0'; index++)
+            if (relative[index] == '.') relative[index] =
 #ifdef _WIN32
-            '\\';
+                '\\';
 #else
-            '/';
+                '/';
 #endif
 #ifdef _WIN32
-    snprintf(library_path, sizeof(library_path), "%s\\%s.%s.dll",
-             project_root, relative, suffix);
+        snprintf(desktop_library, sizeof(desktop_library), "%s\\%s.%s.dll",
+                 project_root, relative, suffix);
 #elif defined(__APPLE__)
-    snprintf(library_path, sizeof(library_path), "%s/%s.%s.dylib",
-             project_root, relative, suffix);
+        snprintf(desktop_library, sizeof(desktop_library), "%s/%s.%s.dylib",
+                 project_root, relative, suffix);
 #else
-    snprintf(library_path, sizeof(library_path), "%s/%s.%s.so",
-             project_root, relative, suffix);
+        snprintf(desktop_library, sizeof(desktop_library), "%s/%s.%s.so",
+                 project_root, relative, suffix);
 #endif
+        library_path = desktop_library;
+    }
     if (native_language == 0 || native_language == 2 || native_language == 3)
         library = load_retained_native_library(library_path);
     else {
@@ -1061,7 +1187,8 @@ static int execute_native_bridge_call(const ZSharpProgram *program,
                                      cpp_result.text,
                                      strlen(cpp_result.text == NULL ? "" :
                                             cpp_result.text));
-        if (copy == NULL || heap_add_text(heap, copy) == NULL) {
+        copy = heap_add_text(heap, copy);
+        if (copy == NULL) {
             snprintf(error, error_size, "out of memory");
             goto cleanup;
         }
@@ -1085,7 +1212,8 @@ static int execute_native_bridge_call(const ZSharpProgram *program,
             buffer[1] = '\0';
         }
         copy = zsharp_copy_text(buffer, strlen(buffer));
-        if (copy == NULL || heap_add_text(heap, copy) == NULL) {
+        copy = heap_add_text(heap, copy);
+        if (copy == NULL) {
             snprintf(error, error_size, "out of memory");
             goto cleanup;
         }
@@ -1215,7 +1343,8 @@ static int read_lua_result(lua_State *state, RuntimeHeap *heap,
             return 0;
         }
         copy = zsharp_copy_text(text, length);
-        if (copy == NULL || heap_add_text(heap, copy) == NULL) return 0;
+        copy = heap_add_text(heap, copy);
+        if (copy == NULL) return 0;
         result->type = ZVALUE_TEXT;
         result->text = copy;
     } else if (lua_type(state, -1) == LUA_TBOOLEAN) {
@@ -1227,7 +1356,8 @@ static int read_lua_result(lua_State *state, RuntimeHeap *heap,
         double number = (double)lua_tonumber(state, -1);
         snprintf(buffer, sizeof(buffer), "%.17g", number);
         copy = zsharp_copy_text(buffer, strlen(buffer));
-        if (copy == NULL || heap_add_text(heap, copy) == NULL) return 0;
+        copy = heap_add_text(heap, copy);
+        if (copy == NULL) return 0;
         result->type = ZVALUE_NUMBER;
         result->number_text = copy;
         result->number = (int32_t)number;
@@ -1762,7 +1892,8 @@ static int execute_javascript_call(const ZSharpProgram *program,
         char *copy = text == NULL ? NULL :
             zsharp_copy_text(text, strlen(text));
         if (text != NULL) JS_FreeCString(context, text);
-        if (copy == NULL || heap_add_text(heap, copy) == NULL) goto cleanup;
+        copy = heap_add_text(heap, copy);
+        if (copy == NULL) goto cleanup;
         result->type = ZVALUE_TEXT;
         result->text = copy;
     } else if (JS_IsBool(returned)) {
@@ -1775,7 +1906,8 @@ static int execute_javascript_call(const ZSharpProgram *program,
         if (JS_ToFloat64(context, &number, returned) != 0) goto cleanup;
         snprintf(buffer, sizeof(buffer), "%.17g", number);
         copy = zsharp_copy_text(buffer, strlen(buffer));
-        if (copy == NULL || heap_add_text(heap, copy) == NULL) goto cleanup;
+        copy = heap_add_text(heap, copy);
+        if (copy == NULL) goto cleanup;
         result->type = ZVALUE_NUMBER;
         result->number_text = copy;
         result->number = (int32_t)number;
@@ -1893,9 +2025,36 @@ static RuntimeObject *create_object_from_values(
     size_t provider_count, RuntimeModuleCache *module_cache, unsigned depth,
     char *error, size_t error_size);
 
-static char *heap_add_text(RuntimeHeap *heap, char *text) {
-    char **resized = (char **)realloc(
-        heap->texts, (heap->text_count + 1) * sizeof(*heap->texts));
+static char *heap_take_text(RuntimeHeap *heap, char *text, size_t length) {
+    enum { small_text_limit = 128, first_block_size = 512, max_block_size = 16384 };
+    char **resized;
+    /* Small numbers and strings dominate tight loops. Store them together
+       while keeping their addresses stable. Large buffers transfer ownership
+       directly to avoid holding both copies of a file in RAM. */
+    if (length <= small_text_limit) {
+        RuntimeTextBlock *block = heap->text_block;
+        char *owned;
+        if (block == NULL || length > block->capacity - block->used) {
+            size_t capacity = block == NULL ? first_block_size : block->capacity;
+            if (block != NULL && capacity < max_block_size) capacity *= 2;
+            block = malloc(sizeof(*block) + capacity);
+            if (block == NULL) {
+                free(text);
+                return NULL;
+            }
+            block->previous = heap->text_block;
+            block->capacity = capacity;
+            block->used = 0;
+            heap->text_block = block;
+        }
+        owned = block->bytes + block->used;
+        memcpy(owned, text, length);
+        block->used += length;
+        free(text);
+        return owned;
+    }
+    resized = realloc(heap->texts,
+                      (heap->text_count + 1) * sizeof(*heap->texts));
     if (resized == NULL) {
         free(text);
         return NULL;
@@ -1903,6 +2062,10 @@ static char *heap_add_text(RuntimeHeap *heap, char *text) {
     heap->texts = resized;
     heap->texts[heap->text_count++] = text;
     return text;
+}
+
+static char *heap_add_text(RuntimeHeap *heap, char *text) {
+    return text == NULL ? NULL : heap_take_text(heap, text, strlen(text) + 1);
 }
 
 static ZSharpVariable *heap_add_array(RuntimeHeap *heap,
@@ -1956,6 +2119,8 @@ static int runtime_array_length(RuntimeHeap *heap, RuntimeValue *value,
         count = value->array->number_item_count;
     } else if (value->type == ZVALUE_OBJECT_ARRAY) {
         count = value->array->object_item_count;
+    } else if (value->type == ZVALUE_JSON_ARRAY) {
+        count = value->object->field_count;
     } else {
         snprintf(error, error_size, "Length is only available on arrays");
         return 0;
@@ -1976,7 +2141,8 @@ static int coerce_number_to_text(RuntimeHeap *heap, RuntimeValue *value,
     char *copy;
     if (value->type != ZVALUE_NUMBER) return 1;
     copy = zsharp_copy_text(value->number_text, strlen(value->number_text));
-    if (copy == NULL || heap_add_text(heap, copy) == NULL) {
+    copy = heap_add_text(heap, copy);
+    if (copy == NULL) {
         snprintf(error, error_size, "out of memory");
         return 0;
     }
@@ -2000,7 +2166,8 @@ static int coerce_value_to_text(RuntimeHeap *heap, RuntimeValue *value,
         return 0;
     }
     copy = zsharp_copy_text(source, strlen(source));
-    if (copy == NULL || heap_add_text(heap, copy) == NULL) {
+    copy = heap_add_text(heap, copy);
+    if (copy == NULL) {
         snprintf(error, error_size, "out of memory");
         return 0;
     }
@@ -2025,11 +2192,21 @@ static double random_unit(void) {
     return (double)(random_bits() >> 11) * (1.0 / 9007199254740992.0);
 }
 
+static void heap_rewind_text(RuntimeHeap *heap, RuntimeTextBlock *block,
+                             size_t used, size_t text_count) {
+    while (heap->text_block != block) {
+        RuntimeTextBlock *discard = heap->text_block;
+        heap->text_block = discard->previous;
+        free(discard);
+    }
+    if (block != NULL) block->used = used;
+    while (heap->text_count > text_count)
+        free(heap->texts[--heap->text_count]);
+}
+
 static void heap_free(RuntimeHeap *heap) {
     size_t index;
-    for (index = 0; index < heap->text_count; index++) {
-        free(heap->texts[index]);
-    }
+    heap_rewind_text(heap, NULL, 0, 0);
     free(heap->texts);
     for (index = 0; index < heap->array_count; index++) {
         free_runtime_array(heap->arrays[index]);
@@ -2052,107 +2229,7 @@ static ZSharpJsonSchema *find_json_schema(ZSharpRoom *room,
     return NULL;
 }
 
-static const char *json_skip_space(const char *cursor) {
-    while (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' ||
-           *cursor == '\n') cursor++;
-    return cursor;
-}
-
-static int json_read_hex_quad(const char **cursor, const char *end,
-                              uint32_t *value) {
-    size_t index;
-    if (end - *cursor < 4) return 0;
-    *value = 0;
-    for (index = 0; index < 4; index++) {
-        unsigned char digit = (unsigned char)*(*cursor)++;
-        if (digit >= '0' && digit <= '9') digit -= '0';
-        else if (digit >= 'a' && digit <= 'f') digit -= 'a' - 10;
-        else if (digit >= 'A' && digit <= 'F') digit -= 'A' - 10;
-        else return 0;
-        *value = (*value << 4) | digit;
-    }
-    return 1;
-}
-
-static char *json_write_utf8(char *output, uint32_t code) {
-    if (code <= 0x7F) {
-        *output++ = (char)code;
-        return output;
-    }
-    if (code <= 0x7FF) {
-        *output++ = (char)(0xC0 | (code >> 6));
-    } else {
-        if (code <= 0xFFFF) {
-            *output++ = (char)(0xE0 | (code >> 12));
-        } else {
-            *output++ = (char)(0xF0 | (code >> 18));
-            *output++ = (char)(0x80 | ((code >> 12) & 0x3F));
-        }
-        *output++ = (char)(0x80 | ((code >> 6) & 0x3F));
-    }
-    *output++ = (char)(0x80 | (code & 0x3F));
-    return output;
-}
-
-static char *json_parse_text_value(const char **cursor) {
-    const char *start;
-    const char *scan;
-    char *result;
-    char *write;
-    if (**cursor != '"') return NULL;
-    scan = start = ++*cursor;
-    while (*scan != '\0' && *scan != '"') {
-        if (*scan == '\\' && scan[1] != '\0') scan++;
-        scan++;
-    }
-    if (*scan != '"') return NULL;
-    result = (char *)malloc((size_t)(scan - start) + 1);
-    if (result == NULL) return NULL;
-    write = result;
-    while (start < scan) {
-        unsigned char byte = (unsigned char)*start++;
-        if (byte < 0x20) goto invalid;
-        if (byte != '\\') {
-            *write++ = (char)byte;
-            continue;
-        }
-        if (start == scan) goto invalid;
-        switch (*start++) {
-            case '"': *write++ = '"'; break;
-            case '\\': *write++ = '\\'; break;
-            case '/': *write++ = '/'; break;
-            case 'b': *write++ = '\b'; break;
-            case 'f': *write++ = '\f'; break;
-            case 'n': *write++ = '\n'; break;
-            case 'r': *write++ = '\r'; break;
-            case 't': *write++ = '\t'; break;
-            case 'u': {
-                uint32_t code;
-                if (!json_read_hex_quad(&start, scan, &code) || code == 0)
-                    goto invalid;
-                if (code >= 0xD800 && code <= 0xDBFF) {
-                    uint32_t low;
-                    if (scan - start < 2 || start[0] != '\\' || start[1] != 'u')
-                        goto invalid;
-                    start += 2;
-                    if (!json_read_hex_quad(&start, scan, &low) ||
-                        low < 0xDC00 || low > 0xDFFF) goto invalid;
-                    code = 0x10000 + ((code - 0xD800) << 10) + low - 0xDC00;
-                } else if (code >= 0xDC00 && code <= 0xDFFF) goto invalid;
-                write = json_write_utf8(write, code);
-                break;
-            }
-            default: goto invalid;
-        }
-    }
-    *write = '\0';
-    *cursor = scan + 1;
-    return result;
-
-invalid:
-    free(result);
-    return NULL;
-}
+#include "json_text.inc"
 
 static int json_project_path(const char *project_root, const char *relative,
                              char *path, size_t path_size) {
@@ -2194,7 +2271,7 @@ static int read_project_text(const char *project_root, const char *relative,
     fclose(file);
     contents[length] = '\0';
     output->type = ZVALUE_TEXT;
-    output->text = heap_add_text(heap, contents);
+    output->text = heap_take_text(heap, contents, (size_t)length + 1);
     if (output->text == NULL) {
         snprintf(error, error_size, "out of memory");
         return 0;
@@ -2255,36 +2332,12 @@ static int write_project_text(const char *project_root, const char *relative,
     return 1;
 }
 
-static int json_is_digit(char digit) {
-    return digit >= '0' && digit <= '9';
-}
 
-static char *json_parse_number_value(const char **cursor) {
-    const char *start = *cursor;
-    const char *end = start;
-    if (*end == '-') end++;
-    if (*end == '0') end++;
-    else {
-        if (!json_is_digit(*end)) return NULL;
-        do { end++; } while (json_is_digit(*end));
-    }
-    if (*end == '.') {
-        if (!json_is_digit(*++end)) return NULL;
-        do { end++; } while (json_is_digit(*end));
-    }
-    if (*end == 'e' || *end == 'E') {
-        end++;
-        if (*end == '-' || *end == '+') end++;
-        if (!json_is_digit(*end)) return NULL;
-        do { end++; } while (json_is_digit(*end));
-    }
-    *cursor = end;
-    return zsharp_copy_text(start, (size_t)(end - start));
-}
 
 static ZSharpVariable *parse_json_array(const char **cursor,
                                        const ZSharpJsonField *field,
-                                       char *error, size_t error_size) {
+                                       JsonBudget *budget, char *error,
+                                       size_t error_size) {
     ZSharpVariable *array;
     char ***items;
     size_t *count;
@@ -2301,8 +2354,10 @@ static ZSharpVariable *parse_json_array(const char **cursor,
     *cursor = json_skip_space(*cursor + 1);
     if (**cursor != ']') {
         for (;;) {
+            if (*count == JSON_MAX_ARRAY_ITEMS ||
+                !json_take_budget(&budget->values, 1)) goto invalid;
             char *item = field->type == ZVALUE_TEXT_ARRAY
-                ? json_parse_text_value(cursor) : json_parse_number_value(cursor);
+                ? json_parse_text_value(cursor) : json_parse_number_value(cursor, budget);
             if (item == NULL) goto invalid;
             if (*count == capacity) {
                 char **resized;
@@ -2331,123 +2386,198 @@ invalid:
     return NULL;
 }
 
-static RuntimeObject *parse_json_object(const char **cursor,
-                                        const ZSharpJsonField *fields,
-                                        size_t field_count, unsigned depth,
-                                        RuntimeHeap *heap, char *error,
-                                        size_t error_size) {
+static int parse_json_value(const char **cursor, const ZSharpJsonField *expected,
+                            unsigned depth, int flexible, JsonBudget *budget,
+                            RuntimeHeap *heap,
+                            RuntimeValue *value, char *error, size_t error_size);
+
+static RuntimeField *append_json_field(RuntimeObject *object, size_t *capacity,
+                                       size_t limit) {
+    if (object->field_count >= limit) return NULL;
+    if (object->field_count == *capacity) {
+        size_t larger = *capacity < 8 ? 8 : *capacity * 2;
+        RuntimeField *fields = realloc(object->fields, larger * sizeof(*fields));
+        if (!fields) return NULL;
+        object->fields = fields;
+        *capacity = larger;
+    }
+    return &object->fields[object->field_count++];
+}
+
+static RuntimeObject *parse_json_container(const char **cursor,
+                                           const ZSharpJsonField *expected,
+                                           unsigned depth, int flexible,
+                                           JsonBudget *budget, RuntimeHeap *heap, char *error,
+                                           size_t error_size) {
+    int array = **cursor == '[';
+    char close = array ? ']' : '}';
+    int typed = expected && expected->type == ZVALUE_OBJECT;
+    size_t field_count = typed ? expected->field_count : 0;
+    size_t capacity = field_count;
     RuntimeObject *object;
-    unsigned char *seen = NULL;
     size_t index;
-    if (depth > ZSHARP_JSON_SCHEMA_MAX_DEPTH || **cursor != '{') return NULL;
-    object = (RuntimeObject *)calloc(1, sizeof(*object));
-    if (object == NULL) goto no_memory;
-    if (field_count > 0) {
-        seen = (unsigned char *)calloc(field_count, 1);
-        object->fields = (RuntimeField *)calloc(field_count,
-                                                  sizeof(*object->fields));
-        if (seen == NULL || object->fields == NULL) goto no_memory;
+    if (depth > ZSHARP_JSON_SCHEMA_MAX_DEPTH || field_count > JSON_MAX_OBJECT_FIELDS ||
+        !json_take_budget(&budget->values, field_count))
+        return NULL;
+    object = calloc(1, sizeof(*object));
+    if (!object) return NULL;
+    if (field_count) {
+        object->fields = calloc(field_count, sizeof(*object->fields));
+        if (!object->fields) goto invalid;
     }
     object->field_count = field_count;
     for (index = 0; index < field_count; index++) {
-        object->fields[index].name = fields[index].name;
-        object->fields[index].type = fields[index].type;
-        object->fields[index].value.type = fields[index].type;
-        object->fields[index].is_json_object = fields[index].type == ZVALUE_OBJECT;
+        RuntimeField *field = &object->fields[index];
+        field->name = expected->fields[index].name;
+        field->type = expected->fields[index].type;
+        field->value.type = ZVALUE_NULL;
+        field->json_omitted = 1;
+        field->is_json_object = field->type == ZVALUE_OBJECT;
     }
     *cursor = json_skip_space(*cursor + 1);
-    if (**cursor != '}') {
+    if (**cursor != close) {
         for (;;) {
-            char *key = json_parse_text_value(cursor);
-            RuntimeValue *value;
-            if (key == NULL) goto invalid;
-            for (index = 0; index < field_count; index++) {
-                if (strcmp(fields[index].name, key) == 0) break;
+            const ZSharpJsonField *rule = NULL;
+            RuntimeField *field;
+            const char *name = NULL;
+            if (!array) {
+                char *key = json_parse_text_value(cursor);
+                if (!key) goto invalid;
+                if (!json_key_budget(budget, key, object->field_count)) {
+                    free(key);
+                    goto invalid;
+                }
+                for (index = 0; index < object->field_count; index++)
+                    if (strcmp(object->fields[index].name, key) == 0) break;
+                *cursor = json_skip_space(*cursor);
+                if (**cursor != ':' ||
+                    (index < object->field_count && !object->fields[index].json_omitted) ||
+                    (index >= field_count && typed && !flexible)) {
+                    free(key);
+                    goto invalid;
+                }
+                if (index < field_count) free(key);
+                else {
+                    name = heap_add_text(heap, key);
+                    if (!name) goto invalid;
+                }
+                *cursor = json_skip_space(*cursor + 1);
+            } else index = object->field_count;
+            if (index < field_count) {
+                rule = &expected->fields[index];
+                field = &object->fields[index];
+            } else {
+                field = append_json_field(object, &capacity,
+                            array ? JSON_MAX_ARRAY_ITEMS : JSON_MAX_OBJECT_FIELDS);
+                if (!field) goto invalid;
+                memset(field, 0, sizeof(*field));
+                field->name = name;
             }
-            free(key);
-            *cursor = json_skip_space(*cursor);
-            if (index == field_count || seen[index] || **cursor != ':')
-                goto invalid;
-            *cursor = json_skip_space(*cursor + 1);
-            value = &object->fields[index].value;
-            if (value->type == ZVALUE_OBJECT) {
-                RuntimeObject *child = parse_json_object(
-                    cursor, fields[index].fields, fields[index].field_count,
-                    depth + 1, heap, error, error_size);
-                if (child == NULL) goto invalid;
-                value->object = heap_add_object(heap, child);
-                if (value->object == NULL) goto no_memory;
-            } else if (value->type == ZVALUE_TEXT) {
-                char *text = json_parse_text_value(cursor);
-                if (text == NULL) goto invalid;
-                value->text = heap_add_text(heap, text);
-                if (value->text == NULL) goto no_memory;
-            } else if (value->type == ZVALUE_STATUS) {
-                if (strncmp(*cursor, "true", 4) == 0) {
-                    value->number = 1;
-                    *cursor += 4;
-                } else if (strncmp(*cursor, "false", 5) == 0) {
-                    value->number = 0;
-                    *cursor += 5;
-                } else goto invalid;
-            } else if (value->type == ZVALUE_NUMBER) {
-                char *number = json_parse_number_value(cursor);
-                if (number == NULL) goto invalid;
-                value->number_text = heap_add_text(heap, number);
-                if (value->number_text == NULL) goto no_memory;
-            } else if (value->type == ZVALUE_TEXT_ARRAY ||
-                       value->type == ZVALUE_NUMBER_ARRAY) {
-                ZSharpVariable *array = parse_json_array(cursor, &fields[index],
-                                                         error, error_size);
-                if (array == NULL) goto invalid;
-                value->array = heap_add_array(heap, array);
-                if (value->array == NULL) goto no_memory;
-            } else goto invalid;
-            seen[index] = 1;
+            if (!parse_json_value(cursor, rule, depth + 1, flexible, budget, heap,
+                                  &field->value, error, error_size)) goto invalid;
+            if (!rule) field->type = field->value.type;
+            field->json_omitted = 0;
             *cursor = json_skip_space(*cursor);
             if (**cursor != ',') break;
             *cursor = json_skip_space(*cursor + 1);
         }
     }
-    if (**cursor != '}') goto invalid;
-    for (index = 0; index < field_count; index++) {
-        if (!seen[index]) goto invalid;
-    }
+    if (**cursor != close) goto invalid;
+    for (index = 0; index < field_count; index++)
+        if (object->fields[index].json_omitted && !expected->fields[index].optional)
+            goto invalid;
     (*cursor)++;
-    free(seen);
     return object;
 
-no_memory:
-    snprintf(error, error_size, "out of memory");
 invalid:
-    free(seen);
-    if (object != NULL) free(object->fields);
+    free(object->fields);
     free(object);
     return NULL;
 }
 
+static int parse_json_value(const char **cursor, const ZSharpJsonField *expected,
+                            unsigned depth, int flexible, JsonBudget *budget,
+                            RuntimeHeap *heap,
+                            RuntimeValue *value, char *error, size_t error_size) {
+    ZSharpValueType type;
+    if (!json_take_budget(&budget->values, 1)) return 0;
+    memset(value, 0, sizeof(*value));
+    switch (**cursor) {
+        case '{': type = ZVALUE_OBJECT; break;
+        case '[':
+            type = expected && (expected->type == ZVALUE_TEXT_ARRAY ||
+                                expected->type == ZVALUE_NUMBER_ARRAY)
+                ? expected->type : ZVALUE_JSON_ARRAY;
+            break;
+        case '"': type = ZVALUE_TEXT; break;
+        case 't':
+        case 'f': type = ZVALUE_STATUS; break;
+        case 'n': type = ZVALUE_NULL; break;
+        default: type = ZVALUE_NUMBER; break;
+    }
+    if (expected && expected->type != ZVALUE_JSON_ANY && expected->type != type)
+        return 0;
+    value->type = type;
+    switch (type) {
+        case ZVALUE_NULL:
+            if (strncmp(*cursor, "null", 4)) return 0;
+            *cursor += 4;
+            return 1;
+        case ZVALUE_STATUS:
+            if (!strncmp(*cursor, "true", 4)) {
+                value->number = 1;
+                *cursor += 4;
+            } else if (!strncmp(*cursor, "false", 5)) {
+                *cursor += 5;
+            } else return 0;
+            return 1;
+        case ZVALUE_TEXT:
+            value->text = heap_add_text(heap, json_parse_text_value(cursor));
+            return value->text != NULL;
+        case ZVALUE_NUMBER:
+            value->number_text = heap_add_text(heap, json_parse_number_value(cursor, budget));
+            return value->number_text != NULL;
+        case ZVALUE_TEXT_ARRAY:
+        case ZVALUE_NUMBER_ARRAY: {
+            ZSharpVariable *array = parse_json_array(cursor, expected, budget,
+                                                     error, error_size);
+            value->array = array ? heap_add_array(heap, array) : NULL;
+            return value->array != NULL;
+        }
+        case ZVALUE_JSON_ARRAY:
+        case ZVALUE_OBJECT: {
+            RuntimeObject *object = parse_json_container(cursor, expected, depth, flexible,
+                                                          budget, heap, error, error_size);
+            value->object = object ? heap_add_object(heap, object) : NULL;
+            return value->object != NULL;
+        }
+        default:
+            return 0;
+    }
+}
+
 static int decode_json_object(const ZSharpJsonSchema *schema, const char *source,
                               size_t length, const char *relative_path,
-                              RuntimeHeap *heap, int track_in_heap,
+                              RuntimeHeap *heap, int track_in_heap, int flexible,
                               RuntimeValue *output, char *error,
                               size_t error_size) {
     const char *cursor = json_skip_space(source);
-    RuntimeObject *object;
+    RuntimeValue value;
+    ZSharpJsonField root = {.type = ZVALUE_OBJECT};
+    JsonBudget budget = {JSON_MAX_VALUES, JSON_MAX_KEY_WORK, JSON_MAX_SIZE};
     size_t original_objects = heap->object_count;
     size_t original_arrays = heap->array_count;
     size_t original_texts = heap->text_count;
-    object = parse_json_object(&cursor, schema->fields, schema->field_count,
-                               0, heap, error, error_size);
-    if (object != NULL && json_skip_space(cursor) != source + length) {
-        free(object->fields);
-        free(object);
-        object = NULL;
+    RuntimeTextBlock *original_text_block = heap->text_block;
+    size_t original_used = original_text_block != NULL ? original_text_block->used : 0;
+    if (schema) {
+        root.fields = schema->fields;
+        root.field_count = schema->field_count;
     }
-    if (object != NULL && track_in_heap) {
-        object = heap_add_object(heap, object);
-        if (object == NULL) snprintf(error, error_size, "out of memory");
-    }
-    if (object == NULL) {
+    if (memchr(source, 0, length) || !json_valid_utf8(source, length) ||
+        !parse_json_value(&cursor, schema ? &root : NULL, 0, flexible, &budget, heap,
+                          &value, error, error_size) ||
+        json_skip_space(cursor) != source + length) {
         while (heap->object_count > original_objects) {
             RuntimeObject *child = heap->objects[--heap->object_count];
             free(child->fields);
@@ -2456,11 +2586,11 @@ static int decode_json_object(const ZSharpJsonSchema *schema, const char *source
         while (heap->array_count > original_arrays) {
             free_runtime_array(heap->arrays[--heap->array_count]);
         }
-        while (heap->text_count > original_texts) {
-            free(heap->texts[--heap->text_count]);
-        }
+        heap_rewind_text(heap, original_text_block, original_used, original_texts);
         if (error[0] == '\0') {
-            if (relative_path == NULL) {
+            if (schema == NULL) {
+                snprintf(error, error_size, "invalid JSON or JSON exceeds the supported limits");
+            } else if (relative_path == NULL) {
                 snprintf(error, error_size, "JSON text does not match schema '%s'",
                          schema->name);
             } else {
@@ -2471,39 +2601,43 @@ static int decode_json_object(const ZSharpJsonSchema *schema, const char *source
         }
         return 0;
     }
-    memset(output, 0, sizeof(*output));
-    output->type = ZVALUE_OBJECT;
-    output->object = object;
+    if (!track_in_heap && value.type == ZVALUE_OBJECT) heap->object_count--;
+    *output = value;
     return 1;
 }
 
 static int decode_json_text(ZSharpRoom *room, const char *schema_name,
                             const char *source, RuntimeHeap *heap,
                             RuntimeValue *output, char *error, size_t error_size) {
-    ZSharpJsonSchema *schema = find_json_schema(room, schema_name);
+    int flexible = *schema_name == '?';
+    ZSharpJsonSchema *schema = *schema_name
+        ? find_json_schema(room, schema_name + flexible) : NULL;
     size_t length;
-    if (schema == NULL) {
+    if (*schema_name && schema == NULL) {
         snprintf(error, error_size, "room '%s' has no JSON schema named '%s'",
                  room->name, schema_name);
         return 0;
     }
     length = strlen(source);
-    if (length > 16 * 1024 * 1024) {
+    if (length > JSON_MAX_SIZE) {
         snprintf(error, error_size, "JSON accepts at most 16 MiB of text");
         return 0;
     }
-    return decode_json_object(schema, source, length, NULL, heap, 1, output,
+    return decode_json_object(schema, source, length, NULL, heap, 1, flexible, output,
                               error, error_size);
+}
+
+static int json_imported(const ZSharpRoom *room) {
+    size_t index;
+    for (index = 0; index < room->import_count; index++)
+        if (strcmp(room->imports[index].path, "ZSharp.JSON") == 0) return 1;
+    return 0;
 }
 
 static int parse_json_text(ZSharpRoom *room, const char *schema_name,
                            const char *source, RuntimeHeap *heap,
                            RuntimeValue *output, char *error, size_t error_size) {
-    size_t index;
-    for (index = 0; index < room->import_count; index++) {
-        if (strcmp(room->imports[index].path, "ZSharp.JSON") == 0) break;
-    }
-    if (index == room->import_count) {
+    if (!json_imported(room)) {
         snprintf(error, error_size, "JSON.parse requires import ZSharp.JSON()");
         return 0;
     }
@@ -2516,13 +2650,13 @@ static int load_json_object(ZSharpRoom *room, const char *schema_name,
                             const char *project_root, RuntimeHeap *heap,
                             int track_in_heap, RuntimeValue *output, char *error,
                             size_t error_size) {
-    ZSharpJsonSchema *schema = find_json_schema(room, schema_name);
+    ZSharpJsonSchema *schema = *schema_name ? find_json_schema(room, schema_name) : NULL;
     char path[4096];
     FILE *file;
     long length;
     char *source;
     int loaded;
-    if (schema == NULL) {
+    if (*schema_name && schema == NULL) {
         snprintf(error, error_size, "room '%s' has no JSON schema named '%s'",
                  room->name, schema_name);
         return 0;
@@ -2550,7 +2684,7 @@ static int load_json_object(ZSharpRoom *room, const char *schema_name,
     fclose(file);
     source[length] = '\0';
     loaded = decode_json_object(schema, source, (size_t)length, relative_path,
-                                heap, track_in_heap, output, error, error_size);
+                                heap, track_in_heap, 0, output, error, error_size);
     free(source);
     return loaded;
 }
@@ -2560,6 +2694,14 @@ static int load_json_value(ZSharpRoom *room, const char *schema_name,
                            RuntimeHeap *heap, RuntimeValue *output, char *error,
                            size_t error_size) {
     const char *cursor = json_skip_space(input);
+    if (!*schema_name) {
+        if (!json_imported(room)) {
+            snprintf(error, error_size, "JSON.load requires import ZSharp.JSON()");
+            return 0;
+        }
+        return load_json_object(room, schema_name, input, project_root, heap, 1,
+                                output, error, error_size);
+    }
     if (*cursor == '{') {
         cursor = json_skip_space(cursor + 1);
         if (*cursor == '"' ||
@@ -2674,6 +2816,84 @@ static RuntimeValue runtime_field_value(const RuntimeField *field) {
     return field->value;
 }
 
+static int json_output_value(JsonOutput *output, const RuntimeValue *value,
+                             unsigned depth) {
+    size_t index;
+    switch (value->type) {
+        case ZVALUE_NULL:
+            return json_output_add(output, "null", 4);
+        case ZVALUE_STATUS:
+            return value->number ? json_output_add(output, "true", 4)
+                                 : json_output_add(output, "false", 5);
+        case ZVALUE_NUMBER:
+            return value->number_text && json_output_add(output, value->number_text,
+                                                          strlen(value->number_text));
+        case ZVALUE_TEXT:
+            return value->text && json_output_string(output, value->text);
+        case ZVALUE_OBJECT:
+        case ZVALUE_JSON_ARRAY: {
+            const RuntimeObject *object = value->object;
+            int array = value->type == ZVALUE_JSON_ARRAY;
+            int emitted = 0;
+            if (depth > ZSHARP_JSON_SCHEMA_MAX_DEPTH || !object || object->room ||
+                object->foreign_language || !json_output_add(output, array ? "[" : "{", 1))
+                return 0;
+            for (index = 0; index < object->field_count; index++) {
+                const RuntimeField *field = &object->fields[index];
+                RuntimeValue item;
+                if (field->json_omitted) continue;
+                if (emitted && !json_output_add(output, ",", 1)) return 0;
+                if (!array && (!field->name || !json_output_string(output, field->name) ||
+                               !json_output_add(output, ":", 1))) return 0;
+                item = runtime_field_value(field);
+                if (!json_output_value(output, &item, depth + 1)) return 0;
+                emitted = 1;
+            }
+            return json_output_add(output, array ? "]" : "}", 1);
+        }
+        case ZVALUE_TEXT_ARRAY:
+        case ZVALUE_NUMBER_ARRAY: {
+            int strings = value->type == ZVALUE_TEXT_ARRAY;
+            size_t count;
+            if (depth > ZSHARP_JSON_SCHEMA_MAX_DEPTH || !value->array ||
+                !json_output_add(output, "[", 1)) return 0;
+            count = strings ? value->array->text_item_count : value->array->number_item_count;
+            for (index = 0; index < count; index++) {
+                if (index && !json_output_add(output, ",", 1)) return 0;
+                if (strings) {
+                    if (!json_output_string(output, value->array->text_items[index])) return 0;
+                } else {
+                    const char *number = value->array->number_items[index];
+                    if (!json_output_add(output, number, strlen(number))) return 0;
+                }
+            }
+            return json_output_add(output, "]", 1);
+        }
+        default:
+            return 0;
+    }
+}
+
+static int stringify_json(ZSharpRoom *room, RuntimeHeap *heap,
+                          RuntimeValue *value, char *error, size_t error_size) {
+    JsonOutput output = {0};
+    if (!json_imported(room)) {
+        snprintf(error, error_size, "JSON.stringify requires import ZSharp.JSON()");
+        return 0;
+    }
+    if (!json_output_value(&output, value, 0)) {
+        free(output.text);
+        snprintf(error, error_size, "JSON.stringify requires a JSON value within the supported limits");
+        return 0;
+    }
+    memset(value, 0, sizeof(*value));
+    value->type = ZVALUE_TEXT;
+    value->text = heap_take_text(heap, output.text, output.length + 1);
+    if (value->text) return 1;
+    snprintf(error, error_size, "out of memory");
+    return 0;
+}
+
 static int runtime_field_assign(RuntimeField *field,
                                 const RuntimeValue *value, char *error,
                                 size_t error_size) {
@@ -2691,6 +2911,7 @@ static int runtime_field_assign(RuntimeField *field,
     }
     if (field->definition == NULL || !field->definition->is_horde) {
         field->value = *value;
+        field->json_omitted = 0;
         return 1;
     }
     if (value->type == ZVALUE_NUMBER) {
@@ -2798,21 +3019,51 @@ static int is_window_input_read(const char *path) {
            strcmp(field, "currentline") == 0;
 }
 
-static int read_runtime_property(RuntimeModuleCache *module_cache,
+static int is_self_property(const ZSharpRoom *room, const char *path) {
+    return room != NULL && room->attribute_field_count != 0 && path != NULL &&
+           strncmp(path, "Self.", 5) == 0;
+}
+
+static int set_runtime_property(RuntimeModuleCache *cache, const ZSharpRoom *room, const char *path,
+                                ZSharpWindowValueType type, const char *value, ZSharpUIUnit unit,
+                                char *error, size_t error_size) {
+    const ZSharpWindowRuntime *runtime = cache->window_runtime;
+    if (is_self_property(room, path)) {
+        if (cache->placement == NULL || runtime == NULL || runtime->set_placement_property == NULL) {
+            snprintf(error, error_size, "Self requires an attached scene placement");
+            return 0;
+        }
+        return runtime->set_placement_property(runtime->state, cache->placement, path + 5,
+                                               type, value, error, error_size);
+    }
+    if (runtime == NULL || runtime->set_property == NULL) {
+        snprintf(error, error_size, "window properties can only be changed while a window callback is running");
+        return 0;
+    }
+    return runtime->set_property(runtime->state, path, type, value, unit, error, error_size);
+}
+
+static int read_runtime_property(RuntimeModuleCache *module_cache, const ZSharpRoom *room,
                                  RuntimeHeap *heap, const char *path,
                                  RuntimeValue *value, char *error,
                                  size_t error_size) {
     ZSharpWindowReadType read_type;
     char *text = NULL;
-    if (module_cache->window_runtime == NULL ||
-        module_cache->window_runtime->get_property == NULL) return 0;
-    if (module_cache->window_runtime->owns_property != NULL) {
-        if (!module_cache->window_runtime->owns_property(
-                module_cache->window_runtime->state, path)) return 0;
-    } else if (!is_window_input_read(path)) return 0;
-    if (!module_cache->window_runtime->get_property(
-            module_cache->window_runtime->state, path, &read_type, &text,
-            error, error_size)) return -1;
+    const ZSharpWindowRuntime *runtime = module_cache->window_runtime;
+    if (is_self_property(room, path)) {
+        if (module_cache->placement == NULL || runtime == NULL || runtime->get_placement_property == NULL) {
+            snprintf(error, error_size, "Self requires an attached scene placement");
+            return -1;
+        }
+        if (!runtime->get_placement_property(runtime->state, module_cache->placement, path + 5,
+                                            &read_type, &text, error, error_size)) return -1;
+    } else {
+        if (runtime == NULL || runtime->get_property == NULL) return 0;
+        if (runtime->owns_property != NULL) {
+            if (!runtime->owns_property(runtime->state, path)) return 0;
+        } else if (!is_window_input_read(path)) return 0;
+        if (!runtime->get_property(runtime->state, path, &read_type, &text, error, error_size)) return -1;
+    }
     if (text == NULL) {
         snprintf(error, error_size,
                  "the window returned no value for '%s'", path);
@@ -2946,6 +3197,31 @@ static int initialize_program_objects(
     size_t error_size);
 static void cleanup_program_objects(ZSharpProgram *program);
 
+static int is_placement_script(const ZSharpProgram *program) {
+    size_t index;
+    for (index = 0; index < program->room_count; index++)
+        if (program->rooms[index].attribute_field_count != 0) return 1;
+    return 0;
+}
+
+static int is_mod_script(const ZSharpProgram *program) {
+    if (program->script_type == ZSCRIPT_MOD_DEFINITION) return 1;
+    for (size_t i = 0; i < program->room_count; ++i)
+        if (program->rooms[i].is_mod) return 1;
+    return 0;
+}
+
+static int load_runtime_module(const char *path, ZSharpProgram *program,
+                               ZSharpDiagnostic *diagnostic,
+                               char *error, size_t error_size) {
+#ifdef ZSHARP_PLAYER_ONLY
+    memset(diagnostic, 0, sizeof(*diagnostic));
+    return zsharp_player_read_module(path, program, error, error_size);
+#else
+    return zsharp_project_parse_file(path, program, diagnostic, error, error_size);
+#endif
+}
+
 static ZSharpProgram *load_project_module_path(
     RuntimeModuleCache *cache, char *source_path, RuntimeHeap *heap,
     const char *project_root, const ZSharpProviderBinding *providers,
@@ -2982,7 +3258,7 @@ static ZSharpProgram *load_project_module_path(
         snprintf(error, error_size, "out of memory");
         return NULL;
     }
-    if (!zsharp_project_parse_file(source_path, module->program, &diagnostic,
+    if (!load_runtime_module(source_path, module->program, &diagnostic,
                                    load_error, sizeof(load_error))) {
         if (diagnostic.message[0] != '\0') {
             snprintf(error, error_size, "%s:%u:%u: %s", source_path,
@@ -2992,6 +3268,7 @@ static ZSharpProgram *load_project_module_path(
         }
         return NULL;
     }
+#ifndef ZSHARP_PLAYER_ONLY
     {
         ZSharpSettings settings;
         if (!zsharp_settings_load(module->project_root, &settings, &diagnostic, error, error_size)) return NULL;
@@ -2999,9 +3276,11 @@ static ZSharpProgram *load_project_module_path(
         zsharp_settings_free(&settings);
         if (!module->program->project_id) return NULL;
     }
+#endif
     module->objects_initialized = 1;
     loaded_program = module->program;
-    if (!initialize_program_objects(
+    if ((!is_placement_script(loaded_program) || cache->placement != NULL) &&
+        !initialize_program_objects(
             module->program, heap, module->project_root, providers, provider_count,
             cache, depth + 1, error, error_size)) {
         return NULL;
@@ -3158,12 +3437,12 @@ static int resolve_value_path(
             return ok;
         }
     }
-    if ((part_count == 2 &&
+    if (is_self_property(room, instruction->operand) || (part_count == 2 &&
          !lookup_name(room, current_object, locals, local_count, parts[0],
                       value)) ||
         part_count >= 3) {
         int window_read = read_runtime_property(
-            module_cache, heap, instruction->operand, value, error,
+            module_cache, room, heap, instruction->operand, value, error,
             error_size);
         if (window_read != 0) {
             free(storage);
@@ -3424,11 +3703,11 @@ static int store_value_path(
     size_t part_count = 0;
     ZSharpVariable *variable = NULL;
     int ok = 0;
-    if (module_cache->window_runtime != NULL &&
+    if (is_self_property(room, instruction->operand) || (module_cache->window_runtime != NULL &&
         module_cache->window_runtime->owns_property != NULL &&
         module_cache->window_runtime->set_property != NULL &&
         module_cache->window_runtime->owns_property(
-            module_cache->window_runtime->state, instruction->operand)) {
+            module_cache->window_runtime->state, instruction->operand))) {
         const char *text_value;
         ZSharpWindowValueType value_type;
         if (value->type == ZVALUE_NUMBER) {
@@ -3445,9 +3724,8 @@ static int store_value_path(
                      "runtime properties accept number, text, or status values");
             return 0;
         }
-        return module_cache->window_runtime->set_property(
-            module_cache->window_runtime->state, instruction->operand,
-            value_type, text_value, ZUI_UNIT_NONE, error, error_size);
+        return set_runtime_property(module_cache, room, instruction->operand,
+                                    value_type, text_value, ZUI_UNIT_NONE, error, error_size);
     }
     if (!split_value_path(instruction->operand, instruction->argument_count,
                           &storage, parts, ZSHARP_JSON_PATH_MAX_PARTS,
@@ -3606,14 +3884,130 @@ static uint64_t network_tick(void) {
 }
 static char *network_bridge(RuntimeNetworkService *service,const char *operation,
     const char *payload,char *error,size_t error_size) {
-    ZSharpInstruction call={0};RuntimeValue args[3]={{0}},result={0};RuntimeHeap scratch={0};char *copy=NULL;
-    call.call_file="@zsharp-network";call.call_function="command";call.argument_count=3;
-    args[0].type=args[1].type=args[2].type=ZVALUE_TEXT;
-    args[0].text=service->scope;args[1].text=operation;args[2].text=payload;
-    if(execute_python_call(service->owner,&call,args,service->root,&scratch,&result,error,error_size) &&
-       result.type==ZVALUE_TEXT)copy=zsharp_copy_text(result.text,strlen(result.text));
-    heap_free(&scratch);return copy;
+    return python_worker_network(service->scope, operation, payload, error, error_size);
 }
+
+static int multiplayer_integer(const RuntimeValue *value, unsigned maximum, unsigned *result) {
+    double number;
+    if (value->type != ZVALUE_NUMBER) return 0;
+    number = strtod(value->number_text, NULL);
+    if (!isfinite(number) || number < 1.0 || number > maximum || trunc(number) != number) return 0;
+    *result = (unsigned)number;
+    return 1;
+}
+
+static int multiplayer_instruction(RuntimeModuleCache *cache, RuntimeHeap *heap,
+    const ZSharpInstruction *instruction, const RuntimeValue *args, RuntimeValue *value,
+    char *error, size_t error_size) {
+    RuntimeModuleCache *owner = cache->interop_owner ? cache->interop_owner : cache;
+    int operation = instruction->number_operand;
+    int online = operation == ZMULTIPLAYER_HOST_ONLINE || operation == ZMULTIPLAYER_JOIN_ONLINE;
+    int hosting = operation == ZMULTIPLAYER_HOST || operation == ZMULTIPLAYER_HOST_ONLINE;
+    unsigned port = 0, max_peers = 8;
+    int ok = 1;
+    char text[ZSHARP_MULTIPLAYER_MESSAGE_MAX + 1];
+    ZSharpMultiplayer *session;
+
+    if (hosting || operation == ZMULTIPLAYER_JOIN || online) {
+        if (!multiplayer_integer(&args[online || operation == ZMULTIPLAYER_JOIN], 65535, &port)) {
+            snprintf(error, error_size, "Multiplayer requires an integer port from 1 to 65535");
+            return 0;
+        }
+    }
+    if (hosting) {
+        unsigned peer_arg = online ? 3 : 1;
+        if (!owner->headless && cache->window_runtime == NULL) {
+            snprintf(error, error_size, "Multiplayer.host requires a running game or zsharp run <script> --headless");
+            return 0;
+        }
+        if (instruction->argument_count > peer_arg &&
+            !multiplayer_integer(&args[peer_arg], ZSHARP_MULTIPLAYER_MAX_PEERS, &max_peers)) {
+            snprintf(error, error_size, "Multiplayer.host requires an integer peer limit from 1 to 32");
+            return 0;
+        }
+    }
+    if ((operation == ZMULTIPLAYER_JOIN || operation == ZMULTIPLAYER_SEND) &&
+        args[0].type != ZVALUE_TEXT) {
+        snprintf(error, error_size, "Multiplayer.%s requires text as its first argument",
+                 operation == ZMULTIPLAYER_JOIN ? "join" : "send");
+        return 0;
+    }
+    if (online && (args[0].type != ZVALUE_TEXT || args[2].type != ZVALUE_TEXT ||
+                   (!hosting && args[3].type != ZVALUE_TEXT))) {
+        snprintf(error, error_size, "Online multiplayer requires text for the relay, fingerprint, and invite code");
+        return 0;
+    }
+
+    LOCK_MULTIPLAYER();
+    if (owner->multiplayer == NULL) owner->multiplayer = zsharp_multiplayer_create();
+    session = owner->multiplayer;
+    if (session == NULL) {
+        UNLOCK_MULTIPLAYER();
+        snprintf(error, error_size, "Could not allocate multiplayer state");
+        return 0;
+    }
+    if (operation != ZMULTIPLAYER_SENDER && operation != ZMULTIPLAYER_CLOSE)
+        zsharp_multiplayer_pump(session);
+    value->type = ZVALUE_STATUS;
+    switch (operation) {
+        case ZMULTIPLAYER_HOST:
+            value->number = zsharp_multiplayer_host(session, (uint16_t)port, max_peers);
+            break;
+        case ZMULTIPLAYER_JOIN:
+            value->number = zsharp_multiplayer_join(session, args[0].text, (uint16_t)port);
+            break;
+        case ZMULTIPLAYER_HOST_ONLINE:
+            value->number = zsharp_multiplayer_host_online(session, args[0].text, (uint16_t)port,
+                                                          args[2].text, max_peers);
+            break;
+        case ZMULTIPLAYER_JOIN_ONLINE:
+            value->number = zsharp_multiplayer_join_online(session, args[0].text, (uint16_t)port,
+                                                          args[2].text, args[3].text);
+            break;
+        case ZMULTIPLAYER_INVITE_CODE:
+            ok = copy_text_value(heap, zsharp_multiplayer_invite_code(session), value, error, error_size);
+            break;
+        case ZMULTIPLAYER_SEND:
+            value->number = zsharp_multiplayer_send(session, args[0].text);
+            if (value->number) zsharp_multiplayer_pump(session);
+            break;
+        case ZMULTIPLAYER_RECEIVE:
+            zsharp_multiplayer_receive(session, text);
+            snprintf(cache->multiplayer_sender, sizeof(cache->multiplayer_sender), "%s",
+                     zsharp_multiplayer_sender(session));
+            if (text[0]) ok = copy_text_value(heap, text, value, error, error_size);
+            else { value->type = ZVALUE_TEXT; value->text = ""; }
+            break;
+        case ZMULTIPLAYER_CONNECTED:
+            value->number = zsharp_multiplayer_connected(session);
+            break;
+        case ZMULTIPLAYER_IS_HOST:
+            value->number = zsharp_multiplayer_is_host(session);
+            break;
+        case ZMULTIPLAYER_PEER_COUNT:
+            snprintf(text, sizeof(text), "%u", zsharp_multiplayer_peer_count(session));
+            ok = copy_text_value(heap, text, value, error, error_size);
+            if (ok) {
+                value->number_text = value->text;
+                value->type = ZVALUE_NUMBER;
+            }
+            break;
+        case ZMULTIPLAYER_SENDER:
+            ok = copy_text_value(heap, cache->multiplayer_sender, value, error, error_size);
+            break;
+        case ZMULTIPLAYER_ERROR:
+            ok = copy_text_value(heap, zsharp_multiplayer_error(session), value, error, error_size);
+            break;
+        case ZMULTIPLAYER_CLOSE:
+            zsharp_multiplayer_close(session);
+            cache->multiplayer_sender[0] = '\0';
+            value->number = 1;
+            break;
+    }
+    UNLOCK_MULTIPLAYER();
+    return ok;
+}
+
 static RuntimeNetworkService *network_scope(RuntimeModuleCache *cache,ZSharpProgram *program,
     const char *root,char *error,size_t error_size) {
     RuntimeNetworkService *service;
@@ -4059,6 +4453,311 @@ static int system_instruction(const ZSharpInstruction *instruction,
     return 0;
 }
 
+static int execution_cancelled(const ZSharpWindowRuntime *runtime,
+                               const ZSharpActivePlacement *placement) {
+    if (runtime == NULL) return 0;
+    return (runtime->is_cancelled != NULL && runtime->is_cancelled(runtime->state)) ||
+           (placement != NULL && !runtime->placement_active(runtime->state, placement));
+}
+
+static int wait_for_placement(RuntimeModuleCache *cache, RuntimeHeap *heap,
+                              const char *milliseconds, char *error, size_t error_size) {
+    char *end;
+    double remaining;
+    char tail[16];
+    if (cache->placement == NULL)
+        return cooperative_window_wait(cache, heap, milliseconds, error, error_size);
+    remaining = strtod(milliseconds, &end);
+    if (*end != '\0' || !isfinite(remaining) || remaining <= 10.0 || remaining > 604800000.0)
+        return cooperative_window_wait(cache, heap, milliseconds, error, error_size);
+    while (remaining > 10.0) {
+        if (execution_cancelled(cache->window_runtime, cache->placement)) {
+            snprintf(error, error_size, "placement task stopped");
+            return 0;
+        }
+        if (!cooperative_window_wait(cache, heap, "10", error, error_size)) return 0;
+        remaining -= 10.0;
+    }
+    snprintf(tail, sizeof(tail), "%u", (unsigned)ceil(remaining));
+    return cooperative_window_wait(cache, heap, tail, error, error_size);
+}
+
+#ifdef ZSHARP_NATIVE_WEB
+typedef struct WebDispatch {
+    ZSharpWebServer **server;
+    const ZSharpProviderBinding *providers;
+    size_t count;
+    char *root;
+} WebDispatch;
+
+static int run_web_handler(void *context, const char *name, ZSharpWebRequest *request,
+                           char *error, size_t error_size);
+static void finish_web_request(ZSharpWebRequest *request);
+
+static int runtime_web_call(RuntimeModuleCache *cache, const char *root,
+    const ZSharpProviderBinding *providers, size_t provider_count,
+    const ZSharpInstruction *instruction, const RuntimeValue *args, RuntimeHeap *heap,
+    RuntimeValue *out, char *error, size_t error_size) {
+    const char *text[32];
+    ZSharpWebDataKind kinds[32];
+    const ZSharpWebOperation *method = zsharp_web_operation(instruction->operand);
+    size_t count = instruction->argument_count;
+    const char *name = instruction->operand;
+    char *result = NULL;
+    ZSharpWebServer **server = cache->shared_server ? cache->shared_server : &cache->web_server;
+    int ok;
+    if (!method || count < method->minimum || count > method->maximum) {
+        snprintf(error, error_size, "invalid native API operation");
+        return 0;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        switch (args[i].type) {
+            case ZVALUE_TEXT: text[i] = args[i].text; kinds[i] = ZSHARP_WEB_DATA_TEXT; break;
+            case ZVALUE_NUMBER: text[i] = args[i].number_text; kinds[i] = ZSHARP_WEB_DATA_NUMBER; break;
+            case ZVALUE_STATUS: text[i] = args[i].number ? "alive" : "dead"; kinds[i] = ZSHARP_WEB_DATA_STATUS; break;
+            case ZVALUE_NULL: text[i] = NULL; kinds[i] = ZSHARP_WEB_DATA_NULL; break;
+            default:
+                snprintf(error, error_size, "%s expects text, numbers, status, or null", name);
+                return 0;
+        }
+    }
+    memset(out, 0, sizeof(*out));
+    if (!strncmp(name, "ENV.", 4)) {
+        if (kinds[0] != ZSHARP_WEB_DATA_TEXT || (count > 1 && kinds[1] != ZSHARP_WEB_DATA_TEXT)) {
+            snprintf(error, error_size, "ENV expects text arguments");
+            return 0;
+        }
+        ok = zsharp_env_get(root, text[0], count > 1 ? text[1] : NULL, &result, error, error_size);
+    } else if (!strncmp(name, "Numeric.", 8)) {
+        int divide = !strcmp(name, "Numeric.divide");
+        unsigned precision = 0;
+        size_t index = divide ? 2u : 1u;
+        const char *digits = text[index];
+        ok = kinds[0] == ZSHARP_WEB_DATA_NUMBER && (!divide || kinds[1] == ZSHARP_WEB_DATA_NUMBER) &&
+             kinds[index] == ZSHARP_WEB_DATA_NUMBER && digits &&
+             strlen(digits) <= 4 && digits[strspn(digits, "0123456789")] == 0 &&
+             (count == index + 1 || kinds[index + 1] == ZSHARP_WEB_DATA_TEXT);
+        if (!ok) {
+            snprintf(error, error_size, "Numeric expects numbers, an integer precision, and an optional rounding mode");
+            return 0;
+        }
+        precision = (unsigned)strtoul(digits, NULL, 10);
+        result = zsharp_decimal_divide_rounded(text[0], divide ? text[1] : "1", precision,
+            count > index + 1 ? text[index + 1] : "half-even", error, error_size);
+        ok = result != NULL;
+    } else if (!strncmp(name, "Server.", 7) || !strncmp(name, "Session.", 8)) {
+        if (!strcmp(name, "Server.listen") && !cache->web_request && !cache->web_dispatch) {
+            WebDispatch *dispatch = calloc(1, sizeof(*dispatch));
+            if (!dispatch || !(dispatch->root = zsharp_copy_text(root, strlen(root)))) {
+                free(dispatch);
+                snprintf(error, error_size, "out of memory");
+                return 0;
+            }
+            dispatch->server = server;
+            dispatch->providers = providers;
+            dispatch->count = provider_count;
+            cache->web_dispatch = dispatch;
+        }
+        ok = zsharp_server_call(server, cache->web_request, root, name, text, count,
+                                run_web_handler, cache->web_dispatch, finish_web_request,
+                                &result, error, error_size);
+    } else if (!strncmp(name, "Log.", 4)) {
+        ok = zsharp_web_log(server, cache->web_request, name, text, count, error, error_size);
+    } else {
+        ok = zsharp_web_data_call(&cache->web_data, root, name, text, kinds,
+                                  count, &result, error, error_size);
+    }
+    if (!ok || !instruction->number_operand) {
+        free(result);
+        return ok;
+    }
+    if (method->result == WEB_STATUS) {
+        out->type = ZVALUE_STATUS;
+        out->number = !strcmp(name, "ENV.has") ? result != NULL : result && !strcmp(result, "alive");
+        free(result);
+    } else {
+        char *owned = heap_add_text(heap, result ? result : zsharp_copy_text("", 0));
+        if (!owned) {
+            snprintf(error, error_size, "out of memory");
+            return 0;
+        }
+        out->type = method->result == WEB_NUMBER ? ZVALUE_NUMBER : ZVALUE_TEXT;
+        if (out->type == ZVALUE_NUMBER) out->number_text = owned;
+        else out->text = owned;
+    }
+    return 1;
+}
+#endif
+
+typedef struct RuntimeTry {
+    struct RuntimeTry *previous;
+    size_t catch_at, finally_at, end, begin, stack_height, catch_local;
+    size_t jump;
+    char *error;
+    int phase, action;
+} RuntimeTry;
+
+static void clear_try(RuntimeTry **current, LocalValue *locals, size_t *count) {
+    RuntimeTry *region = *current;
+    if (region->catch_local < *count) {
+        memmove(locals + region->catch_local, locals + region->catch_local + 1,
+                (*count - region->catch_local - 1) * sizeof(*locals));
+        --*count;
+    }
+    *current = region->previous;
+    free(region->error);
+    free(region);
+}
+
+static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
+    ZSharpFunction *function, RuntimeObject *current_object, RuntimeHeap *heap,
+    const char *project_root, const ZSharpProviderBinding *providers, size_t provider_count,
+    RuntimeModuleCache *module_cache, unsigned depth, const RuntimeValue *arguments,
+    size_t argument_count, const char *selected_outcome, RuntimeValue *return_value,
+    int *did_return, char *error, size_t error_size);
+
+static int mod_source_shape(const char *source) {
+    ZSharpLexer lexer;
+    size_t depth = 0;
+    zsharp_lexer_init(&lexer, source);
+    for (size_t i = 0; i < 1024; ++i) {
+        ZSharpToken token = zsharp_lexer_next(&lexer);
+        switch (token.type) {
+            case ZTOKEN_EOF: return depth == 0;
+            case ZTOKEN_IDENTIFIER: case ZTOKEN_STRING: case ZTOKEN_NUMBER:
+            case ZTOKEN_COMMA: case ZTOKEN_EQUAL: case ZTOKEN_COLON: case ZTOKEN_DOT: case ZTOKEN_MINUS:
+                break;
+            case ZTOKEN_LEFT_BRACKET: case ZTOKEN_LEFT_PAREN:
+                if (++depth > 4) return 0;
+                break;
+            case ZTOKEN_RIGHT_BRACKET: case ZTOKEN_RIGHT_PAREN:
+                if (!depth) return 0;
+                --depth;
+                break;
+            default: return 0;
+        }
+    }
+    return 0;
+}
+
+static int run_mod_feed(const char *game_id, const char *project_root,
+    const char *addon_id, const char *module, RuntimeHeap *heap,
+    const ZSharpProviderBinding *providers, size_t provider_count, RuntimeModuleCache *cache,
+    unsigned depth, char *error, size_t error_size) {
+    ZSharpProgram submission;
+    ZSharpProgram *definition;
+    const ZSharpFunction *feed;
+    ZSharpFunction *handler;
+    ZSharpDiagnostic diagnostic = {0};
+    ZSharpModFeed grouped;
+    const ZSharpInstruction *inputs[ZSHARP_MOD_FEED_LIMIT] = {0};
+    RuntimeValue values[ZSHARP_MOD_FEED_LIMIT] = {0}, ignored = {0};
+    const char *definition_name;
+    char *source = NULL, *archive = NULL, *path = NULL;
+    int returned = 0, ok = 0, written, named;
+    size_t path_size;
+    if (!zsharp_addon_read_mod_module(game_id, addon_id, module, &source, &archive, error, error_size))
+        return 0;
+    zsharp_program_init(&submission);
+    if (!mod_source_shape(source)) {
+        snprintf(error, error_size, "the mod module must contain a bounded literal Mod.feed submission");
+        goto done;
+    }
+    if (!zsharp_parse_source(source, module, &submission, &diagnostic)) {
+        snprintf(error, error_size, "mod source:%u:%u: %s", diagnostic.line,
+                 diagnostic.column, diagnostic.message);
+        goto done;
+    }
+    if (!zsharp_mod_submission(&submission, game_id, &grouped, &feed, &definition_name,
+                               error, error_size)) goto done;
+    named = grouped.path_count > 0;
+    if (named && !zsharp_package_check_mod_paths(archive, game_id, addon_id, module, source,
+                                                &grouped, error, error_size)) goto done;
+    path_size = strlen(project_root) + strlen(definition_name) + sizeof("/.zsmod");
+    path = malloc(path_size);
+    if (!path) {
+        snprintf(error, error_size, "out of memory reading mod definition");
+        goto done;
+    }
+    written = snprintf(path, path_size, "%s/%s.zsmod", project_root, definition_name);
+    if (written < 0 || (size_t)written >= path_size) goto done;
+    {
+        char *owned_path = path;
+        path = NULL;
+        definition = load_project_module_path(cache, owned_path, heap, project_root,
+                                              providers, provider_count, depth, error, error_size);
+    }
+    if (!definition || !zsharp_mod_definition_valid(definition, error, error_size)) goto done;
+    handler = find_function(&definition->rooms[0], feed->name);
+    if (!handler || !handler->is_public || handler->is_horde || handler->return_type != ZRETURN_VOID ||
+        handler->parameter_count > ZSHARP_MOD_FEED_LIMIT ||
+        (!named && handler->parameter_count != feed->instruction_count - 1)) {
+        snprintf(error, error_size, "Mod.feed argument count or handler '%s' does not match the game definition",
+                 feed->name);
+        goto done;
+    }
+    if (named) {
+        for (size_t i = 0; i < grouped.field_count; ++i) {
+            const ZSharpModField *field = &grouped.fields[i];
+            size_t parameter = 0;
+            while (parameter < handler->parameter_count &&
+                   !zsharp_mod_field_matches(handler->parameters[parameter].name, field->name))
+                ++parameter;
+            if (parameter == handler->parameter_count) {
+                snprintf(error, error_size, "unknown Mod.feed field '%s' for game handler '%s'",
+                         field->name, handler->name);
+                goto done;
+            }
+            inputs[parameter] = field->value;
+        }
+    } else {
+        for (size_t i = 0; i < handler->parameter_count; ++i) inputs[i] = &feed->instructions[i];
+    }
+    for (size_t i = 0; i < handler->parameter_count; ++i) {
+        const ZSharpInstruction *input = inputs[i];
+        RuntimeValue *value = &values[i];
+        if (!input) {
+            snprintf(error, error_size, "missing Mod.feed field '%s' for game handler '%s'",
+                     handler->parameters[i].name, handler->name);
+            goto done;
+        }
+        switch (input->op) {
+            case ZOP_PUSH_TEXT:
+                value->type = ZVALUE_TEXT;
+                value->text = heap_add_text(heap, zsharp_copy_text(input->operand, strlen(input->operand)));
+                if (!value->text) goto memory;
+                break;
+            case ZOP_PUSH_NUMBER:
+                value->type = ZVALUE_NUMBER;
+                value->number_text = heap_add_text(heap, zsharp_copy_text(input->operand, strlen(input->operand)));
+                if (!value->number_text) goto memory;
+                break;
+            case ZOP_PUSH_STATUS:
+                value->type = ZVALUE_STATUS;
+                value->number = input->number_operand != 0;
+                break;
+            default: value->type = ZVALUE_NULL; break;
+        }
+        if (value->type != handler->parameters[i].type) {
+            snprintf(error, error_size, "Mod.feed value for '%s' does not match the game parameter type",
+                     handler->parameters[i].name);
+            goto done;
+        }
+    }
+    ok = execute_function(definition, &definition->rooms[0], handler, NULL,
+        heap, project_root, providers, provider_count, cache, depth + 1,
+        values, handler->parameter_count, NULL, &ignored, &returned, error, error_size);
+    goto done;
+memory:
+    snprintf(error, error_size, "out of memory reading Mod.feed argument");
+done:
+    free(archive);
+    free(source);
+    free(path);
+    zsharp_program_free(&submission);
+    return ok;
+}
+
 static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                             ZSharpFunction *function,
                             RuntimeObject *current_object,
@@ -4080,9 +4779,17 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
     size_t stack_count = 0;
     size_t local_count = 0;
     size_t instruction_index = 0;
+    uint64_t scene_cursor = 0;
+    int watching_scene = 0;
     char *callback_storage = NULL;
     size_t index;
     int ok = 1;
+    RuntimeTry *region = NULL;
+    size_t jump = 0;
+    enum { TRY_BODY, TRY_HANDLER, TRY_CLEANUP };
+    enum { TRY_CONTINUE, TRY_ERROR, TRY_RETURN, TRY_JUMP };
+    int action = TRY_CONTINUE, cancelling = 0;
+    unsigned cleanup_budget = 10000;
     InteropVMFrame interop_frame;
     InteropVMFrame *previous_interop_frame;
 
@@ -4139,6 +4846,7 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
         local_count++;
     }
 
+resume_execution:
     while (instruction_index < function->instruction_count) {
         ZSharpInstruction *instruction =
             &function->instructions[instruction_index];
@@ -4148,10 +4856,23 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
         RuntimeValue value;
         memset(&value, 0, sizeof(value));
 
-        if (module_cache->window_runtime != NULL &&
-            module_cache->window_runtime->is_cancelled != NULL &&
-            module_cache->window_runtime->is_cancelled(
-                module_cache->window_runtime->state)) {
+        if (cancelling && !cleanup_budget--) {
+            while (region) clear_try(&region, locals, &local_count);
+            snprintf(error, error_size, "cancelled task exceeded its cleanup budget");
+            ok = 0;
+            goto done;
+        }
+#ifdef ZSHARP_NATIVE_WEB
+        if (!cancelling && module_cache->web_request &&
+            zsharp_web_request_expired(module_cache->web_request)) {
+            cancelling = 1;
+            snprintf(error, error_size, "HTTP request deadline exceeded");
+            ok = 0;
+            goto done;
+        }
+#endif
+        if (!cancelling && execution_cancelled(module_cache->window_runtime, module_cache->placement)) {
+            cancelling = 1;
             snprintf(error, error_size, "window task stopped");
             ok = 0;
             goto done;
@@ -4165,6 +4886,83 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
         }
 
         switch (instruction->op) {
+            case ZOP_TRY: {
+                size_t end = (size_t)instruction->number_operand;
+                size_t handler = instruction->index_operand, cleanup = instruction->argument_count;
+                RuntimeTry *next;
+                if (end <= instruction_index || end >= function->instruction_count ||
+                    function->instructions[end].op != ZOP_TRY_END ||
+                    (!handler && !cleanup) ||
+                    (handler && (handler <= instruction_index || handler >= end ||
+                                 function->instructions[handler].op != ZOP_TRY_CATCH)) ||
+                    (cleanup && (cleanup <= (handler ? handler : instruction_index) || cleanup >= end ||
+                                 function->instructions[cleanup].op != ZOP_TRY_FINALLY))) {
+                    snprintf(error, error_size, "invalid exception region");
+                    ok = 0;
+                    goto done;
+                }
+                next = calloc(1, sizeof(*next));
+                if (!next) {
+                    snprintf(error, error_size, "out of memory");
+                    ok = 0;
+                    goto done;
+                }
+                next->previous = region;
+                next->begin = instruction_index;
+                next->stack_height = stack_count;
+                next->catch_at = handler;
+                next->finally_at = cleanup;
+                next->end = end;
+                next->catch_local = SIZE_MAX;
+                region = next;
+                break;
+            }
+            case ZOP_TRY_CATCH:
+                if (!region || instruction_index != region->catch_at) goto bad_exception_region;
+                if (region->phase == TRY_HANDLER && region->error) {
+                    LocalValue *local;
+                    char *message = heap_add_text(heap, region->error);
+                    region->error = NULL;
+                    if (!message || local_count >= local_capacity) {
+                        snprintf(error, error_size, "could not bind caught exception");
+                        ok = 0;
+                        goto done;
+                    }
+                    region->catch_local = local_count;
+                    local = &locals[local_count++];
+                    memset(local, 0, sizeof(*local));
+                    local->name = instruction->operand;
+                    local->value.type = ZVALUE_TEXT;
+                    local->value.text = message;
+                } else {
+                    instruction_index = region->finally_at ? region->finally_at : region->end;
+                    continue;
+                }
+                break;
+            case ZOP_TRY_FINALLY:
+                if (!region || instruction_index != region->finally_at) goto bad_exception_region;
+                region->phase = TRY_CLEANUP;
+                break;
+            case ZOP_TRY_END:
+                if (!region || instruction_index != region->end) goto bad_exception_region;
+                action = region->action;
+                if (action == TRY_ERROR) {
+                    snprintf(error, error_size, "%s", region->error ? region->error : "runtime error");
+                    ok = 0;
+                }
+                jump = region->jump;
+                clear_try(&region, locals, &local_count);
+                if (action != TRY_CONTINUE) goto unwind_try;
+                break;
+            case ZOP_THROW:
+                if (!pop(stack, &stack_count, &value, error, error_size)) {
+                    ok = 0;
+                    goto done;
+                }
+                snprintf(error, error_size, "%s", value.type == ZVALUE_TEXT && value.text[0]
+                    ? value.text : "throw requires a nonempty text message");
+                ok = 0;
+                goto done;
             case ZOP_PUSH_NUMBER:
                 value.type = ZVALUE_NUMBER;
                 value.number_text = instruction->operand;
@@ -4247,18 +5045,7 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                         goto done;
                     }
                 }
-                if (module_cache->window_runtime == NULL ||
-                    module_cache->window_runtime->set_property == NULL) {
-                    snprintf(error, error_size,
-                             "window properties can only be changed while "
-                             "a window callback is running");
-                    ok = 0;
-                    goto done;
-                }
-                if (!module_cache->window_runtime->set_property(
-                        module_cache->window_runtime->state,
-                        property_path,
-                        property_type,
+                if (!set_runtime_property(module_cache, room, property_path, property_type,
                         property_value,
                         (ZSharpUIUnit)instruction->index_operand,
                         error, error_size)) {
@@ -4268,12 +5055,105 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                 break;
             }
             case ZOP_DELAY:
-                if (!cooperative_window_wait(module_cache, heap,
+#ifdef ZSHARP_NATIVE_WEB
+                if (module_cache->web_request) {
+                    char *end = NULL;
+                    double remaining = instruction->operand ? strtod(instruction->operand, &end) : -1;
+                    if (!end || end == instruction->operand || *end || remaining < 0 ||
+                        !isfinite(remaining) || remaining > 604800000.0) {
+                        snprintf(error, error_size, "invalid wait duration");
+                        ok = 0;
+                        goto done;
+                    }
+                    while (!zsharp_web_request_expired(module_cache->web_request) && remaining > 10) {
+                        if (!runtime_wait("10", error, error_size)) { ok = 0; goto done; }
+                        remaining -= 10;
+                    }
+                    if (zsharp_web_request_expired(module_cache->web_request)) {
+                        cancelling = 1;
+                        snprintf(error, error_size, "HTTP request deadline exceeded");
+                        ok = 0;
+                        goto done;
+                    }
+                    if (remaining > 0) {
+                        char tail[32];
+                        snprintf(tail, sizeof(tail), "%.6f", remaining);
+                        if (!runtime_wait(tail, error, error_size)) { ok = 0; goto done; }
+                    }
+                    break;
+                }
+#endif
+                if (!wait_for_placement(module_cache, heap,
                         instruction->operand, error, error_size)) {
                     ok = 0;
                     goto done;
                 }
                 break;
+            case ZOP_SCENE_WATCH: {
+                const ZSharpWindowRuntime *runtime = module_cache->window_runtime;
+                if (runtime == NULL || runtime->scene_generation == NULL ||
+                    runtime->wait_scene_change == NULL ||
+                    !runtime->scene_generation(runtime->state, &scene_cursor)) {
+                    snprintf(error, error_size, "OnSceneChange is available only in games");
+                    ok = 0;
+                    goto done;
+                }
+                watching_scene = 1;
+                break;
+            }
+            case ZOP_SCENE_WAIT: {
+                const ZSharpWindowRuntime *runtime = module_cache->window_runtime;
+                int released;
+                if (!watching_scene) {
+                    snprintf(error, error_size, "invalid OnSceneChange bytecode");
+                    ok = 0;
+                    goto done;
+                }
+                if (!cooperative_window_suspend(module_cache, &released, error, error_size)) {
+                    ok = 0;
+                    goto done;
+                }
+                ok = runtime->wait_scene_change(runtime->state, scene_cursor, module_cache->placement,
+                                               error, error_size);
+                if (!cooperative_window_resume(module_cache, heap, released, error, error_size))
+                    ok = 0;
+                if (!ok) goto done;
+                scene_cursor++;
+                break;
+            }
+            case ZOP_LOAD_ATTR: {
+                const ZSharpActivePlacement *placement = module_cache->placement;
+                const ZSharpPlacementScript *script;
+                size_t field;
+                if (placement == NULL) {
+                    snprintf(error, error_size, "Attr[%s] requires an attached scene placement",
+                             instruction->operand);
+                    ok = 0;
+                    goto done;
+                }
+                script = placement->script;
+                for (field = 0; field < script->attr_count; field++)
+                    if (!strcmp(script->attrs[field].name, instruction->operand)) break;
+                if (field == script->attr_count) {
+                    snprintf(error, error_size, "placement script '%s' is missing attribute '%s'",
+                             program->source_name, instruction->operand);
+                    ok = 0;
+                    goto done;
+                }
+                const ZSharpPlacementAttr *attr = &script->attrs[field];
+                if (attr->type == ZGAME_ATTR_TEXT) {
+                    value.type = ZVALUE_TEXT;
+                    value.text = attr->value;
+                } else {
+                    value.type = ZVALUE_STATUS;
+                    value.number = attr->type == ZGAME_ATTR_ALIVE;
+                }
+                if (!push(stack, stack_capacity, &stack_count, value, error, error_size)) {
+                    ok = 0;
+                    goto done;
+                }
+                break;
+            }
             case ZOP_LOAD_NAME:
                 if (!lookup_name(room, current_object, locals, local_count,
                                  instruction->operand, &value)) {
@@ -4606,6 +5486,37 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                     goto done;
                 }
                 break;
+            case ZOP_JSON_STRINGIFY:
+                if (!pop(stack, &stack_count, &value, error, error_size) ||
+                    !stringify_json(room, heap, &value, error, error_size) ||
+                    !push(stack, stack_capacity, &stack_count, value, error, error_size)) {
+                    ok = 0;
+                    goto done;
+                }
+                break;
+            case ZOP_MULTIPLAYER: {
+                const ZSharpMultiplayerMethod *method = zsharp_multiplayer_method(instruction->number_operand);
+                RuntimeValue args[4];
+                size_t count = instruction->argument_count;
+                if (!method || count < method->minimum_arguments || count > method->maximum_arguments ||
+                    instruction->index_operand > 1 || count > stack_count || count > sizeof(args) / sizeof(args[0])) {
+                    snprintf(error, error_size, "invalid Multiplayer bytecode");
+                    ok = 0;
+                    goto done;
+                }
+                while (count != 0) {
+                    if (!pop(stack, &stack_count, &args[--count], error, error_size)) {
+                        ok = 0;
+                        goto done;
+                    }
+                }
+                if (!multiplayer_instruction(module_cache, heap, instruction, args, &value, error, error_size) ||
+                    (instruction->index_operand && !push(stack, stack_capacity, &stack_count, value, error, error_size))) {
+                    ok = 0;
+                    goto done;
+                }
+                break;
+            }
             case ZOP_NETWORK: {
                 RuntimeValue *args;size_t i,n=instruction->argument_count;
                 if(n>32 || stack_count<n){snprintf(error,error_size,"invalid network argument stack");ok=0;goto done;}
@@ -4616,6 +5527,41 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                 free(args);if(!ok)goto done;
                 if(instruction->number_operand && !push(stack,stack_capacity,&stack_count,value,error,error_size)){ok=0;goto done;}
                 break;
+            }
+            case ZOP_WEB: {
+#ifdef ZSHARP_NATIVE_WEB
+                RuntimeValue args[32];
+                size_t n = instruction->argument_count;
+                const char *import = zsharp_web_import(instruction->operand);
+                int allowed = 0;
+                for (size_t i = 0; import && i < room->import_count; ++i)
+                    if (!strcmp(room->imports[i].path, import)) allowed = 1;
+                for (size_t i = 0; i < program->room_count; ++i)
+                    for (size_t j = 0; j < program->rooms[i].import_count; ++j)
+                        if (!strcmp(program->rooms[i].imports[j].path, "ZSharp.Browser")) allowed = 0;
+                if (!allowed || n > sizeof(args) / sizeof(*args) || stack_count < n) {
+                    snprintf(error, error_size, "native API requires its import and a backend script");
+                    ok = 0;
+                    goto done;
+                }
+                for (size_t i = n; i > 0; --i)
+                    if (!pop(stack, &stack_count, &args[i - 1], error, error_size)) {
+                        ok = 0;
+                        goto done;
+                    }
+                ok = runtime_web_call(module_cache, project_root, providers, provider_count,
+                                      instruction, args, heap, &value, error, error_size);
+                if (!ok) goto done;
+                if (instruction->number_operand && !push(stack, stack_capacity, &stack_count, value, error, error_size)) {
+                    ok = 0;
+                    goto done;
+                }
+                break;
+#else
+                snprintf(error, error_size, "this build does not include native Gen 2 web APIs");
+                ok = 0;
+                goto done;
+#endif
             }
             case ZOP_TIME: {
                 RuntimeValue args[3]; const char *texts[3];
@@ -4677,6 +5623,63 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                 if(!heap_add_array(heap,array)) {snprintf(error,error_size,"out of memory");ok=0;goto done;}
                 memset(&value,0,sizeof(value));value.type=ZVALUE_TEXT_ARRAY;value.array=array;
                 if(!push(stack,stack_capacity,&stack_count,value,error,error_size)){ok=0;goto done;}
+                break;
+            }
+            case ZOP_MOD_FEED:
+            case ZOP_MOD_FEED_GROUPED:
+                snprintf(error, error_size, "Mod.feed is only used by a game through Mod.run");
+                ok = 0;
+                goto done;
+            case ZOP_MOD_RUN: {
+                size_t i = 0;
+                RuntimeValue module, addon;
+                while (i < room->import_count && strcmp(room->imports[i].path, "ZSharp.Mod")) ++i;
+                if (room->is_mod || i == room->import_count ||
+                    !pop(stack, &stack_count, &module, error, error_size) ||
+                    !pop(stack, &stack_count, &addon, error, error_size) ||
+                    addon.type != ZVALUE_TEXT || module.type != ZVALUE_TEXT) {
+                    if (!error[0]) snprintf(error, error_size, "Mod.run requires ZSharp.Mod and two text arguments");
+                    ok = 0;
+                    goto done;
+                }
+                if (!run_mod_feed(program->project_id, project_root, addon.text, module.text, heap,
+                                  providers, provider_count, module_cache, depth, error, error_size)) {
+                    ok = 0;
+                    goto done;
+                }
+                break;
+            }
+            case ZOP_DLC_INSTALLED:
+            case ZOP_DLC_READ_TEXT: {
+                size_t i = 0;
+                const char *relative = NULL;
+                char *contents = NULL;
+                while (i < room->import_count && strcmp(room->imports[i].path, "ZSharp.DLC")) ++i;
+                if (i == room->import_count ||
+                    (instruction->op == ZOP_DLC_READ_TEXT &&
+                     (!pop(stack, &stack_count, &value, error, error_size) ||
+                      value.type != ZVALUE_TEXT || !(relative = value.text))) ||
+                    !pop(stack, &stack_count, &value, error, error_size) || value.type != ZVALUE_TEXT) {
+                    if (!error[0]) snprintf(error, error_size, "DLC operations require the DLC import and text arguments");
+                    ok = 0;
+                    goto done;
+                }
+                if (instruction->op == ZOP_DLC_INSTALLED) {
+                    value.number = zsharp_addon_installed(program->project_id, value.text);
+                    value.type = ZVALUE_STATUS;
+                } else {
+                    if (!zsharp_addon_read_dlc_text(program->project_id, value.text, relative, &contents,
+                                                  error, error_size) ||
+                        !(value.text = heap_add_text(heap, contents))) {
+                        if (!error[0]) snprintf(error, error_size, "could not load DLC text");
+                        ok = 0;
+                        goto done;
+                    }
+                }
+                if (!push(stack, stack_capacity, &stack_count, value, error, error_size)) {
+                    ok = 0;
+                    goto done;
+                }
                 break;
             }
             case ZOP_FILE_READ:
@@ -5133,6 +6136,22 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                         }
                         result = pow(first, second);
                         break;
+                    case ZMATH_ASIN:
+                    case ZMATH_ACOS: {
+                        int is_asin = instruction->number_operand == ZMATH_ASIN;
+                        if (first < -1.0 || first > 1.0) {
+                            snprintf(error, error_size, "Math.%s requires a number between -1 and 1",
+                                     is_asin ? "asin" : "acos");
+                            ok = 0;
+                            goto done;
+                        }
+                        result = is_asin ? asin(first) : acos(first);
+                        break;
+                    }
+                    case ZMATH_ATAN: result = atan(first); break;
+                    case ZMATH_ATAN2:
+                        result = first == 0.0 && second == 0.0 ? 0.0 : atan2(first, second);
+                        break;
                     default:
                         snprintf(error, error_size, "unknown Math function");
                         ok = 0;
@@ -5290,7 +6309,7 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                         : left.number == right.number;
                 } else if (left.type == ZVALUE_TEXT) {
                     value.number = strcmp(left.text, right.text) == 0;
-                } else if (left.type == ZVALUE_OBJECT) {
+                } else if (left.type == ZVALUE_OBJECT || left.type == ZVALUE_JSON_ARRAY) {
                     value.number = left.object == right.object;
                 } else {
                     snprintf(error, error_size,
@@ -5400,6 +6419,22 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                         goto done;
                     }
                     value = runtime_field_value(json_field);
+                    if (!push(stack, stack_capacity, &stack_count, value,
+                              error, error_size)) {
+                        ok = 0;
+                        goto done;
+                    }
+                    break;
+                }
+                if (left.type == ZVALUE_JSON_ARRAY && left.object != NULL) {
+                    if (right.type != ZVALUE_NUMBER ||
+                        !zsharp_decimal_to_size(right.number_text, &array_index) ||
+                        array_index >= left.object->field_count) {
+                        snprintf(error, error_size, "JSON array index is out of range");
+                        ok = 0;
+                        goto done;
+                    }
+                    value = left.object->fields[array_index].value;
                     if (!push(stack, stack_capacity, &stack_count, value,
                               error, error_size)) {
                         ok = 0;
@@ -5609,7 +6644,8 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                 }
                 if ((value.type == ZVALUE_TEXT_ARRAY ||
                      value.type == ZVALUE_NUMBER_ARRAY ||
-                     value.type == ZVALUE_OBJECT_ARRAY) &&
+                     value.type == ZVALUE_OBJECT_ARRAY ||
+                     value.type == ZVALUE_JSON_ARRAY) &&
                     strcmp(instruction->operand, "Length") == 0) {
                     if (!runtime_array_length(heap, &value, error, error_size) ||
                         !push(stack, stack_capacity, &stack_count, value, error,
@@ -6064,6 +7100,7 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                 int external;
                 const char *foreign_root = NULL;
                 const char *foreign_module = NULL;
+                const char *packaged_library = NULL;
                 const char *call_root = project_root;
                 ZSharpInstruction scoped_instruction;
                 size_t argument_index = instruction->argument_count;
@@ -6137,9 +7174,17 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                     }
                     instruction = &callback_instruction;
                 }
+#ifdef ZSHARP_PLAYER_ONLY
+                if (instruction->operand != NULL && instruction->operand[0] == '@' &&
+                    !zsharp_player_can_call_foreign(instruction->operand)) {
+                    snprintf(error, error_size, "This foreign-language call is unavailable in this player.");
+                    free(call_arguments); ok = 0; goto done;
+                }
+#endif
                 if (instruction->operand != NULL && instruction->operand[0] == '@') {
                     if (!resolve_foreign_scope(module_cache, project_root, instruction->call_file,
-                            &foreign_root, &foreign_module, error, error_size)) {
+                            instruction->operand + 1,
+                            &foreign_root, &foreign_module, &packaged_library, error, error_size)) {
                         free(call_arguments); ok = 0; goto done;
                     }
                     scoped_instruction = *instruction;
@@ -6148,7 +7193,7 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                     call_root = foreign_root;
                 }
                 if (instruction->operand && instruction->operand[0] == '@') {
-                    int bridged = interop_qualified_call(instruction, call_arguments, call_root,
+                    int bridged = interop_qualified_call(instruction, call_arguments, call_root, packaged_library,
                         &call_return, error, error_size);
                     if (bridged >= 0) {
                         free(call_arguments);
@@ -6222,7 +7267,7 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
                      strcmp(instruction->operand, "@kt") == 0 ||
                      strcmp(instruction->operand, "@rust") == 0)) {
                     if (!execute_native_bridge_call(program, instruction,
-                                          call_arguments, call_root,
+                                          call_arguments, call_root, packaged_library,
                                           heap,
                                           module_cache, project_root,
                                           strcmp(instruction->operand, "@rust") == 0 ? 1 :
@@ -6483,6 +7528,12 @@ source_dependency_loaded:
                     ok = 0;
                     goto done;
                 }
+                if (region && (instruction->index_operand <= region->begin ||
+                               instruction->index_operand > region->end)) {
+                    action = TRY_JUMP;
+                    jump = instruction->index_operand;
+                    goto unwind_try;
+                }
                 instruction_index = instruction->index_operand;
                 continue;
             default:
@@ -6502,6 +7553,40 @@ source_dependency_loaded:
     }
 
 done:
+    action = ok ? TRY_RETURN : TRY_ERROR;
+unwind_try:
+    while (region) {
+        if (action == TRY_JUMP && jump > region->begin && jump <= region->end) break;
+        if (action == TRY_ERROR && !cancelling && region->phase == TRY_BODY && region->catch_at) {
+            region->error = zsharp_copy_text(error[0] ? error : "runtime error",
+                                             error[0] ? strlen(error) : 13);
+            if (region->error) {
+                stack_count = region->stack_height;
+                region->phase = TRY_HANDLER;
+                instruction_index = region->catch_at;
+                error[0] = 0;
+                ok = 1;
+                goto resume_execution;
+            }
+        }
+        if (region->phase != TRY_CLEANUP && region->finally_at) {
+            free(region->error);
+            region->error = action == TRY_ERROR ? zsharp_copy_text(error, strlen(error)) : NULL;
+            region->action = action;
+            region->jump = jump;
+            stack_count = region->stack_height;
+            instruction_index = region->finally_at;
+            error[0] = 0;
+            ok = 1;
+            goto resume_execution;
+        }
+        clear_try(&region, locals, &local_count);
+    }
+    if (action == TRY_JUMP) {
+        instruction_index = jump;
+        action = TRY_CONTINUE;
+        goto resume_execution;
+    }
     interop_current_frame = previous_interop_frame;
     if (!ok && error != NULL && error_size > 0) {
         size_t used = strlen(error);
@@ -6519,6 +7604,11 @@ done:
     free(stack);
     free(locals);
     return ok;
+
+bad_exception_region:
+    snprintf(error, error_size, "invalid exception region");
+    ok = 0;
+    goto done;
 }
 
 static RuntimeValue literal_value(const ZSharpLiteral *literal) {
@@ -6643,6 +7733,75 @@ static RuntimeObject *create_object(ZSharpProgram *program,
     return object;
 }
 
+#ifdef ZSHARP_NATIVE_WEB
+static void cleanup_module_cache(RuntimeModuleCache *cache);
+typedef struct {
+    RuntimeHeap heap;
+    RuntimeModuleCache cache;
+} WebRequestRuntime;
+
+static int run_web_handler(void *context, const char *name, ZSharpWebRequest *request,
+                           char *error, size_t error_size) {
+    WebDispatch *dispatch = context;
+    void **slot = zsharp_web_request_context(request);
+    WebRequestRuntime *runtime = *slot;
+    ZSharpInstruction target = {0};
+    char storage[2048];
+    ZSharpProgram *program;
+    ZSharpRoom *room;
+    ZSharpFunction *function;
+    RuntimeValue ignored = {0};
+    int returned = 0;
+    if (!runtime) {
+        runtime = calloc(1, sizeof(*runtime));
+        if (!runtime) {
+            snprintf(error, error_size, "out of memory");
+            return 0;
+        }
+        *slot = runtime;
+        runtime->cache.shared_server = dispatch->server;
+        runtime->cache.web_request = request;
+    }
+    if (!zsharp_call_target_decode(name, &target, storage, sizeof(storage), error, error_size) ||
+        (target.operand && *target.operand) || target.call_outcome) return 0;
+    program = load_project_module(&runtime->cache, target.call_file, &runtime->heap, dispatch->root,
+                                  dispatch->providers, dispatch->count, 1, error, error_size);
+    room = program ? find_room(program, target.call_room) : NULL;
+    function = room ? find_function(room, target.call_function) : NULL;
+    if (!function || !function->is_public || function->parameter_count ||
+        function->return_type != ZRETURN_VOID) {
+        snprintf(error, error_size, "HTTP handlers must be public zero-argument brains");
+        return 0;
+    }
+    if (!execute_function(program, room, function, NULL, &runtime->heap, dispatch->root,
+        dispatch->providers, dispatch->count, &runtime->cache, 1, NULL, 0, NULL,
+        &ignored, &returned, error, error_size)) return 0;
+    while (runtime->cache.network_count || runtime->cache.service_count) {
+        int active;
+        if (zsharp_web_request_expired(request)) {
+            snprintf(error, error_size, "HTTP request deadline exceeded");
+            return 0;
+        }
+        if (!pump_native_services(&runtime->heap, &runtime->cache, dispatch->providers,
+                                  dispatch->count, &active, error, error_size)) return 0;
+        if (!active) break;
+        if (!runtime_wait("10", error, error_size)) return 0;
+    }
+    return 1;
+}
+
+static void finish_web_request(ZSharpWebRequest *request) {
+    void **slot = zsharp_web_request_context(request);
+    WebRequestRuntime *runtime = *slot;
+    if (runtime) {
+        cleanup_module_cache(&runtime->cache);
+        heap_free(&runtime->heap);
+        free(runtime);
+        *slot = NULL;
+    }
+}
+#endif
+
 static int pump_native_services(RuntimeHeap *heap, RuntimeModuleCache *cache,
     const ZSharpProviderBinding *providers, size_t provider_count,
     int *active, char *error, size_t error_size) {
@@ -6651,6 +7810,15 @@ static int pump_native_services(RuntimeHeap *heap, RuntimeModuleCache *cache,
     *active = 0;
     if (cache->pumping_services) return 1;
     cache->pumping_services = 1;
+#ifdef ZSHARP_NATIVE_WEB
+    if (cache->web_server && zsharp_server_running(cache->web_server)) *active = 1;
+#endif
+    if (cache->headless && cache->multiplayer != NULL) {
+        LOCK_MULTIPLAYER();
+        zsharp_multiplayer_pump(cache->multiplayer);
+        *active |= zsharp_multiplayer_running(cache->multiplayer);
+        UNLOCK_MULTIPLAYER();
+    }
     for (s = 0; s < cache->speech_count; s++) {
         int speech_active = 0;
         if (!zsharp_speech_poll(cache->speech[s].service, &speech_active,
@@ -6901,6 +8069,15 @@ static void cleanup_program_objects(ZSharpProgram *program) {
 }
 
 static void cleanup_module_cache(RuntimeModuleCache *cache) {
+#ifdef ZSHARP_NATIVE_WEB
+    zsharp_server_destroy(cache->web_server);
+    zsharp_web_data_destroy(cache->web_data);
+    if (cache->web_dispatch) {
+        free(cache->web_dispatch->root);
+        free(cache->web_dispatch);
+    }
+#endif
+    zsharp_multiplayer_destroy(cache->multiplayer);
     interop_vm_free(cache->interop);
     cache->interop = NULL;
     size_t index;
@@ -6937,6 +8114,7 @@ static void cleanup_module_cache(RuntimeModuleCache *cache) {
     for (index = 0; index < cache->foreign_scope_count; index++) {
         RuntimeForeignScope *scope = &cache->foreign_scopes[index];
         free(scope->owner_root); free(scope->module); free(scope->resolved_root); free(scope->local_module);
+        free(scope->packaged_library);
     }
     free(cache->foreign_scopes);
     memset(cache, 0, sizeof(*cache));
@@ -6965,6 +8143,8 @@ typedef struct WindowTask {
     char *room_name;
     char *function_name;
     WindowRoomState *room_state;
+    ZSharpActivePlacement placement;
+    _Atomic int finished;
     int failed;
     char error[4096];
 #ifdef _WIN32
@@ -7101,8 +8281,7 @@ static void cleanup_window_room_states(WindowExecutionContext *context) {
 }
 
 static int window_task_cancelled(const WindowTask *task) {
-    return task->runtime != NULL && task->runtime->is_cancelled != NULL &&
-           task->runtime->is_cancelled(task->runtime->state);
+    return execution_cancelled(task->runtime, task->placement.script != NULL ? &task->placement : NULL);
 }
 
 static void run_window_task(WindowTask *task) {
@@ -7126,8 +8305,10 @@ static void run_window_task(WindowTask *task) {
     memset(&heap, 0, sizeof(heap));
     memset(&module_cache, 0, sizeof(module_cache));
     module_cache.window_runtime = task->runtime;
+    if (task->placement.script != NULL) module_cache.placement = &task->placement;
     module_cache.interop_owner = task->context->module_cache;
-    if (!zsharp_project_parse_file(task->source_path, &program, &diagnostic,
+    if (window_task_cancelled(task)) goto done;
+    if (!load_runtime_module(task->source_path, &program, &diagnostic,
                                    parse_error, sizeof(parse_error))) {
         if (diagnostic.message[0] != '\0') {
             snprintf(task->error, sizeof(task->error), "%s:%u:%u: %s",
@@ -7155,14 +8336,16 @@ static void run_window_task(WindowTask *task) {
                  task->room_name, task->function_name);
         goto done;
     }
-    yield.state = task->room_state;
-    yield.room = room;
-    yield.state_locked = &state_locked;
-    lock_window_room_state(task->room_state);
-    state_locked = 1;
-    if (!restore_window_room_state(task->room_state, room, NULL, task->error,
-                                   sizeof(task->error))) goto done;
-    module_cache.window_yield = &yield;
+    if (task->room_state != NULL) {
+        yield.state = task->room_state;
+        yield.room = room;
+        yield.state_locked = &state_locked;
+        lock_window_room_state(task->room_state);
+        state_locked = 1;
+        if (!restore_window_room_state(task->room_state, room, NULL, task->error,
+                                       sizeof(task->error))) goto done;
+        module_cache.window_yield = &yield;
+    }
     ok = execute_function(
         &program, room, function, NULL, &heap, task->context->project_root,
         task->context->providers, task->context->provider_count,
@@ -7176,7 +8359,8 @@ static void run_window_task(WindowTask *task) {
         if (!cooperative_window_wait(&module_cache, &heap, "10", task->error,
                                       sizeof(task->error))) { ok = 0; break; }
     }
-    if ((ok || window_task_cancelled(task)) && !save_window_room_state(task->room_state, room, task->error,
+    if (task->room_state != NULL && (ok || window_task_cancelled(task)) &&
+        !save_window_room_state(task->room_state, room, task->error,
                                       sizeof(task->error))) ok = 0;
 done:
     if (state_locked) unlock_window_room_state(task->room_state);
@@ -7194,20 +8378,32 @@ done:
 
 #ifdef _WIN32
 static DWORD WINAPI window_task_entry(LPVOID data) {
-    run_window_task((WindowTask *)data);
+    WindowTask *task = data;
+    run_window_task(task);
+    atomic_store(&task->finished, 1);
     return 0;
 }
 #else
 static void *window_task_entry(void *data) {
-    run_window_task((WindowTask *)data);
+    WindowTask *task = data;
+    run_window_task(task);
+    atomic_store(&task->finished, 1);
     return NULL;
 }
 #endif
 
-static int start_window_task(WindowExecutionContext *context,
+static void free_window_task(WindowTask *task) {
+    free(task->source_path);
+    free(task->room_name);
+    free(task->function_name);
+    free(task);
+}
+
+static int start_window_task_instance(WindowExecutionContext *context,
                              const ZSharpWindowRuntime *runtime,
                              const char *source_path, const char *room_name,
-                             const char *function_name, char *error,
+                             const char *function_name, const ZSharpActivePlacement *placement,
+                             char *error,
                              size_t error_size) {
     WindowTask *task;
     WindowTask **resized;
@@ -7222,28 +8418,24 @@ static int start_window_task(WindowExecutionContext *context,
     }
     task->context = context;
     task->runtime = runtime;
+    atomic_init(&task->finished, 0);
     task->source_path = zsharp_copy_text(source_path, strlen(source_path));
     task->room_name = zsharp_copy_text(room_name, strlen(room_name));
     task->function_name = zsharp_copy_text(function_name,
                                            strlen(function_name));
-    task->room_state = find_or_add_window_room_state(
+    if (placement != NULL) task->placement = *placement;
+    else task->room_state = find_or_add_window_room_state(
         context, source_path, room_name, error, error_size);
     if (task->source_path == NULL || task->room_name == NULL ||
-        task->function_name == NULL || task->room_state == NULL) {
-        free(task->source_path);
-        free(task->room_name);
-        free(task->function_name);
-        free(task);
+        task->function_name == NULL || (placement == NULL && task->room_state == NULL)) {
+        free_window_task(task);
         snprintf(error, error_size, "out of memory");
         return 0;
     }
     resized = (WindowTask **)realloc(
         context->tasks, (context->task_count + 1) * sizeof(*context->tasks));
     if (resized == NULL) {
-        free(task->source_path);
-        free(task->room_name);
-        free(task->function_name);
-        free(task);
+        free_window_task(task);
         snprintf(error, error_size, "out of memory");
         return 0;
     }
@@ -7256,14 +8448,29 @@ static int start_window_task(WindowExecutionContext *context,
     if (pthread_create(&task->thread, NULL, window_task_entry, task) != 0) {
 #endif
         context->task_count--;
-        free(task->source_path);
-        free(task->room_name);
-        free(task->function_name);
-        free(task);
+        free_window_task(task);
         snprintf(error, error_size, "could not start a Z# runtime task");
         return 0;
     }
     return 1;
+}
+
+static int start_window_task(WindowExecutionContext *context,
+                             const ZSharpWindowRuntime *runtime,
+                             const char *source_path, const char *room_name,
+                             const char *function_name, char *error,
+                             size_t error_size) {
+    return start_window_task_instance(context, runtime, source_path, room_name,
+                                      function_name, NULL, error, error_size);
+}
+
+static void join_window_task(WindowTask *task) {
+#ifdef _WIN32
+    WaitForSingleObject(task->thread, INFINITE);
+    CloseHandle(task->thread);
+#else
+    pthread_join(task->thread, NULL);
+#endif
 }
 
 static int execute_project_shutdowns(WindowExecutionContext *context,
@@ -7276,22 +8483,14 @@ static int stop_window_tasks(WindowExecutionContext *context, char *error,
     context->stopping = 1;
     for (index = 0; index < context->task_count; index++) {
         WindowTask *task = context->tasks[index];
-#ifdef _WIN32
-        WaitForSingleObject(task->thread, INFINITE);
-        CloseHandle(task->thread);
-#else
-        pthread_join(task->thread, NULL);
-#endif
+        join_window_task(task);
         if (ok && task->failed) {
             snprintf(error, error_size, "%s",
                      task->error[0] == '\0' ? "a Z# runtime task failed"
                                              : task->error);
             ok = 0;
         }
-        free(task->source_path);
-        free(task->room_name);
-        free(task->function_name);
-        free(task);
+        free_window_task(task);
     }
     free(context->tasks);
     context->tasks = NULL;
@@ -7326,10 +8525,14 @@ static int execute_project_shutdowns(WindowExecutionContext *context,
         size_t r, f;
         memset(&program, 0, sizeof(program));
         memset(&diagnostic, 0, sizeof(diagnostic));
-        if (!zsharp_project_parse_file(sources.items[i], &program, &diagnostic,
+        if (!load_runtime_module(sources.items[i], &program, &diagnostic,
                                       hook_error, sizeof(hook_error))) {
             if (ok) snprintf(error, error_size, "%s", hook_error);
             ok = 0;
+            zsharp_program_free(&program);
+            continue;
+        }
+        if (is_placement_script(&program)) {
             zsharp_program_free(&program);
             continue;
         }
@@ -7426,7 +8629,7 @@ static int execute_project_starts(WindowExecutionContext *context,
             ok = 0;
             break;
         }
-        if (program->script_type == ZSCRIPT_WINDOW) continue;
+        if (program->script_type == ZSCRIPT_WINDOW || is_placement_script(program)) continue;
         for (room_index = 0; ok && room_index < program->room_count;
              room_index++) {
             ZSharpRoom *room = &program->rooms[room_index];
@@ -7451,6 +8654,88 @@ static int execute_project_starts(WindowExecutionContext *context,
     return ok;
 }
 
+static int same_placement(const ZSharpActivePlacement *left, const ZSharpActivePlacement *right) {
+    return left->script == right->script && left->object_index == right->object_index &&
+           left->scene_generation == right->scene_generation &&
+           left->placement_generation == right->placement_generation;
+}
+
+static int start_placement(WindowExecutionContext *context, const ZSharpWindowRuntime *runtime,
+                           const ZSharpActivePlacement *placement, char *error, size_t error_size) {
+    const ZSharpPlacementScript *attachment = placement->script;
+    ZSharpProgram **programs = calloc(attachment->source_count, sizeof(*programs));
+    size_t source_index;
+    int ok = 0;
+    if (programs == NULL) {
+        snprintf(error, error_size, "out of memory");
+        return 0;
+    }
+    for (source_index = 0; source_index < attachment->source_count; source_index++) {
+        const char *path = attachment->sources[source_index].script;
+        char *source_path = zsharp_copy_text(path, strlen(path));
+        if (source_path == NULL) {
+            snprintf(error, error_size, "out of memory");
+            goto done;
+        }
+        programs[source_index] = load_project_module_path(context->module_cache, source_path, context->heap,
+            context->project_root, context->providers, context->provider_count, 1, error, error_size);
+        if (programs[source_index] == NULL) goto done;
+    }
+    if (!zsharp_project_validate_placement_scripts(attachment, programs, error, error_size)) goto done;
+    for (source_index = 0; source_index < attachment->source_count; source_index++) {
+        ZSharpProgram *program = programs[source_index];
+        size_t room_index;
+        for (room_index = 0; room_index < program->room_count; room_index++) {
+            ZSharpRoom *room = &program->rooms[room_index];
+            ZSharpFunction *start;
+            if (room->attribute_field_count == 0) continue;
+            start = find_function(room, "Start");
+            if (start == NULL || start->disable_auto_run || start->parameter_count != 0) continue;
+            if (!start_window_task_instance(context, runtime, attachment->sources[source_index].script,
+                room->qualified_name != NULL ? room->qualified_name : room->name,
+                start->name, placement, error, error_size)) goto done;
+        }
+    }
+    ok = 1;
+done:
+    free(programs);
+    return ok;
+}
+
+static int execute_placement_starts(WindowExecutionContext *context,
+                                    const ZSharpWindowRuntime *runtime,
+                                    char *error, size_t error_size) {
+    ZSharpActivePlacement *items = NULL;
+    size_t count = 0, index = 0;
+    int ok = 1;
+    while (index < context->task_count) {
+        WindowTask *task = context->tasks[index];
+        if (task->placement.script != NULL && atomic_load(&task->finished) &&
+            window_task_cancelled(task)) {
+            join_window_task(task);
+            if (task->failed) {
+                snprintf(error, error_size, "%s", task->error);
+                ok = 0;
+            }
+            free_window_task(task);
+            context->tasks[index] = context->tasks[--context->task_count];
+        } else index++;
+    }
+    if (!ok || !runtime->active_placements(runtime->state, &items, &count, error, error_size))
+        return 0;
+    for (index = 0; ok && index < count; index++) {
+        const ZSharpActivePlacement *placement = &items[index];
+        size_t task_index;
+        for (task_index = 0; task_index < context->task_count; task_index++)
+            if (same_placement(&context->tasks[task_index]->placement, placement)) break;
+        if (task_index != context->task_count ||
+            !runtime->placement_active(runtime->state, placement)) continue;
+        ok = start_placement(context, runtime, placement, error, error_size);
+    }
+    free(items);
+    return ok;
+}
+
 static int execute_window_callback(void *user_data, const char *target,
                                    const ZSharpWindowRuntime *runtime,
                                    char *error, size_t error_size) {
@@ -7467,6 +8752,9 @@ static int execute_window_callback(void *user_data, const char *target,
     int ok;
     if (strcmp(target, ZSHARP_WINDOW_PROJECT_STARTS) == 0) {
         return execute_project_starts(context, runtime, error, error_size);
+    }
+    if (strcmp(target, ZSHARP_WINDOW_PLACEMENT_STARTS) == 0) {
+        return execute_placement_starts(context, runtime, error, error_size);
     }
     if (strcmp(target, ZSHARP_WINDOW_TASKS_STOP) == 0) {
         return stop_window_tasks(context, error, error_size);
@@ -7534,14 +8822,18 @@ static int execute_window_callback(void *user_data, const char *target,
     return ok;
 }
 
-int zsharp_vm_run_with_providers(
+static int run_with_providers(
     ZSharpProgram *program, const char *project_root,
     const ZSharpProviderBinding *providers, size_t provider_count,
-    char *error, size_t error_size) {
+    int headless, char *error, size_t error_size) {
     size_t room_index;
     RuntimeHeap heap;
     RuntimeModuleCache module_cache;
     int ok = 1;
+    if (is_mod_script(program)) {
+        snprintf(error, error_size, "mod definitions and submissions run through Mod.run");
+        return 0;
+    }
     if(project_root && *project_root) {
         ZSharpSettings host_settings;ZSharpDiagnostic host_diagnostic;char ignored[512]={0};
         if(zsharp_settings_load(project_root,&host_settings,&host_diagnostic,ignored,sizeof(ignored))) {
@@ -7551,7 +8843,12 @@ int zsharp_vm_run_with_providers(
     }
     memset(&heap, 0, sizeof(heap));
     memset(&module_cache, 0, sizeof(module_cache));
-    if (!initialize_program_objects(program, &heap, project_root, providers,
+    module_cache.headless = headless;
+    if (program->script_type == ZSCRIPT_NORMAL && is_placement_script(program)) {
+        snprintf(error, error_size, "placement scripts run when attached to a game scene object");
+        return 0;
+    }
+    if (!is_placement_script(program) && !initialize_program_objects(program, &heap, project_root, providers,
                                     provider_count, &module_cache, 1, error,
                                     error_size)) {
         cleanup_module_cache(&module_cache);
@@ -7611,7 +8908,11 @@ int zsharp_vm_run_with_providers(
             }
         }
     }
-    while (ok && (module_cache.service_count || module_cache.network_count || module_cache.speech)) {
+    while (ok && (module_cache.service_count || module_cache.network_count || module_cache.speech ||
+#ifdef ZSHARP_NATIVE_WEB
+                  module_cache.web_server ||
+#endif
+                  (headless && module_cache.multiplayer))) {
         int active = 0;
         if (!pump_native_services(&heap, &module_cache, providers, provider_count,
                                    &active, error, error_size)) { ok = 0; break; }
@@ -7646,6 +8947,24 @@ done:
     cleanup_program_objects(program);
     heap_free(&heap);
     return ok;
+}
+
+int zsharp_vm_run_with_providers(
+    ZSharpProgram *program, const char *project_root,
+    const ZSharpProviderBinding *providers, size_t provider_count,
+    char *error, size_t error_size) {
+    return run_with_providers(program, project_root, providers, provider_count, 0, error, error_size);
+}
+
+int zsharp_vm_run_headless_with_providers(
+    ZSharpProgram *program, const char *project_root,
+    const ZSharpProviderBinding *providers, size_t provider_count,
+    char *error, size_t error_size) {
+    if (program->script_type != ZSCRIPT_NORMAL) {
+        snprintf(error, error_size, "headless mode requires a normal Z# script");
+        return 0;
+    }
+    return run_with_providers(program, project_root, providers, provider_count, 1, error, error_size);
 }
 
 int zsharp_vm_run(ZSharpProgram *program, const char *project_root,
@@ -7799,7 +9118,8 @@ int zsharp_vm_call_with_providers(
         snprintf(error, error_size, "standalone call could not resolve '%s:%s'", room_name, function_name);
         return 0;
     }
-    if (room->visibility != ZVISIBILITY_NOTICED || !function->is_public) {
+    if (room->is_mod || program->script_type == ZSCRIPT_MOD_DEFINITION ||
+        room->visibility != ZVISIBILITY_NOTICED || !function->is_public) {
         snprintf(error, error_size, "standalone call requires a noticed room and a noticed brain/function");
         return 0;
     }

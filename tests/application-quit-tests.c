@@ -155,13 +155,13 @@ static void roundtrip(const char *path, ZSharpProgram *program, unsigned minor) 
         FILE *file = fopen(path, "r+b");
         assert(file != NULL);
         assert(fseek(file, 6, SEEK_SET) == 0);
-        assert(fgetc(file) == 27 && fgetc(file) == 0);
-        if (minor != 27) {
-            /* This fixture has no JSON schemas, so the 0.23 through 0.27
-               bytecode envelopes are identical apart from the header. */
+        assert(fgetc(file) == 30 && fgetc(file) == 0);
+        if (minor != 30) {
+            /* This fixture has no JSON schemas, multiplayer operations, or
+               room attributes, so its legacy envelopes differ only in the header. */
             const long hash_offset = 12L +
                 (long)strlen("application_quit_tests") + ZSHARP_SHA256_SIZE;
-            assert(minor >= 23 && minor <= 26);
+            assert(minor >= 23 && minor <= 29);
             assert(fseek(file, 6, SEEK_SET) == 0);
             assert(fputc((int)minor, file) != EOF && fputc(0, file) != EOF);
             assert(fclose(file) == 0);
@@ -199,11 +199,14 @@ static void test_bytecode_contract(const char *path) {
     ZSharpFunction *function;
     size_t old_count;
     mode_program("Application.Quit(\"regular\"): Print(\"after regular\"):", &program);
+    roundtrip(path, &program, 30);
+    roundtrip(path, &program, 29);
+    roundtrip(path, &program, 28);
     roundtrip(path, &program, 27);
     roundtrip(path, &program, 26);
     zsharp_program_free(&program);
     mode_program("Application.Quit(\"tray\"): Print(\"after tray\"):", &program);
-    roundtrip(path, &program, 27);
+    roundtrip(path, &program, 29);
     zsharp_program_free(&program);
 
     /* Construct legacy bytecode directly: old source is intentionally no
@@ -217,6 +220,8 @@ static void test_bytecode_contract(const char *path) {
             old_count * sizeof(function->instructions[0]));
     memset(&function->instructions[0], 0, sizeof(function->instructions[0]));
     function->instructions[0].op = ZOP_APPLICATION_QUIT;
+    roundtrip(path, &program, 29);
+    roundtrip(path, &program, 28);
     roundtrip(path, &program, 27);
     roundtrip(path, &program, 26);
     roundtrip(path, &program, 25);

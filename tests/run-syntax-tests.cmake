@@ -129,6 +129,40 @@ function(expect_failure label expected working_dir)
     endif()
 endfunction()
 
+set(comment_project "${CMAKE_CURRENT_BINARY_DIR}/block-comments-project")
+file(MAKE_DIRECTORY "${comment_project}")
+configure_file("${PROJECT_ROOT}/tests/math/project.zsettings"
+               "${comment_project}/project.zsettings" COPYONLY)
+set(comment_source "${comment_project}/Main.zsharp")
+file(WRITE "${comment_source}" [=[/* Before the header */
+zsharp = type.script
+noticed room Main[] (
+    noticed brain Start[] (
+        /* Commented code and a second opener /*
+        Print("commented out"):
+        */
+        Print(8 / /* divisor */ 2):
+        Print("/* text */ // still text"):
+        Print('''/* triple-quoted text */'''):
+        // Print("still commented out"):
+    )
+)
+/**/]=])
+execute_process(COMMAND "${ZSHARP_BIN}" run "${comment_source}"
+    RESULT_VARIABLE comment_result OUTPUT_VARIABLE comment_output
+    ERROR_VARIABLE comment_error)
+string(STRIP "${comment_output}" comment_output)
+string(REPLACE "\r\n" "\n" comment_output "${comment_output}")
+if(NOT comment_result EQUAL 0 OR
+   NOT comment_output STREQUAL "4\n/* text */ // still text\n/* triple-quoted text */")
+    message(FATAL_ERROR
+        "Block comment regression failed: ${comment_output}\n${comment_error}")
+endif()
+file(APPEND "${comment_source}" "\n  /* missing closer\nmultiple lines")
+expect_failure("Unterminated comment reports its opening position"
+               ":15:3: error: unterminated block comment"
+               "${CMAKE_CURRENT_BINARY_DIR}" check "${comment_source}")
+
 if(DEFINED TEST_C_CONFLICT_PROJECT AND
    NOT TEST_C_CONFLICT_PROJECT STREQUAL "")
     expect_failure("C syntax cannot override Print"
@@ -346,6 +380,30 @@ file(READ "${power_dir}/project.zsettings" power_settings)
 string(REPLACE "ZSharp: [1.2.1.0]:" "ZSharp: [1.2.0.1]:" power_settings "${power_settings}")
 file(WRITE "${power_dir}/project.zsettings" "${power_settings}")
 expect_failure("old project Math.pow gate" "Math.pow requires ZSharp: [1.2.1.0]:" "${power_dir}" check Main.zsharp)
+set(inverse_trig_dir "${CMAKE_CURRENT_BINARY_DIR}/inverse-trig-project")
+file(COPY "${PROJECT_ROOT}/tests/math_inverse_trig/" DESTINATION "${inverse_trig_dir}")
+execute_process(COMMAND "${ZSHARP_BIN}" compile Main.zsharp -o Main.zbc
+    WORKING_DIRECTORY "${inverse_trig_dir}" RESULT_VARIABLE angle_result ERROR_VARIABLE angle_error)
+if(NOT angle_result EQUAL 0)
+    message(FATAL_ERROR "Inverse trig bytecode compilation failed: ${angle_error}")
+endif()
+foreach(mode run run-bytecode)
+    if(mode STREQUAL "run")
+        set(angle_file Main.zsharp)
+    else()
+        set(angle_file Main.zbc)
+    endif()
+    execute_process(COMMAND "${ZSHARP_BIN}" ${mode} ${angle_file}
+        WORKING_DIRECTORY "${inverse_trig_dir}" RESULT_VARIABLE angle_result
+        OUTPUT_VARIABLE angle_output ERROR_VARIABLE angle_error)
+    foreach(marker "inverse trig angles alive" "inverse trig quadrants alive" "inverse trig zero alive")
+        if(NOT angle_result EQUAL 0 OR NOT angle_output MATCHES "${marker}")
+            message(FATAL_ERROR "Inverse trig ${mode} failed: ${angle_output}\n${angle_error}")
+        endif()
+    endforeach()
+endforeach()
+expect_failure("Math.asin domain" "Math.asin requires a number between -1 and 1" "${inverse_trig_dir}" run AsinDomain.zsharp)
+expect_failure("Math.acos domain" "Math.acos requires a number between -1 and 1" "${inverse_trig_dir}" run AcosDomain.zsharp)
 file(REMOVE_RECURSE "${old_math_project}")
 file(COPY "${MATH_DIR}/" DESTINATION "${old_math_project}")
 file(READ "${old_math_project}/project.zsettings" old_math_settings)

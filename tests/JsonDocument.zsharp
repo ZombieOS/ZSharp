@@ -1,0 +1,33 @@
+zsharp = type.script
+
+noticed room Main[] (
+ import ZSharp.JSON():
+
+ noticed JSON Event[] (
+  id: number:
+  active: boolean:
+  metadata: optional text:
+  items: array:
+  extra: any:
+  deleted: null:
+ )
+
+ noticed brain Start[] (
+  text Raw = '''{"id":900719925474099399001,"active":true,"items":[[null,false],{"ratio":1.234e2}],"extra":{"key space":"line\nend"},"deleted":null}''':
+  JSON EventData = JSON.parse(Event, Raw):
+  Print(EventData.id + 2):
+  Print(EventData.active):
+  Print(EventData.metadata == null):
+  Print(EventData.items.Length):
+  Print(EventData.items[0][0] == null):
+  Print(EventData.items[0][1]):
+  Print(EventData.items[1].ratio):
+  Print(JSON.stringify(EventData.extra)):
+
+  JSON Projected = JSON.parseFlexible(Event, '''{"id":10,"active":true,"items":[],"extra":null,"deleted":null,"new-field":[1e-2]}'''):
+  Print(Projected["new-field"][0]):
+  Print(JSON.stringify(JSON.parse('''[[],[{"nested":-1.2e-2}],true,null]'''))):
+  Print(JSON.stringify(null)):
+  Print(JSON.stringify("quotes \" and slash \\")):
+ )
+)

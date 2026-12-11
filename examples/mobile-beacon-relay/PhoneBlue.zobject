@@ -1,0 +1,13 @@
+zsharp = type.object
+noticed object PhoneBlue[] (
+ shape: button:
+ text: "BLUE":
+ width: 310:
+ height: 115:
+ fontSize: 31:
+ color: #20528A:
+ hoverColor: #397CB4:
+ event(
+  left: "Rules:RelayGame:Blue":
+ )
+)

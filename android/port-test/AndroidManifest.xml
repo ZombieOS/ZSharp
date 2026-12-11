@@ -1,19 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.zombieos.zsharp.porttest"
+    package="com.zombieos.zsharp.player"
     android:versionCode="1" android:versionName="0.1">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
-    <application android:label="Z# Android Port Test"
+    <uses-feature android:name="android.hardware.vulkan.version"
+        android:version="0x00400000" android:required="true" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="Z# Player"
+        android:icon="@mipmap/zsharp_launcher"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
-        android:extractNativeLibs="true"
+        android:extractNativeLibs="false"
+        android:allowBackup="false"
+        android:enableOnBackInvokedCallback="false"
         android:usesCleartextTraffic="false">
-        <activity android:name=".MainActivity" android:exported="true">
+        <activity android:name="com.zombieos.zsharp.porttest.MainActivity" android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="keyboardHidden|orientation|screenSize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".GameActivity" android:exported="false"
+        <activity android:name="com.zombieos.zsharp.porttest.GameActivity" android:exported="false"
+            android:process=":player"
             android:configChanges="keyboardHidden|orientation|screenSize|screenLayout|uiMode"
             android:hardwareAccelerated="true" />
     </application>

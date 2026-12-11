@@ -1,0 +1,16 @@
+zsharp = type.object
+
+noticed object Dot[] (
+ shape: button:
+ scaleX: 0.0032:
+ scaleY: 0.0032:
+ text: ".":
+ width: 146:
+ height: 56:
+ fontSize: 25:
+ color: #253C55:
+ hoverColor: #386485:
+ event(
+  left: "RelayGame:RelayGame:Dot":
+ )
+)

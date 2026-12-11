@@ -1,0 +1,24 @@
+zsharp = type.settings
+
+Project: "Universal Native Interop Test":
+PID: "quest_c_interop_test":
+Version: [1.0.0.0]:
+Authors: ["ZombieOS"]:
+Description: "A shared Z# scene that checks native interop on desktop and Quest.":
+ZSharp: [1.5.0.0]:
+
+Dependencies (
+    zsharpgame:1.0.0.2
+):
+
+AllowedDevices (
+    Windows: true:
+    Linux: true:
+    MacOS: true:
+    Android: true:
+    XR: true:
+):
+
+Window (
+    StartScene: "Preview.zscene":
+):

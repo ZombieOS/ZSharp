@@ -1,9 +1,78 @@
 #include "xr_d3d11.h"
+#include "xr_mirror_d3d11.h"
 #include "xr_scene_d3d11.h"
 #include <wrl/client.h>
 #include <cstdio>
 #include <initializer_list>
 using Microsoft::WRL::ComPtr;
+
+static void test_mirror(ID3D11Device *device, ID3D11DeviceContext *context) {
+    const D3D11_VIEWPORT tall = zsharp_xr_mirror_viewport(4, 8, 2, 2);
+    if (tall.TopLeftX != 0 || tall.TopLeftY != 2 || tall.Width != 4 || tall.Height != 4)
+        throw std::runtime_error("XR mirror did not center a square image in a tall window");
+    const D3D11_VIEWPORT wide = zsharp_xr_mirror_viewport(8, 4, 2, 2);
+    if (wide.TopLeftX != 2 || wide.TopLeftY != 0 || wide.Width != 4 || wide.Height != 4)
+        throw std::runtime_error("XR mirror did not center a square image in a wide window");
+
+    D3D11_TEXTURE2D_DESC eye_desc{};
+    eye_desc.Width = eye_desc.Height = 2;
+    eye_desc.MipLevels = eye_desc.ArraySize = 1;
+    eye_desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    eye_desc.SampleDesc.Count = 1;
+    eye_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    // Different corners detect inversion. Intermediate colors detect any sRGB
+    // decode or encode in the copy from eye storage to display storage.
+    const unsigned char corners[4][4] = {
+        {24, 80, 175, 255}, {190, 35, 53, 255},
+        {67, 135, 219, 255}, {162, 125, 29, 255}};
+    D3D11_SUBRESOURCE_DATA data{corners, 8, 0};
+    ComPtr<ID3D11Texture2D> eye, capture, output, readback;
+    if (FAILED(device->CreateTexture2D(&eye_desc, &data, &eye)))
+        throw std::runtime_error("Could not create typeless XR test eye");
+
+    auto info = eye_desc;
+    info.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    info.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11ShaderResourceView> image;
+    if (FAILED(device->CreateTexture2D(&info, nullptr, &capture)) ||
+        FAILED(device->CreateShaderResourceView(capture.Get(), nullptr, &image)))
+        throw std::runtime_error("Could not create XR test eye capture");
+    context->CopyResource(capture.Get(), eye.Get());
+
+    info.Width = 8;
+    info.Height = 4;
+    info.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11RenderTargetView> target;
+    if (FAILED(device->CreateTexture2D(&info, nullptr, &output)) ||
+        FAILED(device->CreateRenderTargetView(output.Get(), nullptr, &target)))
+        throw std::runtime_error("Could not create XR test mirror output");
+    info.Usage = D3D11_USAGE_STAGING;
+    info.BindFlags = 0;
+    info.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(device->CreateTexture2D(&info, nullptr, &readback)))
+        throw std::runtime_error("Could not create XR test mirror readback");
+
+    XRMirrorBlit mirror(device);
+    mirror.draw(context, target.Get(), image.Get(), wide);
+    context->OMSetRenderTargets(0, nullptr, nullptr);
+    context->CopyResource(readback.Get(), output.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        throw std::runtime_error("Could not read XR test mirror");
+    const auto *pixels = static_cast<const unsigned char *>(mapped.pData);
+    auto pixel = [&](unsigned x, unsigned y) { return pixels + y * mapped.RowPitch + x * 4; };
+    const unsigned char black[] = {0, 0, 0};
+    const bool correct = memcmp(pixel(0, 2), black, sizeof(black)) == 0 &&
+        memcmp(pixel(7, 2), black, sizeof(black)) == 0 &&
+        memcmp(pixel(2, 0), corners[0], sizeof(corners[0])) == 0 &&
+        memcmp(pixel(5, 0), corners[1], sizeof(corners[1])) == 0 &&
+        memcmp(pixel(2, 3), corners[2], sizeof(corners[2])) == 0 &&
+        memcmp(pixel(5, 3), corners[3], sizeof(corners[3])) == 0;
+    context->Unmap(readback.Get(), 0);
+    if (!correct) throw std::runtime_error("XR mirror changed stored colors, orientation, or letterboxing");
+    std::puts("PASS: XR mirror preserves eye colors and orientation with centered letterboxing");
+}
+
 int main() {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -81,6 +150,7 @@ int main() {
         auto cutout=render();if(cutout[0]<250 || cutout[1]>2 || cutout[2]>2)return 14;
         view.rig_position[0]=10;auto moved=render();if(moved[0] || moved[1] || moved[2])return 15;
         std::puts("PASS: XR offscreen GPU solid/textured triangles, transparency, cutout depth and rig translation");
+        test_mirror(device.Get(), context.Get());
     }catch(const std::exception &error){std::fprintf(stderr,"%s\n",error.what());return 16;}
     return 0;
 }

@@ -4,6 +4,7 @@
 #include "bytecode.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef enum ZSharpWindowValueType {
     ZWINDOW_VALUE_TEXT = ZUI_PROPERTY_TEXT,
@@ -24,6 +25,15 @@ typedef enum ZSharpApplicationQuitMode {
     ZAPPLICATION_QUIT_TRAY = 1
 } ZSharpApplicationQuitMode;
 
+struct ZSharpPlacementScript;
+
+typedef struct ZSharpActivePlacement {
+    const struct ZSharpPlacementScript *script;
+    size_t object_index;
+    uint64_t scene_generation;
+    uint64_t placement_generation;
+} ZSharpActivePlacement;
+
 typedef struct ZSharpWindowRuntime {
     void *state;
     int (*set_property)(void *state, const char *path,
@@ -42,6 +52,19 @@ typedef struct ZSharpWindowRuntime {
     void (*begin_task)(void *state);
     int (*request_quit)(void *state, ZSharpApplicationQuitMode mode,
                         char *error, size_t error_size);
+    /* Available to game scripts after the initial scene has loaded. */
+    int (*scene_generation)(void *state, uint64_t *generation);
+    int (*wait_scene_change)(void *state, uint64_t after, const ZSharpActivePlacement *placement,
+                             char *error, size_t error_size);
+    int (*active_placements)(void *state, ZSharpActivePlacement **items,
+                             size_t *count, char *error, size_t error_size);
+    int (*placement_active)(void *state, const ZSharpActivePlacement *placement);
+    int (*get_placement_property)(void *state, const ZSharpActivePlacement *placement,
+                                  const char *field, ZSharpWindowReadType *type, char **text,
+                                  char *error, size_t error_size);
+    int (*set_placement_property)(void *state, const ZSharpActivePlacement *placement,
+                                  const char *field, ZSharpWindowValueType type, const char *value,
+                                  char *error, size_t error_size);
 } ZSharpWindowRuntime;
 
 typedef int (*ZSharpWindowCallback)(void *user_data, const char *target,
@@ -49,6 +72,7 @@ typedef int (*ZSharpWindowCallback)(void *user_data, const char *target,
                                     char *error, size_t error_size);
 
 #define ZSHARP_WINDOW_PROJECT_STARTS "@zsharp-project-starts"
+#define ZSHARP_WINDOW_PLACEMENT_STARTS "@zsharp-placement-starts"
 #define ZSHARP_WINDOW_TASKS_STOP "@zsharp-tasks-stop"
 
 int zsharp_window_run(ZSharpProgram *program, const char *project_root,

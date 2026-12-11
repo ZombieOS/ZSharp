@@ -1,0 +1,27 @@
+zsharp = type.script
+
+noticed room RelayProtocol[] (
+ import ZSharp.Multiplayer():
+
+ noticed text Flip[text Color] (
+  if[Color == "blue"] (
+   feed("amber"):
+  ) else (
+   feed("blue"):
+  )
+ )
+
+ noticed text ReceiveMove[text Color] (
+  if[Multiplayer.receive() == "flip"] (
+   feed(Function.call(Protocol:RelayProtocol:Flip [Color])):
+  ) else (
+   feed(Color):
+  )
+ )
+
+ noticed brain Broadcast[text Color] (
+  if[Multiplayer.peerCount() > 0] (
+   Multiplayer.send(Color):
+  ) else ()
+ )
+)

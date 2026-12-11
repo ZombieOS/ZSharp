@@ -1,6 +1,23 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 
-project(zsharp VERSION 1.5.0.0 LANGUAGES C)
+option(ZSHARP_GEN2_PREVIEW "Build the Z# Generation 2 preview" OFF)
+set(ZSHARP_BETA_RELEASE_VERSION "" CACHE STRING "Public version shown by an opt-in beta")
+set(ZSHARP_UPDATE_VERSION "" CACHE STRING "Four-part version used by the desktop updater")
+if(ZSHARP_BETA_RELEASE_VERSION OR ZSHARP_UPDATE_VERSION)
+    if(NOT ZSHARP_GEN2_PREVIEW OR
+       NOT ZSHARP_BETA_RELEASE_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$" OR
+       NOT ZSHARP_UPDATE_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$" OR
+       NOT ZSHARP_UPDATE_VERSION VERSION_GREATER "1.5.0.0" OR
+       NOT ZSHARP_UPDATE_VERSION VERSION_LESS "2.0.0.0")
+        message(FATAL_ERROR "A Gen 2 beta needs a public version and an updater version between 1.5.0.0 and 2.0.0.0")
+    endif()
+endif()
+if(ZSHARP_GEN2_PREVIEW)
+    set(ZSHARP_BUILD_VERSION 2.0.0.0)
+else()
+    set(ZSHARP_BUILD_VERSION 1.5.0.0)
+endif()
+project(zsharp VERSION ${ZSHARP_BUILD_VERSION} LANGUAGES C)
 if(MSVC)
     # The bootstrap installs one native executable, not a machine-wide VC++
     # redistributable. Keep the C and C++ runtimes inside that executable.
@@ -13,6 +30,8 @@ endif()
 option(ZSHARP_BUILD_EXAMPLES "Build Z# integration examples" OFF)
 option(ZSHARP_BUILD_GAME_RUNTIME
        "Build the SDL3 and Vulkan Z# game runtime" ON)
+option(ZSHARP_ANDROID_OPENXR
+       "Build the Android player for an OpenXR headset" OFF)
 option(ZSHARP_CORE_ONLY
        "Build only the portable Z# language core for platform ports" OFF)
 option(ZSHARP_BUNDLE_MOLTENVK
@@ -54,6 +73,30 @@ FetchContent_Declare(
     EXCLUDE_FROM_ALL
 )
 FetchContent_MakeAvailable(QuickJS)
+
+set(ENABLE_PROGRAMS OFF CACHE BOOL "Build Mbed TLS command-line programs" FORCE)
+set(ENABLE_TESTING OFF CACHE BOOL "Build Mbed TLS tests" FORCE)
+set(DISABLE_PACKAGE_CONFIG_AND_INSTALL ON CACHE BOOL "Disable Mbed TLS installation" FORCE)
+set(USE_STATIC_MBEDTLS_LIBRARY ON CACHE BOOL "Link Mbed TLS statically" FORCE)
+set(USE_SHARED_MBEDTLS_LIBRARY OFF CACHE BOOL "Build shared Mbed TLS libraries" FORCE)
+if(MSVC)
+    set(MSVC_STATIC_RUNTIME ON CACHE BOOL "Use the static CRT for Mbed TLS" FORCE)
+endif()
+FetchContent_Declare(
+    MbedTLS
+    URL https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2
+    URL_HASH SHA256=bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    EXCLUDE_FROM_ALL
+)
+FetchContent_MakeAvailable(MbedTLS)
+set_target_properties(mbedtls mbedx509 mbedcrypto PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(zsharp_multiplayer_tls STATIC native/src/multiplayer_tls.c)
+set_target_properties(zsharp_multiplayer_tls PROPERTIES POSITION_INDEPENDENT_CODE ON)
+zsharp_enable_c23(zsharp_multiplayer_tls)
+target_link_libraries(zsharp_multiplayer_tls PRIVATE MbedTLS::mbedtls)
+configure_file("${mbedtls_SOURCE_DIR}/LICENSE"
+    "${CMAKE_CURRENT_BINARY_DIR}/licenses/MbedTLS.txt" COPYONLY)
 
 FetchContent_Declare(
     Lua
@@ -116,16 +159,21 @@ add_executable(zsharp
     native/src/speech_input.c
     native/src/hub.c
     native/src/game_runtime.c
+    native/src/game_addons.c
     native/src/game_animation.c
     native/src/game_spring.c
     native/src/game_navigation.c
     native/src/game_model.c
+    native/src/game_avatar.c
     native/src/game_instances.c
     native/src/game_projection.c
     native/src/game_vulkan.c
     native/src/main.c
+    native/src/compileccpp.c
+    native/src/compilekotlin.c
     native/src/package.c
     native/src/package_ignore.c
+    native/src/zattributes.c
     native/src/paint.c
     native/src/style_transition.c
     native/src/project.c
@@ -136,6 +184,7 @@ add_executable(zsharp
     native/src/terminal.c
     native/src/updater.c
     native/src/vm.c
+    native/src/multiplayer.c
     native/src/window.c
     native/src/window_runtime.c
     native/src/window_style.c
@@ -144,35 +193,49 @@ add_executable(zsharp
     native/src/window_macos.c
 )
 
-if(ANDROID)
-    # Android packages a shared library, not the desktop CLI executable.
-    # Keep this target separate until the desktop and Android launchers share
-    # a common runtime-library target.
+set(zsharp_parser_sources
+    bytecode.c bytecode.h c_syntax.c decimal.c decimal.h lexer.c lexer.h
+    package.c package.h parser.c parser.h project.c)
+set(zsharp_parser_hashes "")
+foreach(source IN LISTS zsharp_parser_sources)
+    set(source "${CMAKE_CURRENT_SOURCE_DIR}/native/src/${source}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
+    file(SHA256 "${source}" source_hash)
+    string(APPEND zsharp_parser_hashes "${source_hash}")
+endforeach()
+string(SHA256 zsharp_parser_cache_id "${zsharp_parser_hashes}")
+target_compile_definitions(zsharp PRIVATE
+    ZSHARP_PARSER_CACHE_ID="${zsharp_parser_cache_id}")
+
+if(ANDROID AND ZSHARP_BUILD_GAME_RUNTIME)
+    # Mobile and standalone VR package this bytecode player, without the CLI.
     add_library(zsharp_android_vm SHARED
         native/src/app_icon.c
         native/src/c_syntax.c
-        native/src/interop_process.c
         native/src/interop_embedded.c
         native/src/interop_script.c
         native/src/interop_script_lua.c
         native/src/android_vm_bridge.c
+        native/src/player_runtime.c
+        native/src/player_unsupported.c
         native/src/achievement.c
         native/src/desktop.c
-        native/src/desktop_api.c
         native/src/audio_api.c
         native/src/speech_api.c
-        native/src/speech_input.c
         native/src/hub.c
         native/src/game_runtime.c
+        native/src/game_addons.c
         native/src/game_animation.c
         native/src/game_spring.c
         native/src/game_navigation.c
         native/src/game_model.c
+        native/src/game_avatar.c
         native/src/game_instances.c
         native/src/game_projection.c
         native/src/game_vulkan.c
         native/src/package.c
         native/src/package_ignore.c
+        native/src/zattributes.c
         native/src/paint.c
         native/src/style_transition.c
         native/src/project.c
@@ -183,19 +246,24 @@ if(ANDROID)
         native/src/terminal.c
         native/src/updater.c
         native/src/vm.c
+        native/src/multiplayer.c
         native/src/window.c
+        native/src/window_android.c
         native/src/window_runtime.c
         native/src/window_style.c
         native/src/window_layout.c
-        native/src/window_linux.c
-        native/src/window_macos.c
     )
     target_include_directories(zsharp_android_vm PRIVATE native/include native/src
         "${ZSHARP_GENERATED_INCLUDE}")
-    target_compile_features(zsharp_android_vm PRIVATE c_std_17)
-    set_target_properties(zsharp_android_vm PROPERTIES LINKER_LANGUAGE CXX)
+    target_compile_definitions(zsharp_android_vm PRIVATE ZSHARP_PLAYER_ONLY=1)
+    target_compile_options(zsharp_android_vm PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(zsharp_android_vm PRIVATE "LINKER:--gc-sections" "LINKER:--exclude-libs,ALL")
+    zsharp_enable_c23(zsharp_android_vm)
+    set_target_properties(zsharp_android_vm PROPERTIES LINKER_LANGUAGE CXX
+        C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
     target_link_libraries(zsharp_android_vm PRIVATE
-        zsharp_language_core qjs zsharp_lua zsharp_ufbx Threads::Threads ${CMAKE_DL_LIBS} m log)
+        zsharp_language_core qjs zsharp_lua zsharp_ufbx zsharp_multiplayer_tls
+        Threads::Threads ${CMAKE_DL_LIBS} m log)
 endif()
 
 add_custom_target(zsharp_python_helpers
@@ -308,21 +376,66 @@ if(WIN32)
     )
     target_compile_definitions(zsharp_setup PRIVATE ZSHARP_INSTALLER_GUI=1)
     target_include_directories(zsharp_setup PRIVATE native/src)
-    target_compile_features(zsharp_setup PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_setup)
     target_link_libraries(zsharp_setup PRIVATE
         winhttp advapi32 user32 gdi32 shell32 comctl32)
     set_target_properties(zsharp_setup PROPERTIES OUTPUT_NAME "zsharp-setup")
 endif()
 
 target_include_directories(zsharp PRIVATE native/include "${ZSHARP_GENERATED_INCLUDE}")
+if(ZSHARP_BETA_RELEASE_VERSION)
+    target_compile_definitions(zsharp PRIVATE
+        ZSHARP_BETA_RELEASE_VERSION="${ZSHARP_BETA_RELEASE_VERSION}"
+        ZSHARP_UPDATE_VERSION="${ZSHARP_UPDATE_VERSION}")
+endif()
 target_include_directories(zsharp_installer PRIVATE native/src)
-target_compile_features(zsharp PRIVATE c_std_17)
-target_compile_features(zsharp_installer PRIVATE c_std_17)
+zsharp_enable_c23(zsharp)
+zsharp_enable_c23(zsharp_installer)
 target_link_libraries(zsharp PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 target_link_libraries(zsharp PRIVATE zsharp_language_core)
 target_link_libraries(zsharp PRIVATE qjs)
 target_link_libraries(zsharp PRIVATE zsharp_lua)
-target_link_libraries(zsharp PRIVATE zsharp_ufbx)
+target_link_libraries(zsharp PRIVATE zsharp_ufbx zsharp_multiplayer_tls)
+
+if(ZSHARP_GEN2_PREVIEW AND NOT ANDROID)
+    FetchContent_Declare(WebSQLite
+        URL https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+        URL_HASH SHA256=c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    # Includes upstream security fixes after the v1.16 tag.
+    FetchContent_Declare(WebHTTP
+        URL https://codeload.github.com/civetweb/civetweb/tar.gz/d110e8731c6aa0fcd04504deb449bdb773cfb9da
+        URL_HASH SHA256=1ded5e2635222c63e12014f9590f9c6a611de4a349f23f37a84564394557d0af
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        SOURCE_SUBDIR zsharp-unused)
+    FetchContent_MakeAvailable(WebSQLite WebHTTP)
+    add_library(zsharp_sqlite STATIC "${websqlite_SOURCE_DIR}/sqlite3.c")
+    target_include_directories(zsharp_sqlite PUBLIC "${websqlite_SOURCE_DIR}")
+    target_compile_definitions(zsharp_sqlite PRIVATE SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION)
+    add_library(zsharp_civetweb STATIC "${webhttp_SOURCE_DIR}/src/civetweb.c")
+    target_include_directories(zsharp_civetweb PUBLIC "${webhttp_SOURCE_DIR}/include")
+    target_compile_definitions(zsharp_civetweb PRIVATE NO_SSL NO_CGI NO_FILES BUILD_DATE="ZSharp")
+    target_link_libraries(zsharp_civetweb PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    if(WIN32)
+        target_link_libraries(zsharp_civetweb PRIVATE ws2_32)
+    endif()
+    target_sources(zsharp PRIVATE native/src/web_env.c native/src/web_data.c native/src/web_server.c)
+    target_compile_definitions(zsharp PRIVATE ZSHARP_NATIVE_WEB=1)
+    target_link_libraries(zsharp PRIVATE zsharp_sqlite zsharp_civetweb MbedTLS::mbedcrypto)
+    add_custom_command(TARGET zsharp POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:zsharp>/licenses"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${webhttp_SOURCE_DIR}/LICENSE.md" "$<TARGET_FILE_DIR:zsharp>/licenses/CivetWeb-LICENSE.md"
+        VERBATIM)
+    install(FILES "${webhttp_SOURCE_DIR}/LICENSE.md" DESTINATION licenses RENAME CivetWeb-LICENSE.md)
+    if(BUILD_TESTING)
+        add_executable(zsharp_test_web_data tests/web-data-tests.c native/src/web_data.c)
+        target_include_directories(zsharp_test_web_data PRIVATE native/src)
+        target_link_libraries(zsharp_test_web_data PRIVATE zsharp_sqlite MbedTLS::mbedcrypto)
+        zsharp_enable_c23(zsharp_test_web_data)
+        add_test(NAME zsharp_web_data COMMAND zsharp_test_web_data)
+    endif()
+endif()
 
 if(ZSHARP_BUILD_GAME_RUNTIME)
     include(FetchContent)
@@ -373,7 +486,12 @@ if(ZSHARP_BUILD_GAME_RUNTIME)
         target_sources(zsharp PRIVATE native/src/game_xr.cpp)
         target_compile_features(zsharp PRIVATE cxx_std_17)
         target_compile_definitions(zsharp PRIVATE ZSHARP_HAS_OPENXR=1)
-        target_link_libraries(zsharp PRIVATE OpenXR::openxr_loader d3d11 dxgi d3dcompiler)
+        if(MINGW)
+            set(zsharp_d3dcompiler d3dcompiler_47)
+        else()
+            set(zsharp_d3dcompiler d3dcompiler)
+        endif()
+        target_link_libraries(zsharp PRIVATE OpenXR::openxr_loader d3d11 dxgi ${zsharp_d3dcompiler})
         install(FILES "${openxrsdk_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME OPENXR-LICENSE.txt)
     endif()
     target_compile_definitions(zsharp PRIVATE ZSHARP_HAS_GAME_RUNTIME=1)
@@ -385,6 +503,9 @@ if(ZSHARP_BUILD_GAME_RUNTIME)
     if(ANDROID)
         target_compile_definitions(zsharp_android_vm PRIVATE ZSHARP_HAS_GAME_RUNTIME=1)
         target_link_libraries(zsharp_android_vm PRIVATE SDL3::SDL3-shared Vulkan::Headers)
+        if(ZSHARP_ANDROID_OPENXR)
+            include(android/standalone-vr/openxr.cmake)
+        endif()
     endif()
 
     if(APPLE AND ZSHARP_BUNDLE_MOLTENVK)
@@ -431,7 +552,7 @@ endif()
 
 if(WIN32)
     target_link_libraries(zsharp PRIVATE user32 gdi32 msimg32 comdlg32 ole32 windowscodecs
-                                            shell32 advapi32 uuid winhttp sapi oleaut32)
+                                            shell32 advapi32 uuid winhttp sapi oleaut32 ws2_32)
     target_link_libraries(zsharp_installer PRIVATE winhttp advapi32 user32 shell32)
 endif()
 
@@ -444,6 +565,7 @@ else()
 endif()
 
 install(TARGETS zsharp zsharp_installer RUNTIME DESTINATION bin)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/licenses/MbedTLS.txt" DESTINATION licenses)
 if(WIN32)
     install(TARGETS zsharp_setup RUNTIME DESTINATION bin)
 endif()
@@ -483,7 +605,7 @@ if(ZSHARP_BUILD_EXAMPLES)
         examples/providers/mock_provider.c
     )
     target_include_directories(zsharp_mock_provider PRIVATE native/include)
-    target_compile_features(zsharp_mock_provider PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_mock_provider)
 endif()
 
 set(CPACK_PACKAGE_NAME "zsharp")
@@ -496,13 +618,13 @@ include(CPack)
 if(BUILD_TESTING)
     add_executable(zsharp_test_package_executable tests/package-executable-tests.c)
     target_include_directories(zsharp_test_package_executable PRIVATE native/src)
-    target_compile_features(zsharp_test_package_executable PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_package_executable)
     add_test(NAME zsharp_package_executable COMMAND zsharp_test_package_executable)
     enable_language(CXX)
     add_executable(zsharp_test_interop_process tests/interop-process-tests.c
         native/src/interop_process.c)
     target_include_directories(zsharp_test_interop_process PRIVATE native/src)
-    target_compile_features(zsharp_test_interop_process PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_interop_process)
     add_test(NAME zsharp_interop_process COMMAND zsharp_test_interop_process
         "${CMAKE_CURRENT_BINARY_DIR}/owned interop process fixture")
     set_tests_properties(zsharp_interop_process PROPERTIES TIMEOUT 25)
@@ -510,18 +632,18 @@ if(BUILD_TESTING)
     add_library(zsharp_test_interop_cpp_v2 SHARED tests/native-interop-v2/fixture.cpp)
     target_include_directories(zsharp_test_interop_c_v2 PRIVATE native/include)
     target_include_directories(zsharp_test_interop_cpp_v2 PRIVATE native/include)
-    target_compile_features(zsharp_test_interop_c_v2 PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_interop_c_v2)
     target_compile_features(zsharp_test_interop_cpp_v2 PRIVATE cxx_std_17)
     add_executable(zsharp_test_interop_native_abi tests/native-interop-v2/abi-tests.c)
     target_include_directories(zsharp_test_interop_native_abi PRIVATE native/include)
-    target_compile_features(zsharp_test_interop_native_abi PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_interop_native_abi)
     target_link_libraries(zsharp_test_interop_native_abi PRIVATE ${CMAKE_DL_LIBS})
     add_test(NAME zsharp_interop_native_abi COMMAND zsharp_test_interop_native_abi
         "$<TARGET_FILE:zsharp_test_interop_c_v2>" "$<TARGET_FILE:zsharp_test_interop_cpp_v2>")
     add_executable(zsharp_test_interop_native_backend tests/native-interop-v2/backend-tests.c
         native/src/interop_embedded.c)
     target_include_directories(zsharp_test_interop_native_backend PRIVATE native/include native/src)
-    target_compile_features(zsharp_test_interop_native_backend PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_interop_native_backend)
     target_link_libraries(zsharp_test_interop_native_backend PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     add_test(NAME zsharp_interop_native_backend COMMAND zsharp_test_interop_native_backend
         "$<TARGET_FILE:zsharp_test_interop_c_v2>" "$<TARGET_FILE:zsharp_test_c_module>")
@@ -532,7 +654,7 @@ if(BUILD_TESTING)
     add_executable(zsharp_test_interop_script tests/interop-managed/script-tests.c
         native/src/interop_script.c native/src/interop_script_lua.c)
     target_include_directories(zsharp_test_interop_script PRIVATE native/src)
-    target_compile_features(zsharp_test_interop_script PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_interop_script)
     target_link_libraries(zsharp_test_interop_script PRIVATE qjs zsharp_lua Threads::Threads)
     add_test(NAME zsharp_interop_javascript COMMAND zsharp_test_interop_script
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/interop-managed/ScriptSample.js"
@@ -542,7 +664,7 @@ if(BUILD_TESTING)
     add_executable(zsharp_test_interop_lua tests/interop-managed/lua-tests.c
         native/src/interop_script_lua.c)
     target_include_directories(zsharp_test_interop_lua PRIVATE native/src)
-    target_compile_features(zsharp_test_interop_lua PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_interop_lua)
     target_link_libraries(zsharp_test_interop_lua PRIVATE qjs zsharp_lua Threads::Threads)
     add_test(NAME zsharp_interop_lua COMMAND zsharp_test_interop_lua
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/interop-managed/LuaSample.lua")
@@ -615,7 +737,7 @@ if(BUILD_TESTING)
     add_library(zsharp_test_c_module SHARED
         tests/c_project/C/Utilities.c)
     target_include_directories(zsharp_test_c_module PRIVATE native/include)
-    target_compile_features(zsharp_test_c_module PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_c_module)
     set_target_properties(zsharp_test_c_module PROPERTIES
         PREFIX ""
         OUTPUT_NAME "Utilities.zc"
@@ -632,7 +754,7 @@ if(BUILD_TESTING)
     add_library(zsharp_test_c_conflict SHARED
         tests/c_syntax_conflict/C/Bad.c)
     target_include_directories(zsharp_test_c_conflict PRIVATE native/include)
-    target_compile_features(zsharp_test_c_conflict PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_c_conflict)
     set_target_properties(zsharp_test_c_conflict PROPERTIES
         PREFIX ""
         OUTPUT_NAME "Bad.zc"
@@ -708,7 +830,7 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_BINARY_DIR}/system-api-roundtrip.zbc")
     add_executable(zsharp_test_audio_api tests/audio-api-tests.c native/src/audio_api.c)
     target_include_directories(zsharp_test_audio_api PRIVATE native/src)
-    target_compile_features(zsharp_test_audio_api PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_audio_api)
     if(NOT WIN32)
         target_link_libraries(zsharp_test_audio_api PRIVATE m)
     endif()
@@ -717,7 +839,7 @@ if(BUILD_TESTING)
     if(TARGET SDL3::SDL3-static)
         add_executable(zsharp_test_audio_stream tests/audio-stream-tests.c native/src/audio_api.c)
         target_include_directories(zsharp_test_audio_stream PRIVATE native/src)
-        target_compile_features(zsharp_test_audio_stream PRIVATE c_std_17)
+        zsharp_enable_c23(zsharp_test_audio_stream)
         target_compile_definitions(zsharp_test_audio_stream PRIVATE ZSHARP_HAS_SDL_AUDIO=1)
         target_link_libraries(zsharp_test_audio_stream PRIVATE SDL3::SDL3-static)
         if(NOT WIN32)
@@ -728,7 +850,7 @@ if(BUILD_TESTING)
     endif()
     add_executable(zsharp_test_desktop_api tests/desktop-api-tests.c native/src/desktop_api.c)
     target_include_directories(zsharp_test_desktop_api PRIVATE native/src)
-    target_compile_features(zsharp_test_desktop_api PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_desktop_api)
     if(WIN32)
         target_link_libraries(zsharp_test_desktop_api PRIVATE user32 advapi32)
     else()
@@ -738,20 +860,20 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_BINARY_DIR}")
     add_executable(zsharp_test_desktop_input tests/desktop-input-tests.c)
     target_include_directories(zsharp_test_desktop_input PRIVATE native/src)
-    target_compile_features(zsharp_test_desktop_input PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_desktop_input)
     add_test(NAME zsharp_desktop_input COMMAND zsharp_test_desktop_input)
     if(WIN32)
         add_executable(zsharp_test_desktop_close tests/desktop-close-tests.c
             native/src/desktop_api.c)
         target_include_directories(zsharp_test_desktop_close PRIVATE native/src)
-        target_compile_features(zsharp_test_desktop_close PRIVATE c_std_17)
+        zsharp_enable_c23(zsharp_test_desktop_close)
         target_link_libraries(zsharp_test_desktop_close PRIVATE user32 advapi32)
         add_test(NAME zsharp_desktop_close COMMAND zsharp_test_desktop_close)
         set_tests_properties(zsharp_desktop_close PROPERTIES TIMEOUT 60)
         add_executable(zsharp_test_desktop_input_windows
             tests/desktop-input-windows-tests.c)
         target_include_directories(zsharp_test_desktop_input_windows PRIVATE native/src)
-        target_compile_features(zsharp_test_desktop_input_windows PRIVATE c_std_17)
+        zsharp_enable_c23(zsharp_test_desktop_input_windows)
         target_link_libraries(zsharp_test_desktop_input_windows PRIVATE user32 advapi32)
         add_test(NAME zsharp_desktop_input_windows COMMAND zsharp_test_desktop_input_windows)
         set_tests_properties(zsharp_desktop_input_windows PROPERTIES TIMEOUT 30)
@@ -760,7 +882,7 @@ if(BUILD_TESTING)
         add_executable(zsharp_test_desktop_input_ack
             tests/desktop-input-ack-tests.c)
         target_include_directories(zsharp_test_desktop_input_ack PRIVATE native/src)
-        target_compile_features(zsharp_test_desktop_input_ack PRIVATE c_std_17)
+        zsharp_enable_c23(zsharp_test_desktop_input_ack)
         target_link_libraries(zsharp_test_desktop_input_ack PRIVATE user32 advapi32)
         add_test(NAME zsharp_desktop_input_ack COMMAND zsharp_test_desktop_input_ack)
         set_tests_properties(zsharp_desktop_input_ack PROPERTIES TIMEOUT 30)
@@ -769,20 +891,20 @@ if(BUILD_TESTING)
         add_executable(zsharp_test_desktop_input_live WIN32 EXCLUDE_FROM_ALL
             tests/desktop-input-live-tests.c)
         target_include_directories(zsharp_test_desktop_input_live PRIVATE native/src)
-        target_compile_features(zsharp_test_desktop_input_live PRIVATE c_std_17)
+        zsharp_enable_c23(zsharp_test_desktop_input_live)
         target_link_libraries(zsharp_test_desktop_input_live PRIVATE user32 advapi32 gdi32)
         # Manual opt-in test against a separate, uniquely named Notepad fixture.
         # Never register real application input as an unattended CTest.
         add_executable(zsharp_test_desktop_input_notepad WIN32 EXCLUDE_FROM_ALL
             tests/desktop-input-notepad-tests.c)
         target_include_directories(zsharp_test_desktop_input_notepad PRIVATE native/src)
-        target_compile_features(zsharp_test_desktop_input_notepad PRIVATE c_std_17)
+        zsharp_enable_c23(zsharp_test_desktop_input_notepad)
         target_link_libraries(zsharp_test_desktop_input_notepad PRIVATE user32 advapi32 gdi32)
     endif()
     add_executable(zsharp_test_speech_api tests/speech-api-tests.c
         native/src/speech_api.c native/src/speech_input.c)
     target_include_directories(zsharp_test_speech_api PRIVATE native/src)
-    target_compile_features(zsharp_test_speech_api PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_speech_api)
     target_link_libraries(zsharp_test_speech_api PRIVATE qjs Threads::Threads)
     if(WIN32)
         target_link_libraries(zsharp_test_speech_api PRIVATE sapi ole32 oleaut32 uuid)
@@ -790,6 +912,49 @@ if(BUILD_TESTING)
         target_link_libraries(zsharp_test_speech_api PRIVATE m)
     endif()
     find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        if(NOT ANDROID AND NOT CMAKE_CROSSCOMPILING)
+            add_test(NAME zsharp_http_worker
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/http-worker-tests.py"
+                        "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_http_worker PROPERTIES TIMEOUT 40)
+        endif()
+        if(ZSHARP_GEN2_PREVIEW AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING)
+            add_test(NAME zsharp_native_web COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-web-tests.py" "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_native_web PROPERTIES TIMEOUT 90)
+            add_test(NAME zsharp_web_server_safety COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/web-server-safety-tests.py" "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_web_server_safety PROPERTIES TIMEOUT 90)
+            add_test(NAME zsharp_game_addons COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/game-addons-tests.py" "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_game_addons PROPERTIES TIMEOUT 90)
+            add_test(NAME zsharp_mod_definitions COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/mod-definitions-tests.py" "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_mod_definitions PROPERTIES TIMEOUT 90)
+        endif()
+        add_test(NAME zsharp_multiplayer
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/multiplayer-tests.py"
+                    "$<TARGET_FILE:zsharp>")
+        set_tests_properties(zsharp_multiplayer PROPERTIES TIMEOUT 60)
+        if(ZSHARP_BUILD_GAME_RUNTIME)
+            add_test(NAME zsharp_on_scene_change
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/on-scene-change-tests.py"
+                        "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_on_scene_change PROPERTIES TIMEOUT 60)
+            add_test(NAME zsharp_object_scripts
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/object-script-tests.py"
+                        "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_object_scripts PROPERTIES TIMEOUT 60)
+        endif()
+        find_program(ZSHARP_TEST_OPENSSL openssl)
+        if(ZSHARP_TEST_OPENSSL AND Python3_VERSION VERSION_GREATER_EQUAL "3.11")
+            add_test(NAME zsharp_multiplayer_online
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/multiplayer-online-tests.py"
+                        "$<TARGET_FILE:zsharp>" "${ZSHARP_TEST_OPENSSL}")
+            set_tests_properties(zsharp_multiplayer_online PROPERTIES TIMEOUT 60)
+        endif()
+    endif()
     if(Python3_Interpreter_FOUND)
         add_test(NAME zsharp_standalone_python_package
             COMMAND "${Python3_EXECUTABLE}" -m unittest discover
@@ -804,7 +969,7 @@ if(BUILD_TESTING)
         if(UNIX AND NOT ANDROID)
             add_executable(zsharp_test_installer_path tests/installer-path-driver.c)
             target_include_directories(zsharp_test_installer_path PRIVATE installer)
-            target_compile_features(zsharp_test_installer_path PRIVATE c_std_17)
+            zsharp_enable_c23(zsharp_test_installer_path)
             add_test(NAME zsharp_installer_path
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/installer-path-tests.py"
@@ -814,7 +979,11 @@ if(BUILD_TESTING)
                 tests/updater-manifest-driver.c native/src/updater.c)
             target_include_directories(zsharp_test_updater_manifest
                 PRIVATE native/include native/src)
-            target_compile_features(zsharp_test_updater_manifest PRIVATE c_std_17)
+            if(ZSHARP_UPDATE_VERSION)
+                target_compile_definitions(zsharp_test_updater_manifest PRIVATE
+                    ZSHARP_UPDATE_VERSION="${ZSHARP_UPDATE_VERSION}")
+            endif()
+            zsharp_enable_c23(zsharp_test_updater_manifest)
             add_test(NAME zsharp_updater_manifest
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/updater-manifest-tests.py"
@@ -827,7 +996,7 @@ if(BUILD_TESTING)
         add_executable(zsharp_test_speech_stream_api tests/speech-stream-api-tests.c
             native/src/speech_api.c native/src/speech_input.c)
         target_include_directories(zsharp_test_speech_stream_api PRIVATE native/src)
-        target_compile_features(zsharp_test_speech_stream_api PRIVATE c_std_17)
+        zsharp_enable_c23(zsharp_test_speech_stream_api)
         target_link_libraries(zsharp_test_speech_stream_api PRIVATE qjs Threads::Threads)
         if(WIN32)
             target_link_libraries(zsharp_test_speech_stream_api PRIVATE sapi ole32 oleaut32 uuid)
@@ -840,7 +1009,7 @@ if(BUILD_TESTING)
         add_executable(zsharp_test_speech_input_worker
             tests/speech-input-worker-tests.c native/src/speech_input.c)
         target_include_directories(zsharp_test_speech_input_worker PRIVATE native/src)
-        target_compile_features(zsharp_test_speech_input_worker PRIVATE c_std_17)
+        zsharp_enable_c23(zsharp_test_speech_input_worker)
         target_link_libraries(zsharp_test_speech_input_worker PRIVATE Threads::Threads)
         add_test(NAME zsharp_speech_input_worker
             COMMAND zsharp_test_speech_input_worker "${Python3_EXECUTABLE}"
@@ -895,7 +1064,7 @@ if(BUILD_TESTING)
         native/src/app_icon.c native/src/settings.c)
     target_include_directories(zsharp_test_app_icon PRIVATE native/include native/src
         "${ZSHARP_GENERATED_INCLUDE}")
-    target_compile_features(zsharp_test_app_icon PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_app_icon)
     target_link_libraries(zsharp_test_app_icon PRIVATE zsharp_language_core)
     if(NOT WIN32)
         target_link_libraries(zsharp_test_app_icon PRIVATE m)
@@ -908,7 +1077,7 @@ if(BUILD_TESTING)
             native/src/desktop.c native/src/app_icon.c native/src/settings.c)
         target_include_directories(zsharp_test_desktop_icon PRIVATE native/include native/src
             "${ZSHARP_GENERATED_INCLUDE}")
-        target_compile_features(zsharp_test_desktop_icon PRIVATE c_std_17)
+        zsharp_enable_c23(zsharp_test_desktop_icon)
         target_link_libraries(zsharp_test_desktop_icon PRIVATE zsharp_language_core m)
         add_test(NAME zsharp_desktop_icon
             COMMAND "${Python3_EXECUTABLE}"
@@ -922,6 +1091,20 @@ if(BUILD_TESTING)
         set_tests_properties(zsharp_package_cache PROPERTIES
             TIMEOUT 90 SKIP_RETURN_CODE 77)
     endif()
+    if(WIN32 AND NOT CMAKE_CROSSCOMPILING AND Python3_Interpreter_FOUND)
+        add_test(NAME zsharp_package_windows_long_paths
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/package-windows-long-path-tests.py"
+                "$<TARGET_FILE:zsharp>")
+        set_tests_properties(zsharp_package_windows_long_paths PROPERTIES TIMEOUT 90)
+    endif()
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME zsharp_build_targets
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/zattributes-tests.py"
+                "$<TARGET_FILE:zsharp>")
+        set_tests_properties(zsharp_build_targets PROPERTIES TIMEOUT 60)
+    endif()
     add_executable(zsharp_test_game_projection
         tests/game-projection-tests.c
         native/src/game_projection.c
@@ -930,7 +1113,7 @@ if(BUILD_TESTING)
     add_executable(zsharp_test_game_spring tests/game-spring-tests.c
         native/src/game_spring.c)
     target_include_directories(zsharp_test_game_spring PRIVATE native/include native/src)
-    target_compile_features(zsharp_test_game_spring PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_game_spring)
     target_link_libraries(zsharp_test_game_spring PRIVATE zsharp_ufbx)
     if(NOT WIN32)
         target_link_libraries(zsharp_test_game_spring PRIVATE m)
@@ -949,10 +1132,10 @@ if(BUILD_TESTING)
     target_link_libraries(zsharp_test_game_collision PRIVATE zsharp_ufbx)
     add_executable(zsharp_test_game_input tests/game-input-tests.c)
     target_include_directories(zsharp_test_game_input PRIVATE native/src)
-    target_compile_features(zsharp_test_game_input PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_game_input)
     add_test(NAME zsharp_game_input COMMAND zsharp_test_game_input)
     add_executable(zsharp_test_terminal_print tests/terminal-print-tests.c)
-    target_compile_features(zsharp_test_terminal_print PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_terminal_print)
     if(NOT WIN32)
         find_package(Threads REQUIRED)
         target_link_libraries(zsharp_test_terminal_print PRIVATE Threads::Threads)
@@ -969,7 +1152,7 @@ if(BUILD_TESTING)
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run-game-button-tests.cmake")
     add_executable(zsharp_test_zss_layout tests/zss-layout-tests.c native/src/paint.c native/src/window_layout.c native/src/style_transition.c)
     target_include_directories(zsharp_test_zss_layout PRIVATE native/src native/include)
-    target_compile_features(zsharp_test_zss_layout PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_zss_layout)
     if(NOT WIN32)
         target_link_libraries(zsharp_test_zss_layout PRIVATE m)
     endif()
@@ -979,7 +1162,7 @@ if(BUILD_TESTING)
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run-zss-tests.cmake")
     target_include_directories(zsharp_test_game_collision PRIVATE
         native/include native/src "${ufbx_SOURCE_DIR}")
-    target_compile_features(zsharp_test_game_collision PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_game_collision)
     if(MSVC)
         target_compile_options(zsharp_test_game_collision PRIVATE /Gy)
         target_link_options(zsharp_test_game_collision PRIVATE /OPT:REF)
@@ -994,16 +1177,16 @@ if(BUILD_TESTING)
         target_link_libraries(zsharp_test_game_collision PRIVATE m)
     endif()
     target_link_libraries(zsharp_test_game_skinning PRIVATE zsharp_ufbx)
-    target_compile_features(zsharp_test_game_skinning PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_game_skinning)
     if(NOT WIN32)
         target_link_libraries(zsharp_test_game_skinning PRIVATE m)
     endif()
     target_include_directories(zsharp_test_game_projection PRIVATE native/src)
-    target_compile_features(zsharp_test_game_projection PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_game_projection)
     if(NOT WIN32)
         target_link_libraries(zsharp_test_game_projection PRIVATE m)
     endif()
-    target_compile_features(zsharp_test_zip PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_zip)
     if(MSVC)
         target_compile_options(zsharp_test_zip PRIVATE /W4 /permissive-)
     else()
@@ -1037,6 +1220,10 @@ if(BUILD_TESTING)
     add_test(NAME zsharp_file_search COMMAND "${CMAKE_COMMAND}"
         "-DBIN=$<TARGET_FILE:zsharp>" "-DOUT=${CMAKE_CURRENT_BINARY_DIR}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run-file-search-tests.cmake")
+    add_test(NAME zsharp_json_documents COMMAND "${CMAKE_COMMAND}"
+        "-DBIN=$<TARGET_FILE:zsharp>"
+        "-DTEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/json-document-project"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run-json-document-tests.cmake")
     add_test(NAME zsharp_game_skinning
              COMMAND zsharp_test_game_skinning
                "${ufbx_SOURCE_DIR}/data/max_transformed_skin_7500_ascii.fbx")
@@ -1044,7 +1231,7 @@ if(BUILD_TESTING)
              COMMAND zsharp_test_game_collision)
     add_executable(zsharp_test_game_instances tests/game-instance-tests.c)
     target_include_directories(zsharp_test_game_instances PRIVATE native/include native/src)
-    target_compile_features(zsharp_test_game_instances PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_game_instances)
     add_test(NAME zsharp_game_instances COMMAND zsharp_test_game_instances)
     add_test(NAME zsharp_game_instance_runtime COMMAND "${CMAKE_COMMAND}"
         "-DBIN=$<TARGET_FILE:zsharp>" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
@@ -1069,7 +1256,7 @@ if(BUILD_TESTING)
         "-DOUT=${CMAKE_CURRENT_BINARY_DIR}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run-source-dependency-tests.cmake")
     add_executable(zsharp_test_vm_blocking_state tests/vm-blocking-state-tests.c)
     target_include_directories(zsharp_test_vm_blocking_state PRIVATE native/src)
-    target_compile_features(zsharp_test_vm_blocking_state PRIVATE c_std_17)
+    zsharp_enable_c23(zsharp_test_vm_blocking_state)
     target_link_libraries(zsharp_test_vm_blocking_state PRIVATE Threads::Threads)
     add_test(NAME zsharp_vm_blocking_state COMMAND zsharp_test_vm_blocking_state)
     set_tests_properties(zsharp_vm_blocking_state PROPERTIES TIMEOUT 15)

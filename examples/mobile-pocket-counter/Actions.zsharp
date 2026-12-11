@@ -1,0 +1,30 @@
+zsharp = type.script
+
+noticed room Counter[] (
+ import ZSharp.Application():
+ import pocket_counter.Startup():
+ noticed number Count = 0:
+
+ noticed brain Add[DR] (
+  number.set:Count = Count + 1:
+  Function.call(Actions:Counter:Show):
+ )
+
+ noticed brain Remove[DR] (
+  number.set:Count = Count - 1:
+  Function.call(Actions:Counter:Show):
+ )
+
+ noticed brain Clear[DR] (
+  number.set:Count = 0:
+  Function.call(Actions:Counter:Show):
+ )
+
+ noticed brain Close[DR] (
+  Application.Quit("regular"):
+ )
+
+ silent brain Show[] (
+  Startup.Count.content.set: ("Count " + Count):
+ )
+)

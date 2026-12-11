@@ -578,6 +578,61 @@ done:
     return result;
 }
 
+char *zsharp_decimal_divide_rounded(const char *left, const char *right,
+    unsigned scale, const char *mode, char *error, size_t error_size) {
+    DecimalParts a = {0}, b = {0};
+    char *numerator = NULL, *denominator = NULL, *quotient = NULL;
+    char *rem = NULL, *twice = NULL, *rounded = NULL, *result = NULL;
+    int negative, increment = 0;
+    enum { HALF_EVEN, HALF_UP, DOWN, FLOOR, CEILING } rounding;
+    if (!strcmp(mode, "half-even")) rounding = HALF_EVEN;
+    else if (!strcmp(mode, "half-up")) rounding = HALF_UP;
+    else if (!strcmp(mode, "down")) rounding = DOWN;
+    else if (!strcmp(mode, "floor")) rounding = FLOOR;
+    else if (!strcmp(mode, "ceiling")) rounding = CEILING;
+    else {
+        snprintf(error, error_size, "invalid decimal rounding mode");
+        return NULL;
+    }
+    if (scale > 1000) {
+        snprintf(error, error_size, "decimal precision must be 0 to 1000 places");
+        return NULL;
+    }
+    if (!parts_parse(left, &a) || !parts_parse(right, &b)) goto memory;
+    if (!strcmp(b.digits, "0")) {
+        snprintf(error, error_size, "cannot divide by zero");
+        goto done;
+    }
+    negative = a.negative != b.negative;
+    numerator = big_append_zeros(a.digits, b.scale + scale);
+    denominator = big_append_zeros(b.digits, a.scale);
+    if (!numerator || !denominator || !big_divmod(numerator, denominator, &quotient, &rem)) goto memory;
+    if (strcmp(rem, "0")) {
+        if (rounding == FLOOR) increment = negative;
+        if (rounding == CEILING) increment = !negative;
+        if (rounding == HALF_EVEN || rounding == HALF_UP) {
+            int relation;
+            twice = big_add(rem, rem);
+            if (!twice) goto memory;
+            relation = big_compare(twice, denominator);
+            increment = relation > 0 || (relation == 0 &&
+                (rounding == HALF_UP || ((quotient[strlen(quotient) - 1] - '0') % 2)));
+        }
+    }
+    if (increment) {
+        rounded = big_add(quotient, "1");
+        if (!rounded) goto memory;
+    }
+    result = decimal_format(rounded ? rounded : quotient, scale, negative, error, error_size);
+    goto done;
+memory:
+    snprintf(error, error_size, "out of memory");
+done:
+    parts_free(&a); parts_free(&b);
+    free(numerator); free(denominator); free(quotient); free(rem); free(twice); free(rounded);
+    return result;
+}
+
 char *zsharp_decimal_remainder(const char *left, const char *right,
                                char *error, size_t error_size) {
     DecimalParts left_parts = {0};

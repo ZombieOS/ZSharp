@@ -1,0 +1,8 @@
+zsharp = type.script
+
+noticed room Main[] (
+    noticed brain Start[] (
+        number.set:Result.rotationY = 25:
+        Print("PASS: shared Z# startup"):
+    )
+)

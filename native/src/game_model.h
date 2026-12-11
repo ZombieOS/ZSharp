@@ -67,10 +67,36 @@ typedef struct ZSharpGameScene {
     float camera_fov;
 } ZSharpGameScene;
 
+typedef enum {
+    ZGAME_ATTR_TEXT,
+    ZGAME_ATTR_ALIVE,
+    ZGAME_ATTR_DEAD
+} ZSharpPlacementAttrType;
+
+typedef struct ZSharpPlacementAttr {
+    char *name;
+    char *value;
+    ZSharpPlacementAttrType type;
+} ZSharpPlacementAttr;
+
+typedef struct ZSharpPlacementSource {
+    char *script; /* Resolved source path after the model loads. */
+    char *relative_script; /* Project-relative source path, with '/' separators. */
+} ZSharpPlacementSource;
+
+typedef struct ZSharpPlacementScript {
+    ZSharpPlacementSource *sources;
+    size_t source_count;
+    ZSharpPlacementAttr *attrs;
+    size_t attr_count;
+} ZSharpPlacementScript;
+
 typedef struct ZSharpGameObject {
     char *name;
     char *display_name;
     char *instance_id;
+    ZSharpPlacementScript *script;
+    uint64_t placement_generation;
     char *source_file;
     char *scene;
     ZSharpGameShape shape;
@@ -135,8 +161,12 @@ typedef struct ZSharpGameObject {
     float light_angle;
     int cast_shadows;
     int visible;
+    int xr_avatar;
+    int avatar_grasp[2];
     int layer;
     int trigger;
+    int collision_disabled;
+    int fall_from_descending_platform;
     int grounded;
     int colliding;
     char *text;
@@ -181,6 +211,10 @@ typedef struct ZSharpGameObject {
     int *attribute_active;
     size_t attribute_count;
 } ZSharpGameObject;
+
+static inline int zsharp_game_object_collision_enabled(const ZSharpGameObject *object) {
+    return !object->collision_disabled && object->collider != ZGAME_COLLIDER_NONE;
+}
 
 typedef struct ZSharpGameInput {
     int keys[ZGAME_KEY_COUNT];
@@ -227,6 +261,13 @@ int zsharp_game_model_validate(const char *project_root,
                                char *error, size_t error_size);
 void zsharp_game_model_free(ZSharpGameModel *model);
 void zsharp_game_model_update(ZSharpGameModel *model, double delta_seconds);
+int zsharp_game_model_owns_object_property(const char *field, int writing);
+int zsharp_game_model_get_object_property(const ZSharpGameModel *model,
+    size_t index, const char *field, ZSharpWindowReadType *type, char **text,
+    char *error, size_t error_size);
+int zsharp_game_model_set_object_property(ZSharpGameModel *model,
+    size_t index, const char *field, ZSharpWindowValueType value_type,
+    const char *value, char *error, size_t error_size);
 int zsharp_game_model_owns_property(const ZSharpGameModel *model,
                                     const char *path);
 int zsharp_game_model_validate_instance_path(const ZSharpGameModel *model,

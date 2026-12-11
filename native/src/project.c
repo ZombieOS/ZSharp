@@ -29,15 +29,34 @@ typedef struct SearchState {
     const char *file_name;
     char *match;
     int failed;
+    int excluded_match;
     char *error;
     size_t error_size;
 } SearchState;
 
 static void set_error(char *error, size_t error_size, const char *message);
 
+static thread_local const ZSharpProjectFileFilter *active_file_filter;
+
+const ZSharpProjectFileFilter *zsharp_project_use_file_filter(const ZSharpProjectFileFilter *filter) {
+    const ZSharpProjectFileFilter *previous = active_file_filter;
+    active_file_filter = filter;
+    return previous;
+}
+
+static int project_file_excluded(const char *path, int directory, char *error,
+                                 size_t error_size) {
+    if (active_file_filter == NULL) return 0;
+    int excluded = active_file_filter->excludes(active_file_filter->data, path, directory);
+    if (excluded < 0) set_error(error, error_size, "out of memory applying the package file filter");
+    return excluded;
+}
+
 static int ignored_project_directory(const char *name) {
     return strcmp(name, ".git") == 0 || strcmp(name, ".gradle") == 0 ||
            strcmp(name, ".idea") == 0 || strcmp(name, ".vscode") == 0 ||
+           strcmp(name, ".ztemp") == 0 || strcmp(name, ".zsharp-bytecode") == 0 ||
+           strcmp(name, ".zsharp-targets") == 0 ||
            strcmp(name, "build") == 0 || strcmp(name, "target") == 0 ||
            strcmp(name, "Packages") == 0 || strcmp(name, "Dependencies") == 0 || strcmp(name, "node_modules") == 0;
 }
@@ -194,6 +213,13 @@ static void accept_match(SearchState *state, char *path) {
     state->match = path;
 }
 
+static int exclude_from_search(SearchState *state, const char *path, int directory) {
+    int excluded = project_file_excluded(path, directory, state->error, state->error_size);
+    if (excluded < 0) state->failed = 1;
+    else if (excluded > 0 && !directory) state->excluded_match = 1;
+    return excluded != 0;
+}
+
 #ifdef _WIN32
 static void search_directory(const char *directory, SearchState *state) {
     WIN32_FIND_DATAA entry;
@@ -234,11 +260,13 @@ static void search_directory(const char *directory, SearchState *state) {
         }
         if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             if (strcmp(entry.cFileName, "Dependencies") != 0 &&
-                (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+                !exclude_from_search(state, path, 1)) {
                 search_directory(path, state);
             }
             free(path);
-        } else if (source_name_matches(entry.cFileName, state->file_name)) {
+        } else if (source_name_matches(entry.cFileName, state->file_name) &&
+                   !exclude_from_search(state, path, 0)) {
             accept_match(state, path);
         } else {
             free(path);
@@ -280,10 +308,12 @@ static void search_directory(const char *directory, SearchState *state) {
             continue;
         }
         if (S_ISDIR(status.st_mode)) {
-            if (strcmp(entry->d_name, "Dependencies") != 0) search_directory(path, state);
+            if (strcmp(entry->d_name, "Dependencies") != 0 &&
+                !exclude_from_search(state, path, 1)) search_directory(path, state);
             free(path);
         } else if (S_ISREG(status.st_mode) &&
-                   source_name_matches(entry->d_name, state->file_name)) {
+                   source_name_matches(entry->d_name, state->file_name) &&
+                   !exclude_from_search(state, path, 0)) {
             accept_match(state, path);
         } else {
             free(path);
@@ -477,9 +507,15 @@ int zsharp_project_find_source(const char *project_root, const char *file_name,
     }
     if (state.match == NULL) {
         if (error != NULL && error_size > 0) {
-            snprintf(error, error_size,
-                     "could not find Z# file '%s%s' anywhere under '%s'",
-                     file_name, ZSHARP_SOURCE_EXTENSION, project_root);
+            if (state.excluded_match) {
+                snprintf(error, error_size,
+                         "Z# file '%s%s' is excluded from the selected package target",
+                         file_name, ZSHARP_SOURCE_EXTENSION);
+            } else {
+                snprintf(error, error_size,
+                         "could not find Z# file '%s%s' anywhere under '%s'",
+                         file_name, ZSHARP_SOURCE_EXTENSION, project_root);
+            }
         }
         return 0;
     }
@@ -514,6 +550,8 @@ static int list_source_directory(const char *directory,
     }
     do {
         char *path;
+        int excluded;
+        int is_directory = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if ((search_depth && (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) ||
             strcmp(entry.cFileName, ".") == 0 ||
             strcmp(entry.cFileName, "..") == 0) continue;
@@ -523,7 +561,12 @@ static int list_source_directory(const char *directory,
             ok = 0;
             break;
         }
-        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        if (!search_depth && (excluded = project_file_excluded(path, is_directory, error, error_size)) != 0) {
+            free(path);
+            ok = excluded > 0;
+            continue;
+        }
+        if (is_directory) {
             if ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
                 (search_depth || !ignored_project_directory(entry.cFileName))) {
                 ok = list_source_directory(path, sources, extension, search_depth?search_depth+1:0, error,
@@ -558,6 +601,7 @@ static int list_source_directory(const char *directory,
     while (ok && (entry = readdir(stream)) != NULL) {
         char *path;
         struct stat status;
+        int excluded;
         if (strcmp(entry->d_name, ".") == 0 ||
             strcmp(entry->d_name, "..") == 0) continue;
         path = join_path(directory, entry->d_name);
@@ -568,6 +612,11 @@ static int list_source_directory(const char *directory,
         }
         if (lstat(path, &status) != 0) {
             free(path);
+            continue;
+        }
+        if (!search_depth && (excluded = project_file_excluded(path, S_ISDIR(status.st_mode), error, error_size)) != 0) {
+            free(path);
+            ok = excluded > 0;
             continue;
         }
         if (S_ISDIR(status.st_mode)) {
@@ -635,7 +684,7 @@ void zsharp_project_source_list_free(ZSharpSourceList *sources) {
     memset(sources, 0, sizeof(*sources));
 }
 
-static char *read_source(const char *path) {
+static char *read_source(const char *path, size_t *length) {
     FILE *file = fopen(path, "rb");
     long size;
     char *source;
@@ -659,6 +708,7 @@ static char *read_source(const char *path) {
     }
     source[size] = '\0';
     fclose(file);
+    *length = (size_t)size;
     return source;
 }
 
@@ -678,10 +728,30 @@ static char *source_stem(const char *path) {
     return zsharp_copy_text(name, (size_t)(dot - name));
 }
 
+static thread_local const ZSharpSourceCache *active_source_cache;
+
+const ZSharpSourceCache *zsharp_project_use_source_cache(const ZSharpSourceCache *cache) {
+    const ZSharpSourceCache *previous = active_source_cache;
+    active_source_cache = cache;
+    return previous;
+}
+
 int zsharp_project_parse_file(const char *path, ZSharpProgram *program,
                               ZSharpDiagnostic *diagnostic, char *error,
                               size_t error_size) {
-    char *source = read_source(path);
+    if (active_source_cache != NULL)
+        return active_source_cache->parse(active_source_cache->data, path,
+                                          program, diagnostic, error, error_size);
+    return zsharp_project_parse_uncached(path, program, diagnostic, error,
+                                         error_size, NULL, NULL, NULL);
+}
+
+int zsharp_project_parse_uncached(const char *path, ZSharpProgram *program,
+                                  ZSharpDiagnostic *diagnostic, char *error,
+                                  size_t error_size, const unsigned char *expected_hash,
+                                  int *cacheable, const ZSharpFunctionCache *functions) {
+    size_t source_length = 0;
+    char *source = read_source(path, &source_length);
     char *stem;
     char *project_root = NULL;
     ZSharpSettings settings;
@@ -689,13 +759,24 @@ int zsharp_project_parse_file(const char *path, ZSharpProgram *program,
     size_t syntax_rule_count = 0;
     char syntax_error[512] = {0};
     ZSharpDiagnostic settings_diagnostic;
-    int ok;
+    int ok, can_cache = 0;
+    if (cacheable != NULL) *cacheable = 0;
     memset(diagnostic, 0, sizeof(*diagnostic));
     if (source == NULL) {
         if (error != NULL && error_size > 0) {
             snprintf(error, error_size, "could not read '%s'", path);
         }
         return 0;
+    }
+    if (expected_hash != NULL) {
+        unsigned char hash[ZSHARP_SHA256_SIZE];
+        zsharp_sha256_bytes(source, source_length, hash);
+        if (memcmp(hash, expected_hash, sizeof(hash)) != 0) {
+            if (error != NULL && error_size > 0)
+                snprintf(error, error_size, "'%s' changed during packaging; retry the build", path);
+            free(source);
+            return 0;
+        }
     }
     stem = source_stem(path);
     if (stem == NULL) {
@@ -709,9 +790,10 @@ int zsharp_project_parse_file(const char *path, ZSharpProgram *program,
         zsharp_settings_load(project_root, &settings,
                              &settings_diagnostic, syntax_error,
                              sizeof(syntax_error))) {
+        int uses_modules = 0;
         if (!zsharp_c_syntax_collect(source, project_root, settings.project_id,
                                      &syntax_rules, &syntax_rule_count,
-                                     syntax_error, sizeof(syntax_error))) {
+                                     &uses_modules, syntax_error, sizeof(syntax_error))) {
             if (error != NULL && error_size > 0)
                 snprintf(error, error_size, "%s", syntax_error);
             zsharp_settings_free(&settings);
@@ -720,11 +802,16 @@ int zsharp_project_parse_file(const char *path, ZSharpProgram *program,
             free(source);
             return 0;
         }
+        can_cache = !uses_modules;
         zsharp_settings_free(&settings);
     }
     free(project_root);
-    ok = zsharp_parse_source_with_syntax(source, stem, program, diagnostic,
-                                          syntax_rules, syntax_rule_count);
+    if (cacheable != NULL) *cacheable = can_cache;
+    if (can_cache && functions != NULL)
+        ok = zsharp_parse_source_with_function_cache(source, stem, program, diagnostic, functions);
+    else
+        ok = zsharp_parse_source_with_syntax(source, stem, program, diagnostic,
+                                             syntax_rules, syntax_rule_count);
     zsharp_c_syntax_free(syntax_rules, syntax_rule_count);
     free(stem);
     free(source);
@@ -1454,6 +1541,17 @@ static int validate_foreign_call(const ZSharpProgram *program,
         return 0;
     }
     file = fopen(absolute, "rb");
+    if (file == NULL && strcmp(language, "cpp") == 0) {
+        const char *fallbacks[] = {"cc", "cxx"};
+        for (size_t variant = 0; file == NULL && variant < 2; variant++) {
+            size_t base = strlen(absolute) - strlen(extension);
+            if (base + strlen(fallbacks[variant]) + 1 <= sizeof(absolute)) {
+                strcpy(absolute + base, fallbacks[variant]);
+                file = fopen(absolute, "rb");
+                if (file == NULL) strcpy(absolute + base, extension);
+            }
+        }
+    }
     if (file == NULL && modern_bridge && strcmp(language, "rb") != 0) {
         const char *companion = strcmp(language, "cs") == 0 ? "zcs.dll" :
                                 strcmp(language, "java") == 0 ? "zjava.jar" :
@@ -1517,9 +1615,100 @@ int zsharp_project_authorize_call(const ZSharpProgram *program,
     return require_file_import(program, settings, room, target->call_file, error, error_size);
 }
 
+int zsharp_project_validate_placement_scripts(const ZSharpPlacementScript *attachment,
+                           ZSharpProgram *const *programs, char *error, size_t error_size) {
+    size_t source_index, attr_index;
+    size_t *owners = calloc(attachment->attr_count ? attachment->attr_count : 1, sizeof(*owners));
+    int ok = 0;
+    if (owners == NULL) {
+        snprintf(error, error_size, "out of memory");
+        return 0;
+    }
+    for (source_index = 0; source_index < attachment->source_count; source_index++) {
+        const ZSharpProgram *program = programs[source_index];
+        const char *path = attachment->sources[source_index].relative_script;
+        size_t room_index;
+        int has_start = 0;
+        if (program->script_type != ZSCRIPT_NORMAL) {
+            snprintf(error, error_size, "placement script '%s' must use zsharp = type.script", path);
+            goto done;
+        }
+        for (room_index = 0; room_index < program->room_count; room_index++) {
+            const ZSharpRoom *room = &program->rooms[room_index];
+            size_t field, function_index;
+            if (room->attribute_field_count == 0) continue;
+            for (function_index = 0; function_index < room->function_count; function_index++) {
+                const ZSharpFunction *function = &room->functions[function_index];
+                if (!strcmp(function->name, "Start") && !function->disable_auto_run &&
+                    function->parameter_count == 0) has_start = 1;
+            }
+            for (field = 0; field < room->attribute_field_count; field++) {
+                const char *name = room->attribute_fields[field];
+                for (attr_index = 0; attr_index < attachment->attr_count; attr_index++)
+                    if (!strcmp(name, attachment->attrs[attr_index].name)) break;
+                if (attr_index == attachment->attr_count) {
+                    snprintf(error, error_size, "placement script '%s' is missing attribute '%s'", path, name);
+                    goto done;
+                }
+                if (owners[attr_index] != 0) {
+                    snprintf(error, error_size, "duplicate placement attribute '%s' declared in '%s' and '%s'",
+                             name, attachment->sources[owners[attr_index] - 1].relative_script, path);
+                    goto done;
+                }
+                owners[attr_index] = source_index + 1;
+            }
+        }
+        if (!has_start) {
+            snprintf(error, error_size, "placement script '%s' requires noticed Attr[...] and a Start[] brain in the same room", path);
+            goto done;
+        }
+    }
+    for (attr_index = 0; attr_index < attachment->attr_count; attr_index++) {
+        if (owners[attr_index] == 0) {
+            snprintf(error, error_size, "placement has an undeclared attribute '%s'", attachment->attrs[attr_index].name);
+            goto done;
+        }
+    }
+    ok = 1;
+done:
+    free(owners);
+    return ok;
+}
+
+static int validate_placement_sources(const ZSharpPlacementScript *attachment,
+                                      char *error, size_t error_size) {
+    ZSharpProgram *storage = calloc(attachment->source_count, sizeof(*storage));
+    ZSharpProgram **programs = calloc(attachment->source_count, sizeof(*programs));
+    size_t index;
+    int ok = 0;
+    if (storage == NULL || programs == NULL) {
+        snprintf(error, error_size, "out of memory");
+        goto done;
+    }
+    for (index = 0; index < attachment->source_count; index++) {
+        const ZSharpPlacementSource *source = &attachment->sources[index];
+        ZSharpDiagnostic diagnostic = {0};
+        programs[index] = &storage[index];
+        if (!zsharp_project_parse_file(source->script, programs[index], &diagnostic, error, error_size)) {
+            if (diagnostic.message[0])
+                snprintf(error, error_size, "%s:%u:%u: %s", source->relative_script,
+                         diagnostic.line, diagnostic.column, diagnostic.message);
+            goto done;
+        }
+    }
+    ok = zsharp_project_validate_placement_scripts(attachment, programs, error, error_size);
+done:
+    if (storage != NULL)
+        for (index = 0; index < attachment->source_count; index++) zsharp_program_free(&storage[index]);
+    free(programs);
+    free(storage);
+    return ok;
+}
+
 int zsharp_project_validation_game(ZSharpValidationContext *context,
                                   const char *project_root,
                                   char *error, size_t error_size) {
+    size_t index;
     if (context->game != NULL) {
         if (strcmp(context->game->project_root, project_root) != 0) {
             snprintf(error, error_size, "validation context cannot be reused for another project");
@@ -1535,8 +1724,17 @@ int zsharp_project_validation_game(ZSharpValidationContext *context,
     if (!zsharp_game_model_load(project_root, context->game, error, error_size)) {
         free(context->game); context->game = NULL; return 0;
     }
+    for (index = 0; index < context->game->object_count; index++) {
+        const ZSharpPlacementScript *attachment = context->game->objects[index].script;
+        if (attachment != NULL && !validate_placement_sources(attachment, error, error_size)) goto invalid;
+    }
     context->game->validation_mode = 1;
     return 1;
+invalid:
+    zsharp_game_model_free(context->game);
+    free(context->game);
+    context->game = NULL;
+    return 0;
 }
 
 void zsharp_project_validation_free(ZSharpValidationContext *context) {
@@ -1560,6 +1758,29 @@ static int validate_instruction(const ZSharpProgram *program,
     char *parts[ZSHARP_JSON_PATH_MAX_PARTS] = {0};
     size_t count = 0;
     int ok = 1;
+    if (instruction->op == ZOP_SCENE_WATCH || instruction->op == ZOP_SCENE_WAIT) {
+        if (settings->game_start_scene == NULL && program->script_type != ZSCRIPT_GAME &&
+            program->script_type != ZSCRIPT_LEGACY_GAME) {
+            snprintf(error, error_size, "OnSceneChange is available only in games");
+            return 0;
+        }
+        if (project_version_before(settings, 1, 5, 0, 0)) {
+            snprintf(error, error_size, "OnSceneChange requires ZSharp: [1.5.0.0]: or newer");
+            return 0;
+        }
+        return 1;
+    }
+    if (room != NULL && room->attribute_field_count != 0 && instruction->operand != NULL &&
+        !strncmp(instruction->operand, "Self.", 5) &&
+        (instruction->op == ZOP_LOAD_PATH || instruction->op == ZOP_STORE_PATH ||
+         instruction->op == ZOP_UI_SET || instruction->op == ZOP_UI_SET_VALUE)) {
+        if (!zsharp_game_model_owns_object_property(instruction->operand + 5,
+                                                   instruction->op != ZOP_LOAD_PATH)) {
+            snprintf(error, error_size, "unknown or read-only placement property '%s'", instruction->operand);
+            return 0;
+        }
+        return 1;
+    }
     /* A generic local/parameter carries a runtime value or retained foreign
      * instance rather than the name of a room in this source file. Resolve its
      * members in the owning runtime; do not mistake it for a file import. */
@@ -1577,18 +1798,40 @@ static int validate_instruction(const ZSharpProgram *program,
             return 1;
         }
     }
-    if (instruction->op == ZOP_JSON_PARSE) {
+    if (instruction->op == ZOP_DLC_INSTALLED || instruction->op == ZOP_DLC_READ_TEXT) {
+        for (size_t i = 0; i < room->import_count; ++i)
+            if (!strcmp(room->imports[i].path, "ZSharp.DLC")) return 1;
+        snprintf(error, error_size, "DLC operations require import ZSharp.DLC()");
+        return 0;
+    }
+    if (instruction->op == ZOP_MULTIPLAYER) {
         size_t index;
+        if (project_version_before(settings, 1, 5, 0, 0)) {
+            snprintf(error, error_size,
+                     "Multiplayer requires ZSharp: [1.5.0.0]: or newer");
+            return 0;
+        }
+        for (index = 0; index < room->import_count; index++)
+            if (strcmp(room->imports[index].path, "ZSharp.Multiplayer") == 0) return 1;
+        snprintf(error, error_size, "Multiplayer requires import ZSharp.Multiplayer()");
+        return 0;
+    }
+    if (instruction->op == ZOP_JSON_PARSE || instruction->op == ZOP_JSON_STRINGIFY ||
+        (instruction->op == ZOP_JSON_LOAD && !*instruction->operand)) {
+        size_t index;
+        const char *schema = instruction->op == ZOP_JSON_PARSE
+            ? instruction->operand : "";
+        if (*schema == '?') schema++;
         for (index = 0; index < room->import_count; index++) {
             if (strcmp(room->imports[index].path, "ZSharp.JSON") == 0) break;
         }
         if (index == room->import_count) {
-            snprintf(error, error_size, "JSON.parse requires import ZSharp.JSON()");
+            snprintf(error, error_size, "JSON operation requires import ZSharp.JSON()");
             return 0;
         }
-        if (model_find_json_schema(room, instruction->operand) == NULL) {
+        if (*schema && model_find_json_schema(room, schema) == NULL) {
             snprintf(error, error_size, "room '%s' has no JSON schema named '%s'",
-                     room->name, instruction->operand);
+                     room->name, schema);
             return 0;
         }
         return 1;
@@ -1943,6 +2186,12 @@ static int function_knows_name(const ZSharpRoom *room,
     for (index = 0; index < instruction_index; index++) {
         const ZSharpInstruction *instruction =
             &function->instructions[index];
+        if (instruction->op == ZOP_TRY && instruction->index_operand &&
+            instruction->index_operand < instruction_index &&
+            instruction_index < (instruction->argument_count ? instruction->argument_count :
+                                 (size_t)instruction->number_operand) &&
+            function->instructions[instruction->index_operand].op == ZOP_TRY_CATCH &&
+            !strcmp(function->instructions[instruction->index_operand].operand, name)) return 1;
         if ((instruction->op == ZOP_STORE_LOCAL ||
              instruction->op == ZOP_STORE_LOCAL_TEXT ||
              instruction->op == ZOP_STORE_LOCAL_FUNCTION ||
@@ -2007,6 +2256,24 @@ static int validate_feature_version(const ZSharpSettings *settings,
                                     size_t error_size) {
     const ZSharpInstruction *instruction =
         &function->instructions[instruction_index];
+    if ((instruction->op == ZOP_MOD_FEED || instruction->op == ZOP_MOD_FEED_GROUPED ||
+         instruction->op == ZOP_MOD_RUN) &&
+        project_version_before(settings, 2, 0, 0, 0)) {
+        snprintf(error, error_size, "mod definitions and feeds require ZSharp: [2.0.0.0]: or newer");
+        return 0;
+    }
+    if ((instruction->op == ZOP_DLC_INSTALLED || instruction->op == ZOP_DLC_READ_TEXT) &&
+        project_version_before(settings, 2, 0, 0, 0)) {
+        snprintf(error, error_size, "DLC operations require ZSharp: [2.0.0.0]: or newer");
+        return 0;
+    }
+    if ((instruction->op == ZOP_WEB ||
+         (instruction->op >= ZOP_TRY && instruction->op <= ZOP_THROW)) &&
+        project_version_before(settings, 2, 0, 0, 0)) {
+        snprintf(error, error_size,
+                 "native web APIs and structured exceptions require ZSharp: [2.0.0.0]: or newer");
+        return 0;
+    }
     if (((instruction->op == ZOP_CALL_QUALIFIED_VALUE && instruction->call_room &&
           strcmp(instruction->call_room, "$new") == 0) ||
          (instruction->op == ZOP_STORE_LOCAL_VALUE && instruction->call_room &&
@@ -2378,6 +2645,11 @@ int zsharp_project_validate_with_context(const ZSharpProgram *program,
                             ZSharpValidationContext *context, char *error,
                             size_t error_size) {
     size_t room_index;
+    if (program->script_type == ZSCRIPT_MOD_DEFINITION &&
+        project_version_before(settings, 2, 0, 0, 0)) {
+        snprintf(error, error_size, "mod definitions require ZSharp: [2.0.0.0]: or newer");
+        return 0;
+    }
     if (program->script_type == ZSCRIPT_WINDOW) {
         return validate_bridge_import_versions(program->window.imports,
                                                 program->window.import_count,
@@ -2416,6 +2688,21 @@ int zsharp_project_validate_with_context(const ZSharpProgram *program,
         const ZSharpRoom *room = &program->rooms[room_index];
         size_t variable_index;
         size_t function_index;
+        if (room->is_mod && project_version_before(settings, 2, 0, 0, 0)) {
+            snprintf(error, error_size, "room[Mod] requires ZSharp: [2.0.0.0]: or newer");
+            return 0;
+        }
+        if (room->attribute_field_count != 0) {
+            if (settings->game_start_scene == NULL || project_version_before(settings, 1, 5, 0, 0)) {
+                snprintf(error, error_size, "noticed Attr[...] requires a game project with ZSharp: [1.5.0.0]: or newer");
+                return 0;
+            }
+            if (!zsharp_settings_has_placement_scripts(settings)) {
+                snprintf(error, error_size, "noticed Attr[...] requires zsharpgame:" ZSHARP_GAME_DEPENDENCY_VERSION " or newer");
+                return 0;
+            }
+            if (!zsharp_project_validation_game(context, project_root, error, error_size)) return 0;
+        }
         if (!validate_bridge_import_versions(room->imports, room->import_count,
                                              settings, error, error_size)) return 0;
         if (room->json_schema_count > 0 &&

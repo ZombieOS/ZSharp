@@ -1,0 +1,60 @@
+zsharp = type.script
+
+noticed room OrbitGame[] (
+ noticed number Target = 2:
+ noticed number Hits = 0:
+ noticed number Misses = 0:
+
+ noticed brain Start[] (
+  Function.call(Rules:OrbitGame:Refresh):
+ )
+
+ noticed brain Left[DR] ( Function.call(Rules:OrbitGame:Pick [1]): )
+ noticed brain Center[DR] ( Function.call(Rules:OrbitGame:Pick [2]): )
+ noticed brain Right[DR] ( Function.call(Rules:OrbitGame:Pick [3]): )
+ noticed brain Reset[DR] (
+  number.set:Target = 2:
+  number.set:Hits = 0:
+  number.set:Misses = 0:
+  Function.call(Rules:OrbitGame:Refresh):
+ )
+
+ silent brain Pick[number Lane] (
+  if[Hits < 8] (
+   if[Lane == Target] (
+    number.set:Hits = Hits + 1:
+    if[Hits == 1 or Hits == 4 or Hits == 6] (
+     number.set:Target = 1:
+    ) else if[Hits == 2 or Hits == 5 or Hits == 7] (
+     number.set:Target = 3:
+    ) else (
+     number.set:Target = 2:
+    )
+   ) else (
+    number.set:Misses = Misses + 1:
+   )
+   Function.call(Rules:OrbitGame:Refresh):
+  ) else ()
+ )
+
+ silent brain Refresh[] (
+  Orbit.LeftOrb.color.set: #394D79:
+  Orbit.CenterOrb.color.set: #394D79:
+  Orbit.RightOrb.color.set: #394D79:
+  if[Hits == 8] (
+   Orbit.LeftOrb.color.set: #73E2A7:
+   Orbit.CenterOrb.color.set: #73E2A7:
+   Orbit.RightOrb.color.set: #73E2A7:
+   text.set.Orbit.Score.text = "Orbit complete!   Misses " + Misses:
+  ) else (
+   if[Target == 1] (
+    Orbit.LeftOrb.color.set: #FFE184:
+   ) else if[Target == 2] (
+    Orbit.CenterOrb.color.set: #FFE184:
+   ) else (
+    Orbit.RightOrb.color.set: #FFE184:
+   )
+   text.set.Orbit.Score.text = "Hits " + Hits + "/8   Misses " + Misses:
+  )
+ )
+)

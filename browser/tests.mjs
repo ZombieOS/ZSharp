@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-const module = new WebAssembly.Module(fs.readFileSync(new URL('./dist/bzvm.wasm', import.meta.url)));
+const module = new WebAssembly.Module(fs.readFileSync(process.env.ZSHARP_BZVM_WASM ||
+  new URL('./dist/bzvm.wasm', import.meta.url)));
 let instance;
 const writes = [], timers = [], bindings = new Map(), printed = [];
 const decode = pointer => {
@@ -54,10 +55,14 @@ Dependencies ():
 invoke('bzvm_settings', settingsText);
 assert.equal(decode(instance.exports.bzvm_project_id()), 'browser_test');
 assert.equal(decode(instance.exports.bzvm_project_name()), 'Browser Test');
+if (process.env.ZSHARP_EXPECT_GEN2 === '1') {
+  invoke('bzvm_settings', settingsText.replace('[1.2.2.0]', '[2.0.0.0]'));
+  invoke('bzvm_settings', settingsText);
+}
 for (const [source, expected] of [
   [settingsText.replace('PID: "browser_test":', ''), 'must define'],
   [settingsText.replace('Dependencies ():', 'Dependencies ( playfab:1.0.0.0: ):'), 'Store dependencies'],
-  [settingsText.replace('[1.2.2.0]', '[1.99.0.0]'), 'newer bZVM']
+  [settingsText.replace('[1.2.2.0]', '[2.99.0.0]'), 'newer bZVM']
 ]) {
   const pointer=put(source);
   try {assert.equal(instance.exports.bzvm_settings(pointer),0);assert.ok(decode(instance.exports.bzvm_error()).includes(expected));}
@@ -68,6 +73,29 @@ const resume = () => {
   assert.equal(instance.exports.bzvm_resume(timer.id), 1, decode(instance.exports.bzvm_error()));
   return timer;
 };
+const commentSource = `/* before the header */
+zsharp = type.script
+noticed room Main[] (
+ noticed brain Start[] (
+  /* A multiline comment can contain a second opener /*
+  Print("commented out"):
+  */
+  Print(8 / /* divisor */ 2):
+  Print("/* text */ // still text"):
+  // Print("still commented out"):
+ )
+)
+/**/`;
+invoke('bzvm_start', commentSource, 'Comments');
+assert.deepEqual(printed, ['4', '/* text */ // still text']);
+printed.length = 0;
+const commentPointers = [put(commentSource + '\n  /* unclosed\ncomment'), put('Comments')];
+try {
+  assert.equal(instance.exports.bzvm_start(...commentPointers), 0);
+  assert.equal(decode(instance.exports.bzvm_error()), 'Comments:14:3: unterminated block comment');
+} finally {
+  commentPointers.forEach(pointer => instance.exports.free(pointer));
+}
 invoke('bzvm_start', `zsharp = type.script
 noticed room Main[] (
  noticed brain Start[] (
@@ -128,10 +156,12 @@ assert.deepEqual(writes.map(item => item[1]), ['else if', 'else', 'count 0']);
 resume(); assert.equal(writes.at(-1)[1], 'count 1');
 resume(); assert.equal(writes.at(-1)[1], 'count 2');
 instance.exports.bzvm_cancel(); timers.length = 0;
-// Invalid delays and tight loops fail without hanging or scheduling bad timers.
+// Invalid delays, tight loops, and invalid Math domains fail without scheduling timers.
 for (const [body, expected] of [
   ['wait(2147483648ms):', 'browser wait must be between'],
-  ['loop ( Print("busy"): )', 'browser instruction budget exceeded']
+  ['loop ( Print("busy"): )', 'browser instruction budget exceeded'],
+  ['Print(Math.asin(1.01)):', 'Math.asin requires a number between -1 and 1'],
+  ['Print(Math.acos(-1.01)):', 'Math.acos requires a number between -1 and 1']
 ]) {
   const sourcePointer=put(`zsharp = type.script noticed room Main[] ( noticed brain Start[] ( ${body} ) )`);
   const namePointer=put('Main');
@@ -196,6 +226,110 @@ if(process.argv.includes('--native')){
 invoke('bzvm_call','Main:Increment');invoke('bzvm_call','Main:Increment');invoke('bzvm_call','Main:Report');
 assert.equal(printed.at(-1),'4');
 console.log('PASS: typed parameters, returns, persistent state, callback parameters, arrays, Math, Regex and exact decimals');
+
+printed.length = 0;
+invoke('bzvm_start', fs.readFileSync(new URL('../tests/JsonDocument.zsharp', import.meta.url), 'utf8'),
+  'JsonDocument');
+assert.deepEqual(printed, [
+  '900719925474099399003', 'alive', 'alive', '2', 'alive', 'dead', '123.4',
+  String.raw`{"key space":"line\u000aend"}`, '0.01', '[[],[{"nested":-0.012}],true,null]',
+  'null', String.raw`"quotes \" and slash \\"`
+]);
+console.log('PASS: JSON documents, optional and extra fields, nested arrays, serialization and exact numbers');
+
+for (const api of ['ENV', 'Server', 'Crypto', 'SQL', 'Session']) {
+  const source = put('zsharp = type.script noticed room Main[] ( import ZSharp.' + api + '(): )');
+  const name = put('BackendImport');
+  try {
+    assert.equal(instance.exports.bzvm_load(source, name), 0, api);
+    assert.match(decode(instance.exports.bzvm_error()), /native web APIs/, api);
+  } finally {
+    instance.exports.free(source);
+    instance.exports.free(name);
+  }
+}
+const exceptionScript = put('zsharp = type.script noticed room Main[] ( noticed brain Start[] ' +
+  '( try ( throw("bad"): ) catch[Error] ( Print(Error): ) ) )');
+const exceptionName = put('NativeExceptions');
+try {
+  assert.equal(instance.exports.bzvm_load(exceptionScript, exceptionName), 0);
+  assert.match(decode(instance.exports.bzvm_error()), /try, catch, finally, and throw require a native ZVM/);
+} finally {
+  instance.exports.free(exceptionScript);
+  instance.exports.free(exceptionName);
+}
+console.log('PASS: bZVM rejects native server APIs and exceptions during load');
+
+for (const [declaration, body] of [
+  ['import ZSharp.DLC():', ''],
+  ['', 'Print(DLC.installed("extra_maps")):'],
+]) {
+  const script = put(`zsharp = type.script noticed room Main[] (
+    ${declaration}
+    noticed brain Start[] ( ${body} )
+  )`);
+  const name = put('NativeDlc');
+  try {
+    assert.equal(instance.exports.bzvm_start(script, name), 0);
+    assert.match(decode(instance.exports.bzvm_error()), /DLC requires a native ZVM/);
+  } finally {
+    instance.exports.free(script);
+    instance.exports.free(name);
+  }
+}
+console.log('PASS: bZVM rejects native DLC imports and operations');
+
+for (const body of [
+  'zsharp = type.script:mod noticed room[Mod] Metadata[] ( import ZSharp.Mod(): )',
+  'zsharp = type.script noticed room Main[] ( import ZSharp.Mod(): )',
+  'zsharp = type.script noticed room[Mod] Details[] ( import game.Metadata(): noticed brain Details[] ( Mod.feed(["Script.zsharp"], ["Script.zsharp", "Title":"Example"]): ) )',
+]) {
+  const script = put(body);
+  const name = put('NativeMod');
+  try {
+    assert.equal(instance.exports.bzvm_start(script, name), 0);
+    assert.match(decode(instance.exports.bzvm_error()), /Mods require a native ZVM/);
+  } finally {
+    instance.exports.free(script);
+    instance.exports.free(name);
+  }
+}
+console.log('PASS: bZVM rejects mod definitions, submissions, and imports');
+
+for (const payload of ['{"id":1,"id":2}', '[1,]', '["\\u0000"]', '1e1000000',
+  '[' + Array(260).fill('1e65530').join(',') + ']']) {
+  const source = 'zsharp = type.script noticed room Main[] ( import ZSharp.JSON(): ' +
+    'noticed brain Start[] ( JSON Parsed = JSON.parse(\'\'\'' + payload + '\'\'\'): ) )';
+  const script = put(source), name = put('InvalidJson');
+  try {
+    assert.equal(instance.exports.bzvm_start(script, name), 0, payload);
+    assert.match(decode(instance.exports.bzvm_error()), /invalid JSON/, payload);
+  } finally {
+    instance.exports.free(script);
+    instance.exports.free(name);
+  }
+}
+
+printed.length = 0;
+invoke('bzvm_start', `zsharp = type.script
+noticed room Main[] (
+ noticed brain Start[] (
+  Print(Math.degrees(Math.asin(-1))):
+  Print(Math.degrees(Math.acos(-1))):
+  Print(Math.degrees(Math.atan(-1))):
+  Print(Math.degrees(Math.atan2(1, -1))):
+  Print(Math.degrees(Math.atan2(-1, 0))):
+  Print(Math.atan2(0, 0)):
+  Print(Math.asin(0.0000000000001)):
+ )
+)`, 'InverseMath');
+assert.equal(printed.length, 7);
+for (const [index, expected] of [-90, 180, -45, 135, -90].entries()) {
+  assert.ok(Math.abs(Number(printed[index]) - expected) < 1e-12, printed[index]);
+}
+assert.deepEqual(printed.slice(5), ['0', '0']);
+console.log('PASS: inverse trig limits, atan2 quadrants, and zero formatting');
+
 // Returned values survive both nested calls and task suspension.
 printed.length=0;timers.length=0;
 invoke('bzvm_start',`zsharp = type.script

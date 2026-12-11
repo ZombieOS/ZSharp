@@ -1,0 +1,7 @@
+zsharp = type.script
+
+noticed room RelayConfig[] (
+ noticed text RelayAddress = "":
+ noticed number RelayPort = 8443:
+ noticed text RelayPin = "":
+)

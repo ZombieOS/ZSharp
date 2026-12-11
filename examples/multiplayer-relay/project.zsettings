@@ -1,0 +1,11 @@
+zsharp = type.settings
+
+Project: "Multiplayer Relay Server":
+PID: "multiplayer_relay_server":
+Version: [1.0.0.0]:
+Authors: ["ZombieOS"]:
+Description: "A headless server for the Multiplayer Relay sample.":
+ZSharp: [1.5.0.0]:
+Dependencies (
+ zsharpheadless:1.0.0.0
+):

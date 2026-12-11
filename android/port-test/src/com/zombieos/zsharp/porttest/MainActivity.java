@@ -1,182 +1,399 @@
 package com.zombieos.zsharp.porttest;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
+import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Bundle;
-import android.view.View;
+import android.util.Log;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.io.DataInputStream;
+import java.io.BufferedInputStream;
+import java.io.EOFException;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
-import java.util.HashSet;
+import java.util.Collections;
+import java.util.List;
 
-public final class MainActivity extends Activity {
+public class MainActivity extends Activity {
+    private static final String TAG = "ZSharpPlayer";
     private static final int PICK_PACKAGE = 1;
-    private static final byte[] MAGIC = "ZSPKG1\r\n".getBytes(StandardCharsets.US_ASCII);
-    private TextView details;
+    private static final int PLAY_PACKAGE = 2;
+    private static final String OPEN_SAVED_PACKAGE = "com.zombieos.zsharp.OPEN_SAVED_PACKAGE";
+    private static final String SHORTCUT_ID = "packageId";
+    private static final String PENDING_IMPORT = "pendingImport";
+    private static final String QUEST_PLAYER = "com.zombieos.zsharp.vrplayer";
+    private static final long MAX_ADDON_BYTES = 32L * 1024 * 1024 * 1024;
+    private TextView status;
+    private Button pick;
+    private Button libraryButton;
+    private PlayerLibrary library;
+    private Path pendingImport;
+    private PlayerPackage pendingPin;
+    private String pendingShortcut;
+    private boolean resumed;
 
-    static {
-        System.loadLibrary("zsharp_port_test");
-        System.loadLibrary("SDL3");
-        System.loadLibrary("zsharp_android_vm");
+    private interface PackageInput {
+        InputStream open() throws IOException;
     }
 
-    private static native String nativeCoreStatus();
-    private static native String nativeVmSmokeTest(String projectRoot);
+    private static native byte[] installGameAddon(String archive, String filesDirectory);
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        library = new PlayerLibrary(getFilesDir().toPath());
+        if (state != null) pendingImport = library.restoreImport(state.getString(PENDING_IMPORT));
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        int padding = (int) (24 * getResources().getDisplayMetrics().density);
+        int padding = Math.round(24 * getResources().getDisplayMetrics().density);
         layout.setPadding(padding, padding, padding, padding);
+
         TextView title = new TextView(this);
-        title.setText("Z# Android Port Test");
-        title.setTextSize(23);
+        title.setText("Z# Player");
+        title.setTextSize(24);
         layout.addView(title);
-        details = new TextView(this);
-        details.setText(nativeCoreStatus() + "\n" +
-            nativeVmSmokeTest(getFilesDir().getAbsolutePath()) +
-            "\n\nThis test build can inspect a Z# package, but it cannot run apps or games yet.");
-        details.setTextSize(16);
-        layout.addView(details);
-        Button pick = new Button(this);
-        pick.setText("Choose .zapp or .zgame");
-        pick.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View view) {
-                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                intent.setType("*/*");
-                intent.addCategory(Intent.CATEGORY_OPENABLE);
+
+        status = new TextView(this);
+        status.setText("Choose a Z# app, game, or game add-on.");
+        status.setTextSize(16);
+        layout.addView(status);
+
+        pick = new Button(this);
+        pick.setText("Open package");
+        pick.setOnClickListener(view -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.setType("*/*");
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            try {
                 startActivityForResult(intent, PICK_PACKAGE);
+            } catch (ActivityNotFoundException error) {
+                pickLocalPackage();
             }
         });
         layout.addView(pick);
-        Button renderer = new Button(this);
-        renderer.setText("Test Android renderer (3 seconds)");
-        renderer.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View view) {
-                startActivity(new Intent(MainActivity.this, GameActivity.class));
-            }
-        });
-        layout.addView(renderer);
+        libraryButton = new Button(this);
+        libraryButton.setText("Library");
+        libraryButton.setOnClickListener(view -> showLibrary());
+        layout.addView(libraryButton);
+        PlayerUpdates.attach(this, layout, state == null);
         setContentView(layout);
+        receiveShortcut(getIntent());
+        if (pendingImport != null) setBusy(true);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        receiveShortcut(intent);
+        openPendingShortcut();
+    }
+
+    @Override
+    protected void onPostResume() {
+        super.onPostResume();
+        resumed = true;
+        if (pendingPin != null) {
+            pinShortcut(pendingPin, false);
+            pendingPin = null;
+        }
+        openPendingShortcut();
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        if (pendingImport != null) state.putString(PENDING_IMPORT, pendingImport.getFileName().toString());
+    }
+
+    protected Class<? extends GameActivity> gameActivityClass() {
+        return GameActivity.class;
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == PLAY_PACKAGE) {
+            setBusy(false);
+            if (data != null && data.hasExtra(GameActivity.ERROR)) {
+                status.setText(data.getStringExtra(GameActivity.ERROR));
+            }
+            finishImport(resultCode == RESULT_OK);
+            openPendingShortcut();
+            return;
+        }
         if (requestCode != PICK_PACKAGE || resultCode != RESULT_OK || data == null) return;
-        final Uri uri = data.getData();
+        Uri uri = data.getData();
         if (uri == null) return;
-        details.setText("Checking package files and SHA-256 hashes…");
-        new Thread(new Runnable() {
-            @Override public void run() {
-                String result;
-                try (InputStream stream = getContentResolver().openInputStream(uri)) {
-                    if (stream == null) throw new IOException("Could not open selected file");
-                    result = readPackageInfo(stream);
-                } catch (IOException error) {
-                    result = "Package check failed: " + error.getMessage();
+        startImport(() -> getContentResolver().openInputStream(uri));
+    }
+
+    private void setBusy(boolean busy) {
+        pick.setEnabled(!busy);
+        libraryButton.setEnabled(!busy);
+    }
+
+    private void receiveShortcut(Intent intent) {
+        if (intent != null && OPEN_SAVED_PACKAGE.equals(intent.getAction())) {
+            pendingShortcut = intent.getStringExtra(SHORTCUT_ID);
+            setIntent(new Intent(this, MainActivity.class));
+        }
+    }
+
+    private void openPendingShortcut() {
+        if (!resumed || !pick.isEnabled() || pendingShortcut == null) return;
+        Path file = library.findPackage(pendingShortcut);
+        pendingShortcut = null;
+        if (file == null || !Files.isRegularFile(file)) {
+            status.setText("This shortcut's package is unavailable. Open the package again to restore it.");
+            return;
+        }
+        startPlayback(() -> Files.newInputStream(file), false);
+    }
+
+    private void showLibrary() {
+        try {
+            List<PlayerPackage> packages = library.entries();
+            if (packages.isEmpty()) {
+                status.setText("Open an app or game to add it to your library.");
+                return;
+            }
+            String[] labels = packages.stream().map(item -> item.name +
+                (item.kind == PlayerPackage.APP ? " (.zapp)" : " (.zgame)")).toArray(String[]::new);
+            new AlertDialog.Builder(this).setTitle("Library")
+                .setItems(labels, (dialog, index) -> showPackageActions(packages.get(index)))
+                .setNegativeButton(android.R.string.cancel, null).show();
+        } catch (IOException error) {
+            status.setText("Could not open the library.");
+            Log.w(TAG, "Could not list saved packages", error);
+        }
+    }
+
+    private void showPackageActions(PlayerPackage info) {
+        ShortcutManager shortcuts = getSystemService(ShortcutManager.class);
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle(info.name)
+            .setPositiveButton("Open", (view, index) -> startPlayback(
+                () -> Files.newInputStream(library.findPackage(info.shortcutId())), false))
+            .setNegativeButton(android.R.string.cancel, null);
+        if (shortcuts != null && shortcuts.isRequestPinShortcutSupported()) {
+            dialog.setNeutralButton("Pin to home screen", (view, index) -> pinShortcut(info, true));
+        }
+        dialog.show();
+    }
+
+    private void pinShortcut(PlayerPackage info, boolean explicit) {
+        ShortcutManager manager = getSystemService(ShortcutManager.class);
+        if (manager == null || !manager.isRequestPinShortcutSupported()) return;
+        String id = info.shortcutId();
+        try {
+            Intent open = new Intent(this, MainActivity.class).setAction(OPEN_SAVED_PACKAGE)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(SHORTCUT_ID, id);
+            int iconId = getApplicationInfo().icon;
+            String label = info.name.substring(0, info.name.offsetByCodePoints(0,
+                Math.min(50, info.name.codePointCount(0, info.name.length()))));
+            ShortcutInfo shortcut = new ShortcutInfo.Builder(this, id)
+                .setShortLabel(label).setIntent(open)
+                .setIcon(Icon.createWithResource(this, iconId == 0 ? android.R.drawable.sym_def_app_icon : iconId))
+                .build();
+            for (ShortcutInfo pinned : manager.getPinnedShortcuts()) {
+                if (id.equals(pinned.getId())) {
+                    manager.updateShortcuts(Collections.singletonList(shortcut));
+                    return;
                 }
-                final String message = result;
-                runOnUiThread(new Runnable() {
-                    @Override public void run() { details.setText(message); }
+            }
+            if (!explicit && getPreferences(MODE_PRIVATE).getBoolean(id, false)) return;
+            if (manager.requestPinShortcut(shortcut, null)) {
+                getPreferences(MODE_PRIVATE).edit().putBoolean(id, true).apply();
+            }
+        } catch (IllegalArgumentException | IllegalStateException | SecurityException error) {
+            if (explicit) status.setText("The launcher could not pin this shortcut. You can open it from the library.");
+            Log.w(TAG, "Could not request shortcut pin", error);
+        }
+    }
+
+    private void finishImport(boolean success) {
+        Path archive = pendingImport;
+        pendingImport = null;
+        if (archive == null) return;
+        try {
+            if (success) {
+                PlayerPackage saved = library.storeImport(archive);
+                if (resumed) pinShortcut(saved, false);
+                else pendingPin = saved;
+            }
+        } catch (IOException error) {
+            status.setText("The package played, but could not be saved to the library.");
+            Log.w(TAG, "Could not save package", error);
+        } finally {
+            discardImport(archive);
+        }
+    }
+
+    private void pickLocalPackage() {
+        File directory = getExternalFilesDir(null);
+        File folder = directory == null ? null : new File(directory, "games");
+        if (folder == null || (!folder.isDirectory() && !folder.mkdirs())) {
+            status.setText("The device has no document picker or local package folder.");
+            return;
+        }
+        File[] packages = folder.listFiles(file -> file.isFile() && PlayerPackage.hasImportExtension(file.getName()));
+        if (packages == null || packages.length == 0) {
+            status.setText("Copy a .zapp, .zgame, .zmod, or .zdlc to " +
+                folder.getAbsolutePath() + " and open the picker again.");
+            return;
+        }
+        Arrays.sort(packages);
+        String[] labels = Arrays.stream(packages).map(File::getName).toArray(String[]::new);
+        new AlertDialog.Builder(this).setTitle("Open a local package")
+            .setItems(labels, (dialog, index) -> startImport(() -> Files.newInputStream(packages[index].toPath())))
+            .setNegativeButton(android.R.string.cancel, null).show();
+    }
+
+    private void startImport(PackageInput selected) {
+        startPlayback(selected, true);
+    }
+
+    private void startPlayback(PackageInput selected, boolean save) {
+        status.setText("Checking package files…");
+        setBusy(true);
+        new Thread(() -> extractPackage(selected, save), "zsharp-package-import").start();
+    }
+
+    private void extractPackage(PackageInput selected, boolean save) {
+        Path directory = null;
+        Path archive = null;
+        PlayerPackage selectedPackage;
+        try (InputStream opened = selected.open()) {
+            if (opened == null) throw new IOException("Could not open the selected package.");
+            BufferedInputStream stream = new BufferedInputStream(opened);
+            int kind = PlayerPackage.readKind(stream);
+            if (kind == PlayerPackage.MOD || kind == PlayerPackage.DLC) {
+                if (!save) throw new IOException("Add-ons must be imported through the package picker.");
+                String message = importGameAddon(stream, kind);
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        setBusy(false);
+                        status.setText(message);
+                        openPendingShortcut();
+                    }
                 });
+                return;
             }
-        }, "zsharp-package-check").start();
-    }
-
-    private static long u32(DataInputStream input) throws IOException {
-        long a = input.readUnsignedByte();
-        long b = input.readUnsignedByte();
-        long c = input.readUnsignedByte();
-        long d = input.readUnsignedByte();
-        return a | (b << 8) | (c << 16) | (d << 24);
-    }
-
-    private static String text(DataInputStream input) throws IOException {
-        long length = u32(input);
-        if (length > 1024 * 1024) throw new IOException("Invalid package text length");
-        byte[] bytes = new byte[(int) length];
-        input.readFully(bytes);
-        return new String(bytes, StandardCharsets.UTF_8);
-    }
-
-    private static long u64(DataInputStream input) throws IOException {
-        long value = 0;
-        for (int i = 0; i < 8; i++) value |= ((long) input.readUnsignedByte()) << (i * 8);
-        if (value < 0) throw new IOException("Invalid package entry size");
-        return value;
-    }
-
-    private static boolean safePath(String path) {
-        if (path.isEmpty() || path.startsWith("/") || path.startsWith("\\") ||
-            path.contains("\\") || path.indexOf('\0') >= 0) return false;
-        String[] parts = path.split("/", -1);
-        for (String part : parts) {
-            if (part.isEmpty() || part.equals(".") || part.equals("..") ||
-                part.indexOf(':') >= 0) return false;
+            boolean quest = QUEST_PLAYER.equals(getPackageName());
+            directory = Files.createTempDirectory(getCacheDir().toPath(), GameActivity.STAGING_PREFIX);
+            if (save) {
+                archive = library.prepareImport();
+                try (OutputStream copy = Files.newOutputStream(archive)) {
+                    selectedPackage = PlayerPackage.extract(
+                        PlayerLibrary.copyWhileReading(stream, copy), directory, quest);
+                }
+            } else {
+                selectedPackage = PlayerPackage.extract(stream, directory, quest);
+            }
+        } catch (IOException | SecurityException error) {
+            discardImport(archive);
+            removeExtractedPackage(directory);
+            String message = error instanceof EOFException ? "The package is incomplete." : error.getMessage();
+            runOnUiThread(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    setBusy(false);
+                    status.setText("Could not open package. " + message);
+                }
+            });
+            return;
         }
-        return true;
+        Path root = directory;
+        Path imported = archive;
+        runOnUiThread(() -> launchPackage(root, selectedPackage, imported));
     }
 
-    private static String readPackageInfo(InputStream stream) throws IOException {
-        DataInputStream input = new DataInputStream(stream);
-        byte[] magic = new byte[MAGIC.length];
-        input.readFully(magic);
-        if (!Arrays.equals(magic, MAGIC))
-            throw new IOException("Not a bytecoded Z# package; source ZIPs are not supported by this test");
-        if (u32(input) != 1) throw new IOException("Unsupported package format");
-        long kind = u32(input);
-        if (kind != 1 && kind != 2) throw new IOException("Invalid package kind");
-        String version = u32(input) + "." + u32(input) + "." + u32(input) + "." + u32(input);
-        String id = text(input);
-        String name = text(input);
-        long files = u32(input);
-        if (files == 0 || files > 100000) throw new IOException("Invalid file count");
-        HashSet<String> paths = new HashSet<>();
-        byte[] buffer = new byte[64 * 1024];
-        long total = 0;
-        for (long entry = 0; entry < files; entry++) {
-            String path = text(input);
-            if (!safePath(path) || !paths.add(path))
-                throw new IOException("Unsafe or duplicate package path");
-            long size = u64(input);
-            if (size > 32L * 1024 * 1024 * 1024 - total)
-                throw new IOException("Package exceeds the size limit");
-            total += size;
-            byte[] expected = new byte[32];
-            input.readFully(expected);
-            MessageDigest digest;
+    private String importGameAddon(InputStream stream, int kind) throws IOException {
+        try {
+            System.loadLibrary("SDL3");
+            System.loadLibrary("zsharp_android_vm");
+        } catch (UnsatisfiedLinkError error) {
+            throw new IOException("Could not load the add-on installer.", error);
+        }
+        Path staging = Files.createTempFile(getCacheDir().toPath(), "zaddon-",
+            kind == PlayerPackage.MOD ? ".zmod" : ".zdlc");
+        try {
+            try (OutputStream output = Files.newOutputStream(staging)) {
+                byte[] buffer = new byte[64 * 1024];
+                long written = 0;
+                int count;
+                while ((count = stream.read(buffer)) != -1) {
+                    written += count;
+                    if (written > MAX_ADDON_BYTES) throw new IOException("The add-on exceeds the size limit.");
+                    output.write(buffer, 0, count);
+                }
+            }
+            byte[] result;
             try {
-                digest = MessageDigest.getInstance("SHA-256");
-            } catch (NoSuchAlgorithmException error) {
-                throw new IOException("SHA-256 unavailable", error);
+                result = installGameAddon(staging.toString(), getFilesDir().getCanonicalPath());
+            } catch (UnsatisfiedLinkError error) {
+                throw new IOException("This player does not support add-on installation.", error);
             }
-            long remaining = size;
-            while (remaining > 0) {
-                int chunk = (int) Math.min(remaining, buffer.length);
-                input.readFully(buffer, 0, chunk);
-                digest.update(buffer, 0, chunk);
-                remaining -= chunk;
-            }
-            if (!Arrays.equals(expected, digest.digest()))
-                throw new IOException("Package entry failed SHA-256: " + path);
+            if (result == null || result.length < 2) throw new IOException("Could not verify the add-on.");
+            String message = new String(result, 1, result.length - 1, StandardCharsets.UTF_8);
+            if (result[0] != 1) throw new IOException(message);
+            return message;
+        } finally {
+            discardImport(staging);
         }
-        if (input.read() != -1) throw new IOException("Unexpected bytes after package files");
-        return nativeCoreStatus() + "\n\n" +
-            (kind == 1 ? "App" : "Game") + ": " + name +
-            "\nProject ID: " + id + "\nRequired Z#: " + version +
-            "\nVerified files: " + files +
-            "\n\nIntegrity verified. This Android build does not execute the package yet.";
+    }
+
+    private void launchPackage(Path root, PlayerPackage selectedPackage, Path archive) {
+        if (isFinishing() || isDestroyed()) {
+            new Thread(() -> {
+                discardImport(archive);
+                removeExtractedPackage(root);
+            }, "zsharp-package-cleanup").start();
+            return;
+        }
+        Intent intent = new Intent(this, gameActivityClass())
+            .putExtra(GameActivity.ROOT, root.toString())
+            .putExtra(GameActivity.ID, selectedPackage.id)
+            .putExtra(GameActivity.VERSION, selectedPackage.version)
+            .putExtra(GameActivity.KIND, selectedPackage.kind);
+        status.setText(selectedPackage.name);
+        pendingImport = archive;
+        startActivityForResult(intent, PLAY_PACKAGE);
+    }
+
+    private static void discardImport(Path archive) {
+        if (archive == null) return;
+        try {
+            Files.deleteIfExists(archive);
+        } catch (IOException error) {
+            Log.w(TAG, "Could not remove an unfinished import", error);
+        }
+    }
+
+    static void removeExtractedPackage(Path root) {
+        if (root == null) return;
+        try {
+            PlayerPackage.deleteTree(root);
+        } catch (IOException error) {
+            Log.w(TAG, "Could not remove temporary package files", error);
+        }
     }
 }

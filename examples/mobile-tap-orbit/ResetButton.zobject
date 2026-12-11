@@ -1,0 +1,13 @@
+zsharp = type.object
+noticed object ResetButton[] (
+ shape: button:
+ text: "RESTART":
+ width: 200:
+ height: 66:
+ fontSize: 21:
+ color: #27375E:
+ hoverColor: #405687:
+ event(
+  left: "Rules:OrbitGame:Reset":
+ )
+)

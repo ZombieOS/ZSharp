@@ -11,6 +11,11 @@ import vm from 'node:vm';
 const server = http.createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   if (req.url === '/slow') return setTimeout(() => res.end('late'), 200);
+  if (req.url === '/binary') {
+    req.on('data', chunk=>res.write(chunk));
+    req.on('end', ()=>res.end());
+    return;
+  }
   res.writeHead(req.url === '/missing' ? 404 : 200, {'Content-Type':'text/plain'});
   res.end('network-ok');
 });
@@ -82,22 +87,45 @@ noticed room Main[] (
  noticed brain Message[text Body] ( Print("WS " + Body): Websocket.close("Game"): )
 )
 `;
+const browserSource = source.replace('  Websocket.connect(', `  HTTP.request(
+   url: "/binary":
+   method: "POST":
+   bodyHex: "00a1fa00":
+   responseEncoding: "hex":
+   credentials: "same-origin":
+   redirect: "same-origin":
+   onResponse: [Main:Main:Binary]:
+   onError: [Main:Main:Error]:
+  ):
+  HTTP.request(
+   url: "http://localhost:${port}/reject":
+   credentials: "same-origin":
+   onResponse: [Main:Main:Response]:
+   onError: [Main:Main:Rejected]:
+  ):
+  Websocket.connect(`).replace(' noticed brain Followup', ` noticed brain Binary[number Status, text Body] (Print("BINARY " + Status + " " + Body):)
+ noticed brain Rejected[text Message] (Print("REJECT " + Message):)
+ noticed brain Followup`);
 fs.writeFileSync(path.join(root,'Main.zsharp'),source);
 try {
-  const result = await new Promise((resolve,reject)=>{
-    const child=spawn(path.resolve('build/Release/zsharp.exe'),['run',path.join(root,'Main.zsharp')],{env:process.env});
-    let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
-    const timer=setTimeout(()=>{child.kill();reject(Error('network timeout: '+output));},15000);
-    child.on('exit',code=>{clearTimeout(timer);resolve({code,output});});child.on('error',reject);
-  });
-  assert.equal(result.code,0,result.output);
-  assert.match(result.output,/HTTP 404 network-ok/);
-  assert.match(result.output,/CANCEL Request cancelled/);
-  assert.match(result.output,/WS echo-ok/);
-  assert.match(result.output,/FOLLOWUP 200/);
-  assert.doesNotMatch(result.output,/ERROR /);
-  console.log('PASS: desktop HTTP status/body, cancellation, WebSocket connect/send/receive/close and callback lifetime');
-  const logs=[], errors=[], cleanup=[];
+  if (process.env.ZSHARP_BROWSER_ONLY!=='1') {
+    const result = await new Promise((resolve,reject)=>{
+      const child=spawn(process.env.ZSHARP_NATIVE||path.resolve('build/Release/zsharp.exe'),['run',path.join(root,'Main.zsharp')],{env:process.env});
+      let output='';child.stdout.on('data',b=>output+=b);child.stderr.on('data',b=>output+=b);
+      const timer=setTimeout(()=>{child.kill();reject(Error('network timeout: '+output));},15000);
+      child.on('exit',code=>{clearTimeout(timer);resolve({code,output});});child.on('error',reject);
+    });
+    assert.equal(result.code,0,result.output);
+    assert.match(result.output,/HTTP 404 network-ok/);
+    assert.match(result.output,/CANCEL Request cancelled/);
+    assert.match(result.output,/WS echo-ok/);
+    assert.match(result.output,/FOLLOWUP 200/);
+    assert.doesNotMatch(result.output,/ERROR /);
+    console.log('PASS: desktop HTTP status/body, cancellation, WebSocket connect/send/receive/close and callback lifetime');
+  }
+  const logs=[], errors=[], cleanup=[], optionsSeen=[];
+  const wasmFile=process.env.ZSHARP_BROWSER_WASM||'browser/dist/bzvm.wasm';
+  const loaderFile=process.env.ZSHARP_BROWSER_LOADER||'browser/bzvm.js';
   const origin=`http://127.0.0.1:${port}/`;
   const context={URL,TextEncoder,TextDecoder,WebAssembly,Uint8Array,DataView,
     AbortController,WebSocket,Headers,setTimeout,clearTimeout,
@@ -107,13 +135,14 @@ try {
     window:{addEventListener:(kind,fn)=>{if(kind==='pagehide')cleanup.push(fn);},dispatchEvent:()=>{}},
     CustomEvent:class {constructor(type,options){this.type=type;this.detail=options?.detail;}},
     console:{log:value=>logs.push(String(value)),error:(...values)=>errors.push(values.join(' '))},
-    fetch:async (url,options)=>String(url).endsWith('bzvm.wasm')?new Response(fs.readFileSync('browser/dist/bzvm.wasm')):
+    fetch:async (url,options)=>String(url).endsWith('bzvm.wasm')?new Response(fs.readFileSync(wasmFile)):
       String(url).endsWith('project.zsettings')?new Response(fs.readFileSync(path.join(root,'project.zsettings'))):
-      String(url).endsWith('Main.zsharp')?new Response(source):fetch(url,options)
+      String(url).endsWith('Main.zsharp')?new Response(browserSource):(optionsSeen.push({ url, options }),fetch(url,options))
   };
-  vm.runInNewContext(fs.readFileSync('browser/dist/bzvm.js','utf8'),context);
+  vm.runInNewContext(fs.readFileSync(loaderFile,'utf8'),context);
   const deadline=Date.now()+10000;
-  while(Date.now()<deadline&&(!logs.includes('WS echo-ok')||!logs.includes('FOLLOWUP 200'))&&!errors.length)
+  while(Date.now()<deadline&&(!logs.includes('WS echo-ok')||!logs.includes('FOLLOWUP 200')||
+    !logs.includes('BINARY 200 00a1fa00')||!logs.some(line=>line.startsWith('REJECT ')))&&!errors.length)
     await new Promise(resolve=>setTimeout(resolve,20));
   for(const fn of cleanup)fn();
   assert.deepEqual(errors,[]);
@@ -121,5 +150,12 @@ try {
   assert.ok(logs.includes('CANCEL Request cancelled'),logs.join('\n'));
   assert.ok(logs.includes('WS echo-ok'),logs.join('\n'));
   assert.ok(logs.includes('FOLLOWUP 200'),logs.join('\n'));
+  assert.ok(logs.includes('BINARY 200 00a1fa00'),logs.join('\n'));
+  assert.ok(logs.includes('REJECT HTTP credentials and redirects are restricted to the page origin'),logs.join('\n'));
+  const binary = optionsSeen.find(({url})=>String(url).endsWith('/binary')).options;
+  assert.deepEqual([binary.credentials,binary.mode,binary.redirect],['same-origin','same-origin','follow']);
+  const ordinary = optionsSeen.find(({url})=>String(url).endsWith('/missing')).options;
+  assert.deepEqual([ordinary.credentials,ordinary.mode,ordinary.redirect],['omit','cors','error']);
+  assert.ok(!optionsSeen.some(({url})=>String(url).endsWith('/reject')));
   console.log('PASS: real browser loader/WASM HTTP, cancellation and WebSocket callbacks against loopback server');
 } finally {server.closeAllConnections();server.close();fs.rmSync(root,{recursive:true,force:true});}

@@ -18,6 +18,8 @@ jobs:
   android-core:
     name: Android arm64 language-core compile (not an APK)
     runs-on: ubuntu-24.04
+    env:
+      ZSHARP_ANDROID_NDK_VERSION: 30.0.16248370
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -27,13 +29,13 @@ jobs:
           packages: 'platform-tools'
       - name: Install Android NDK
         shell: bash
-        run: sdkmanager --install 'ndk;27.0.12077973'
+        run: sdkmanager --install "ndk;$ZSHARP_ANDROID_NDK_VERSION"
       - name: Cross-compile the portable language core
         shell: bash
         run: |
           sdk_root="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           cmake -S . -B build-android-core \
-            -DCMAKE_TOOLCHAIN_FILE="$sdk_root/ndk/27.0.12077973/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_TOOLCHAIN_FILE="$sdk_root/ndk/$ZSHARP_ANDROID_NDK_VERSION/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-26 \
             -DCMAKE_BUILD_TYPE=Release \
@@ -60,7 +62,7 @@ jobs:
         run: rustc --version
       - name: Configure Rust interoperability test
         shell: pwsh
-        run: cmake -S . -B build-rust -DBUILD_TESTING=ON -DZSHARP_BUILD_GAME_RUNTIME=OFF
+        run: cmake -S . -B build-rust -T ClangCL -DBUILD_TESTING=ON -DZSHARP_BUILD_GAME_RUNTIME=OFF
       - name: Build Rust bridge and ZVM
         shell: pwsh
         run: cmake --build build-rust --config Release --target zsharp zsharp_test_rust_module --parallel
@@ -127,7 +129,7 @@ jobs:
         shell: bash
         run: >-
           sudo apt-get update && sudo apt-get install -y
-          build-essential pkg-config ninja-build
+          build-essential clang-18 pkg-config ninja-build
           libasound2-dev libpulse-dev libaudio-dev libfribidi-dev
           libjack-dev libsndio-dev libx11-dev libxext-dev libxrandr-dev
           libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev
@@ -159,8 +161,17 @@ jobs:
             "-DBUILD_TESTING=OFF",
             "-DZSHARP_BUILD_GAME_RUNTIME=ON"
           )
-          if ("${{ matrix.platform }}".StartsWith("macos-")) {
-            $arguments += "-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0"
+          if ("${{ matrix.platform }}".StartsWith("windows-")) {
+            $arguments += "-T", "ClangCL"
+          } elseif ("${{ matrix.platform }}".StartsWith("linux-")) {
+            $arguments += "-DCMAKE_C_COMPILER=clang-18", "-DCMAKE_CXX_COMPILER=clang++-18"
+          } elseif ("${{ matrix.platform }}".StartsWith("macos-")) {
+            $llvm = brew --prefix llvm@18
+            $sdk = xcrun --show-sdk-path
+            $arguments += "-DCMAKE_C_COMPILER=$llvm/bin/clang",
+                          "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++",
+                          "-DCMAKE_OSX_SYSROOT=$sdk",
+                          "-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0"
           }
           cmake @arguments
 

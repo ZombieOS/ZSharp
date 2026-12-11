@@ -1,0 +1,9 @@
+zsharp = type.settings
+Project: "Inverse Trig Regression":
+PID: "inverse_trig_regression":
+Version: [1.5.0.0]:
+Authors: ["Z# Tests"]:
+Description: "Inverse trigonometry in Z#.":
+ZSharp: [1.5.0.0]:
+Dependencies (
+):

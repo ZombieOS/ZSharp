@@ -1,0 +1,16 @@
+zsharp = type.object
+
+noticed object Mode[] (
+ shape: button:
+ scaleX: 0.0032:
+ scaleY: 0.0032:
+ text: "MODE LAN":
+ width: 300:
+ height: 56:
+ fontSize: 20:
+ color: #1D5067:
+ hoverColor: #2B6A85:
+ event(
+  left: "RelayGame:RelayGame:Mode":
+ )
+)

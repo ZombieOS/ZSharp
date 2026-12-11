@@ -1,6 +1,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "package.h"
+#include "web_env.h"
 #include "package_ignore.h"
 #include "package_executable.h"
 
@@ -8,10 +9,13 @@
 
 #include "hash.h"
 #include "project.h"
+#include "quest_c_module.h"
 #include "settings.h"
 #include "zsharp.h"
 #include "updater.h"
+#include "zattributes.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -24,10 +28,12 @@
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
+#include <wchar.h>
 #include <windows.h>
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -38,6 +44,8 @@
 #define PACKAGE_MAX_FILES 100000u
 #define PACKAGE_MAX_TEXT (1024u * 1024u)
 #define PACKAGE_MAX_TOTAL (32ull * 1024ull * 1024ull * 1024ull)
+#define ADDON_MAX_PID 128u
+#define ADDON_MAX_MANIFEST 256u
 #define SOURCE_ZIP_COMMENT "ZSHARP-UNBYTECODED-1"
 
 typedef struct PackageFile {
@@ -47,6 +55,7 @@ typedef struct PackageFile {
     unsigned char hash[ZSHARP_SHA256_SIZE];
     uint32_t zip_crc;
     uint32_t zip_offset;
+    int generated;
 } PackageFile;
 
 typedef struct PackageFileList {
@@ -55,10 +64,40 @@ typedef struct PackageFileList {
     size_t capacity;
 } PackageFileList;
 
+typedef struct PackageRules {
+    ZSharpPackageIgnore ignore;
+    ZSharpAttributes attributes;
+    unsigned target;
+    int source_dependency;
+    int universal_source;
+} PackageRules;
+
+typedef struct BytecodedBuild {
+    ZSharpPackageKind kind;
+    unsigned target;
+    const char *quest_payload;
+    const char *android_payload;
+    int transient;
+} BytecodedBuild;
+
+typedef struct PackageFileScope {
+    const char *root;
+    const PackageRules *rules;
+} PackageFileScope;
+
+static int prepare_package_dependencies(const char *root, const PackageRules *rules,
+                                        char *error, size_t error_size);
 static int make_directories(const char *path, char *error,
                             size_t error_size);
 static int safe_relative_path(const char *path);
+static int safe_project_id(const char *id);
 static int remove_tree(const char *directory, char *error, size_t error_size);
+static int source_cache_path(const char *base, const char *path, int directory,
+                             int *exists, char *error, size_t error_size);
+static FILE *source_cache_temporary(const char *target, char **path);
+static FILE *source_cache_open(const char *path);
+static int source_cache_replace(const char *temporary, const char *target,
+                                char *error, size_t error_size);
 
 static void package_error(char *error, size_t error_size,
                           const char *format, ...) {
@@ -74,6 +113,78 @@ static char *copy_text(const char *text) {
     char *copy = (char *)malloc(length + 1);
     if (copy != NULL) memcpy(copy, text, length + 1);
     return copy;
+}
+
+#ifdef _WIN32
+/* Normalize before adding the extended prefix. Keep ordinary paths in package
+ * metadata and diagnostics and use the wide form only for Windows file I/O. */
+static wchar_t *package_windows_path(const char *path) {
+    int length = MultiByteToWideChar(CP_ACP, 0, path, -1, NULL, 0);
+    if (length == 0) return NULL;
+    wchar_t *input = malloc((size_t)length * sizeof(*input));
+    if (input == NULL) { SetLastError(ERROR_OUTOFMEMORY); return NULL; }
+    MultiByteToWideChar(CP_ACP, 0, path, -1, input, length);
+    for (wchar_t *cursor = input; *cursor != L'\0'; cursor++)
+        if (*cursor == L'/') *cursor = L'\\';
+    if (wcsncmp(input, L"\\\\?\\", 4) == 0) return input;
+    DWORD capacity = GetFullPathNameW(input, 0, NULL, NULL);
+    wchar_t *full = capacity == 0 ? NULL : malloc(((size_t)capacity + 8) * sizeof(*full));
+    if (full == NULL) {
+        DWORD failure = capacity == 0 ? GetLastError() : ERROR_OUTOFMEMORY;
+        free(input);
+        SetLastError(failure);
+        return NULL;
+    }
+    wchar_t *absolute = full + 8;
+    DWORD count = GetFullPathNameW(input, capacity, absolute, NULL);
+    DWORD failure = count >= capacity ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
+    free(input);
+    if (count == 0 || count >= capacity) {
+        free(full);
+        SetLastError(failure);
+        return NULL;
+    }
+    int unc = absolute[0] == L'\\' && absolute[1] == L'\\';
+    size_t prefix = unc ? 8 : 4, skip = unc ? 2 : 0;
+    wmemmove(full + prefix, absolute + skip, (size_t)count + 1 - skip);
+    wmemcpy(full, unc ? L"\\\\?\\UNC\\" : L"\\\\?\\", prefix);
+    return full;
+}
+
+static DWORD package_file_attributes(const char *path) {
+    wchar_t *wide = package_windows_path(path);
+    if (wide == NULL) return INVALID_FILE_ATTRIBUTES;
+    DWORD attributes = GetFileAttributesW(wide);
+    DWORD failure = GetLastError();
+    free(wide);
+    SetLastError(failure);
+    return attributes;
+}
+
+static int package_create_directory(const char *path) {
+    wchar_t *wide = package_windows_path(path);
+    if (wide == NULL) return 0;
+    int ok = CreateDirectoryW(wide, NULL);
+    DWORD failure = GetLastError();
+    free(wide);
+    SetLastError(failure);
+    return ok;
+}
+#endif
+
+static int remove_package_file(const char *path) {
+#ifdef _WIN32
+    wchar_t *wide = package_windows_path(path);
+    int ok = wide != NULL && DeleteFileW(wide) != 0;
+    free(wide);
+    return ok;
+#else
+    return remove(path) == 0;
+#endif
+}
+
+static void remove_temporary(const char *path) {
+    (void)remove_package_file(path);
 }
 
 static char *join_path(const char *left, const char *right) {
@@ -110,6 +221,57 @@ static char *append_relative(const char *left, const char *right) {
     return result;
 }
 
+static int package_rule_matches(const PackageRules *rules, const char *path, int directory) {
+    int excluded = zsharp_package_ignore_match(&rules->ignore, path, directory);
+    return excluded != 0 ? excluded :
+        zsharp_attributes_excludes(&rules->attributes, path, directory, rules->target);
+}
+
+static char normalized_separator(char character) {
+#ifdef _WIN32
+    if (character == '\\') return '/';
+#endif
+    return character;
+}
+
+static const char *path_relative_to_root(const char *root, const char *path) {
+    size_t root_length = strlen(root);
+    if (root_length > 0 && normalized_separator(root[root_length - 1]) == '/') root_length--;
+    for (size_t index = 0; index < root_length; index++) {
+        if (*path == '\0') return NULL;
+        char left = normalized_separator(*root++);
+        char right = normalized_separator(*path++);
+#ifdef _WIN32
+        if (tolower((unsigned char)left) != tolower((unsigned char)right)) return NULL;
+#else
+        if (left != right) return NULL;
+#endif
+    }
+    return normalized_separator(*path) == '/' ? path + 1 : NULL;
+}
+
+static int source_excluded_for_target(void *data, const char *path, int directory) {
+    const PackageFileScope *scope = data;
+    if (scope->rules->target == 0) return 0;
+    const char *relative_path = path_relative_to_root(scope->root, path);
+    if (relative_path == NULL) return 0;
+    char *relative = copy_text(relative_path);
+    if (relative == NULL) return -1;
+    for (char *cursor = relative; *cursor != '\0'; cursor++)
+        *cursor = normalized_separator(*cursor);
+    int excluded = zsharp_attributes_excludes(&scope->rules->attributes, relative,
+                                              directory, scope->rules->target);
+    for (char *cursor = relative; excluded == 0 && *cursor != '\0'; cursor++) {
+        if (*cursor != '/') continue;
+        *cursor = '\0';
+        excluded = zsharp_attributes_excludes(&scope->rules->attributes, relative,
+                                               1, scope->rules->target);
+        *cursor = '/';
+    }
+    free(relative);
+    return excluded;
+}
+
 static int ends_with(const char *text, const char *suffix) {
     size_t text_length = strlen(text);
     size_t suffix_length = strlen(suffix);
@@ -117,16 +279,169 @@ static int ends_with(const char *text, const char *suffix) {
            strcmp(text + text_length - suffix_length, suffix) == 0;
 }
 
+static int is_addon(ZSharpPackageKind kind) {
+    return kind == ZSHARP_PACKAGE_MOD || kind == ZSHARP_PACKAGE_DLC;
+}
+
+static int addon_fold_compare(const char *a, const char *b) {
+    while (*a && *b) {
+        unsigned char x = (unsigned char)*a++, y = (unsigned char)*b++;
+        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
+        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
+        if (x != y) return (int)x - y;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+static int addon_path_compare(const char *a, const char *b) {
+    int first = strcmp(a, ZSHARP_PACKAGE_ADDON_MANIFEST) == 0;
+    int second = strcmp(b, ZSHARP_PACKAGE_ADDON_MANIFEST) == 0;
+    return first != second ? second - first : addon_fold_compare(a, b);
+}
+
+static int addon_ends_with(const char *path, const char *suffix) {
+    size_t path_size = strlen(path), suffix_size = strlen(suffix);
+    return path_size >= suffix_size && addon_fold_compare(path + path_size - suffix_size, suffix) == 0;
+}
+
+static int addon_path_allowed(const char *path, int compiled) {
+    static const char modules[] = ZSHARP_PACKAGE_MODULE_DIRECTORY "/";
+    static const char *const unsafe_suffixes[] = {
+        ".a", ".apk", ".app", ".bat", ".class", ".cmd", ".com", ".cpl", ".dll", ".dylib", ".elf",
+        ".exe", ".hta", ".jar", ".js", ".lnk", ".lua", ".msi", ".node", ".pif", ".ps1", ".py",
+        ".pyc", ".pyd", ".rb", ".scr", ".sh", ".so", ".wasm",
+        ".vbs", ".zapp", ".zbc", ".zdlc", ".zgame", ".zgo", ".zmod", ".zpackage"
+    };
+    const char *cursor = path;
+    if (!safe_relative_path(path)) return 0;
+    if (compiled && strncmp(path, modules, sizeof(modules) - 1) == 0) {
+        cursor += sizeof(modules) - 1;
+        compiled = 1;
+        if (!ends_with(cursor, ".zsharp.zbc")) return 0;
+    } else {
+        compiled = 0;
+    }
+    const char *first = cursor;
+    while (*cursor) {
+        char component[256];
+        size_t length = strcspn(cursor, "/");
+        if (length >= sizeof(component) || *cursor == '.' ||
+            strspn(cursor, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-. /") < length)
+            return 0;
+        memcpy(component, cursor, length);
+        component[length] = '\0';
+        if (zsharp_dotenv_name(component) ||
+            (cursor == first && addon_fold_compare(component, "Dependencies") == 0))
+            return 0;
+        cursor += length;
+        if (*cursor) cursor++;
+    }
+    if (compiled) return 1;
+    if (addon_ends_with(path, ZSHARP_SOURCE_EXTENSION))
+        return ends_with(path, ZSHARP_SOURCE_EXTENSION);
+    for (size_t i = 0; i < sizeof(unsafe_suffixes) / sizeof(*unsafe_suffixes); ++i) {
+        if (addon_ends_with(path, unsafe_suffixes[i])) return 0;
+    }
+    if (addon_ends_with(path, ".zsmod")) return 0;
+    if (addon_ends_with(path, ".zsettings")) return strcmp(path, ZSHARP_SETTINGS_FILE) == 0;
+    if (addon_fold_compare(path, ZSHARP_PACKAGE_ADDON_MANIFEST) == 0)
+        return strcmp(path, ZSHARP_PACKAGE_ADDON_MANIFEST) == 0;
+    return 1;
+}
+
+static int safe_addon_id(const char *id) {
+    return id && safe_project_id(id) && strlen(id) <= ADDON_MAX_PID &&
+           safe_relative_path(id);
+}
+
+static int validate_addon_settings(const ZSharpSettings *settings, char *error, size_t size) {
+    if (ZSHARP_VERSION_MAJOR < 2 || settings->zsharp_version[0] < 2) {
+        package_error(error, size, "game add-ons require Z# 2 and ZSharp: [2.0.0.0]: or newer");
+        return 0;
+    }
+    if (settings->has_window || settings->game_start_scene || settings->native_target_count ||
+        settings->dependency_count || settings->splash_count || settings->has_launch_at_start) {
+        package_error(error, size, "game add-ons cannot declare startup, native targets, or dependencies");
+        return 0;
+    }
+    if (!safe_addon_id(settings->project_id)) {
+        package_error(error, size, "invalid add-on PID");
+        return 0;
+    }
+    return 1;
+}
+
+static char *parse_addon_manifest(const char *content, size_t length, const char *project_id,
+                                  char *error, size_t error_size) {
+    char pid[ADDON_MAX_PID + 1];
+    if (memchr(content, '\0', length) == NULL) {
+        while (length && strchr(" \t\r\n", *content)) {
+            content++;
+            length--;
+        }
+        while (length && strchr(" \t\r\n", content[length - 1])) length--;
+        if (length > 0 && length <= ADDON_MAX_PID) {
+            memcpy(pid, content, length);
+            pid[length] = '\0';
+            if (safe_addon_id(pid) && strcmp(pid, project_id) != 0) {
+                char *result = copy_text(pid);
+                if (result == NULL) package_error(error, error_size, "out of memory");
+                return result;
+            }
+        }
+    }
+    package_error(error, error_size, "%s must contain one target game PID different from the add-on PID",
+                  ZSHARP_PACKAGE_ADDON_MANIFEST);
+    return NULL;
+}
+
+static int exclude_native_module(const PackageRules *rules, const char *name) {
+    if (rules->source_dependency || rules->universal_source) return 0;
+    if (rules->target != ZSHARP_BUILD_SXR &&
+        (ends_with(name, ZSHARP_QUEST_C_MODULE_SUFFIX) || ends_with(name, ZSHARP_QUEST_CPP_MODULE_SUFFIX)))
+        return 1;
+    return rules->target != 0 &&
+           (ends_with(name, ".zc.dll") || ends_with(name, ".zc.so") ||
+            ends_with(name, ".zc.dylib") || ends_with(name, ".zcpp.dll") ||
+            ends_with(name, ".zcpp.so") || ends_with(name, ".zcpp.dylib"));
+}
+
+static int is_variant_directory(const char *name) {
+#ifdef _WIN32
+    return _stricmp(name, ".zsharp-targets") == 0;
+#else
+    return strcasecmp(name, ".zsharp-targets") == 0;
+#endif
+}
+
 static int ignored_directory(const char *name) {
+    if (zsharp_dotenv_name(name)) return 1;
+    if (is_variant_directory(name)) return 1;
+#ifdef _WIN32
+    if (_stricmp(name, ".ztemp") == 0 || _stricmp(name, ".zsharp-bytecode") == 0)
+        return 1;
+#else
+    if (strcmp(name, ".ztemp") == 0 || strcmp(name, ".zsharp-bytecode") == 0)
+        return 1;
+#endif
     return strstr(name, ".install-") != NULL || strcmp(name, ".git") == 0 || strcmp(name, ".godot") == 0 || strcmp(name, "build") == 0 ||
            strcmp(name, "Packages") == 0 || strcmp(name, ".gradle") == 0 ||
            strcmp(name, ".idea") == 0;
 }
 
 static int ignored_file(const char *name) {
-    return strcmp(name, ".zignore") == 0 || ends_with(name, ".zapp") || ends_with(name, ".zgame") ||
+    return zsharp_dotenv_name(name) || is_variant_directory(name) || strcmp(name, ".ztemp") == 0 || strcmp(name, ".zsharp-bytecode") == 0 ||
+           strcmp(name, ".zignore") == 0 || strcmp(name, ".zattributes") == 0 ||
+           ends_with(name, ".zapp") || ends_with(name, ".zgame") ||
+           addon_ends_with(name, ".zmod") || addon_ends_with(name, ".zdlc") ||
            ends_with(name, ".zpackage") || ends_with(name, ".zbc") ||
+           strstr(name, ".zsharp-tmp-") != NULL ||
            strncmp(name, ".zsharp-dependency-lock-", 24) == 0 || ends_with(name, ".tmp");
+}
+
+static int preserve_build_rule(const PackageRules *rules, const char *relative, const char *name) {
+    return rules->universal_source && relative[0] == '\0' &&
+           (strcmp(name, ".zignore") == 0 || strcmp(name, ".zattributes") == 0);
 }
 
 static int get_file_size(const char *path, uint64_t *size) {
@@ -145,6 +460,7 @@ static int get_file_size(const char *path, uint64_t *size) {
 static void file_list_free(PackageFileList *list) {
     size_t index;
     for (index = 0; index < list->count; index++) {
+        if (list->items[index].generated) remove(list->items[index].absolute);
         free(list->items[index].relative);
         free(list->items[index].absolute);
     }
@@ -185,9 +501,34 @@ static int file_list_append(PackageFileList *list, char *relative,
     return 1;
 }
 
+static int append_game_variant(PackageFileList *files, const char *relative, const char *variant_path,
+                                const ZSharpSettings *settings, char *error, size_t error_size) {
+    ZSharpPackageInfo variant;
+    if (!zsharp_package_read_info(variant_path, &variant, error, error_size)) return 0;
+    int matches = variant.kind == ZSHARP_PACKAGE_GAME &&
+                  strcmp(variant.project_id, settings->project_id) == 0 &&
+                  strcmp(variant.project_name, settings->project_name) == 0 &&
+                  memcmp(variant.version, settings->version, sizeof(variant.version)) == 0;
+    zsharp_package_info_free(&variant);
+    if (!matches) {
+        package_error(error, error_size, "project settings changed between the platform builds");
+        return 0;
+    }
+    char *name = copy_text(relative);
+    char *path = copy_text(variant_path);
+    int ok = name != NULL && path != NULL;
+    if (!ok) package_error(error, error_size, "out of memory adding a platform build");
+    else ok = file_list_append(files, name, path, error, error_size);
+    if (!ok) {
+        free(name);
+        free(path);
+    }
+    return ok;
+}
+
 #ifdef _WIN32
 static int collect_files(const char *root, const char *relative,
-                         const ZSharpPackageIgnore *ignore, PackageFileList *list, char *error,
+                         const PackageRules *rules, PackageFileList *list, char *error,
                          size_t error_size) {
     char *directory = relative[0] == '\0' ? copy_text(root)
                                            : join_path(root, relative);
@@ -215,12 +556,13 @@ static int collect_files(const char *root, const char *relative,
     do {
         char *child_relative;
         char *child_absolute;
+        int is_directory = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        int build_rule = !is_directory && preserve_build_rule(rules, relative, entry.cFileName);
         if (strcmp(entry.cFileName, ".") == 0 ||
             strcmp(entry.cFileName, "..") == 0) continue;
-        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-            ignored_directory(entry.cFileName)) continue;
-        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
-            ignored_file(entry.cFileName)) continue;
+        if (is_directory && ignored_directory(entry.cFileName)) continue;
+        if (!is_directory && !build_rule &&
+            (ignored_file(entry.cFileName) || exclude_native_module(rules, entry.cFileName))) continue;
         if (relative[0] == '\0' && strcmp(entry.cFileName, ".zsharp-dependency-complete") == 0) continue;
         if ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
             continue;
@@ -234,16 +576,15 @@ static int collect_files(const char *root, const char *relative,
             break;
         }
         {
-            int excluded = zsharp_package_ignore_match(ignore, child_relative,
-                (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+            int excluded = !build_rule ? package_rule_matches(rules, child_relative, is_directory) : 0;
             if (excluded) {
                 free(child_relative); free(child_absolute);
-                if (excluded < 0) { package_error(error, error_size, "out of memory applying .zignore"); ok = 0; break; }
+                if (excluded < 0) { package_error(error, error_size, "out of memory applying package exclusions"); ok = 0; break; }
                 continue;
             }
         }
-        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            ok = collect_files(root, child_relative, ignore, list, error, error_size);
+        if (is_directory) {
+            ok = collect_files(root, child_relative, rules, list, error, error_size);
             free(child_relative);
             free(child_absolute);
         } else if (!file_list_append(list, child_relative, child_absolute,
@@ -259,7 +600,7 @@ static int collect_files(const char *root, const char *relative,
 }
 #else
 static int collect_files(const char *root, const char *relative,
-                         const ZSharpPackageIgnore *ignore, PackageFileList *list, char *error,
+                         const PackageRules *rules, PackageFileList *list, char *error,
                          size_t error_size) {
     char *directory = relative[0] == '\0' ? copy_text(root)
                                            : join_path(root, relative);
@@ -297,20 +638,22 @@ static int collect_files(const char *root, const char *relative,
             free(child_absolute);
             continue;
         }
+        int build_rule = S_ISREG(status.st_mode) && preserve_build_rule(rules, relative, entry->d_name);
         {
-            int excluded = zsharp_package_ignore_match(ignore, child_relative, S_ISDIR(status.st_mode));
+            int excluded = !build_rule ? package_rule_matches(rules, child_relative, S_ISDIR(status.st_mode)) : 0;
             if (excluded) {
                 free(child_relative); free(child_absolute);
-                if (excluded < 0) { package_error(error, error_size, "out of memory applying .zignore"); ok = 0; break; }
+                if (excluded < 0) { package_error(error, error_size, "out of memory applying package exclusions"); ok = 0; break; }
                 continue;
             }
         }
         if (S_ISDIR(status.st_mode)) {
             if (!ignored_directory(entry->d_name))
-                ok = collect_files(root, child_relative, ignore, list, error, error_size);
+                ok = collect_files(root, child_relative, rules, list, error, error_size);
             free(child_relative);
             free(child_absolute);
-        } else if (S_ISREG(status.st_mode) && !ignored_file(entry->d_name)) {
+        } else if (S_ISREG(status.st_mode) && (build_rule || (!ignored_file(entry->d_name) &&
+                   !exclude_native_module(rules, entry->d_name)))) {
             if (!file_list_append(list, child_relative, child_absolute,
                                   error, error_size)) {
                 free(child_relative);
@@ -333,17 +676,15 @@ static int require_packaged_file(const PackageFileList *files, const char *relat
     size_t i;
     for (i = 0; i < files->count; i++)
         if (!strcmp(files->items[i].relative, relative)) return 1;
-    package_error(error, error_size, "required package file '%s' is missing or excluded by .zignore", relative);
+    package_error(error, error_size, "required package file '%s' is missing or excluded by .zignore or .zattributes", relative);
     return 0;
 }
 
 static int collect_package_files(const char *root, const ZSharpSettings *settings,
+                                 const PackageRules *rules,
                                  PackageFileList *files, char *error, size_t error_size) {
-    ZSharpPackageIgnore ignore = {0};
     size_t i;
-    int ok = zsharp_package_ignore_load(&ignore, root, error, error_size) &&
-        collect_files(root, "", &ignore, files, error, error_size);
-    zsharp_package_ignore_free(&ignore);
+    int ok = collect_files(root, "", rules, files, error, error_size);
     if (!ok || !require_packaged_file(files, "project.zsettings", error, error_size)) return 0;
     if (settings->has_window && settings->window_startup &&
         !require_packaged_file(files, settings->window_startup, error, error_size)) return 0;
@@ -356,9 +697,52 @@ static int collect_package_files(const char *root, const ZSharpSettings *setting
     return 1;
 }
 
+static int package_rules_load(PackageRules *rules, const char *root,
+                              const ZSharpSettings *settings, char *error, size_t error_size) {
+    if (rules->target == ZSHARP_BUILD_SXR && !settings->xr_allowed) {
+        package_error(error, error_size, "SXR packages require XR: true in AllowedDevices");
+        return 0;
+    }
+    if (rules->target == ZSHARP_BUILD_SXR && settings->native_target_count != 0) {
+        package_error(error, error_size, "SXR packages cannot use a desktop Native target");
+        return 0;
+    }
+    if (rules->target == ZSHARP_BUILD_ANDROID) {
+        if ((settings->allowed_devices & ZSHARP_DEVICE_ANDROID) == 0) {
+            package_error(error, error_size, "Android packages require Android: true in AllowedDevices");
+            return 0;
+        }
+        if (settings->xr_required || settings->native_target_count != 0) {
+            package_error(error, error_size, "Android phone packages cannot require XR or use a desktop Native target");
+            return 0;
+        }
+    }
+    return zsharp_package_ignore_load(&rules->ignore, root, error, error_size) &&
+           zsharp_attributes_load(root, &rules->attributes, error, error_size);
+}
+
+static void package_rules_free(PackageRules *rules) {
+    zsharp_package_ignore_free(&rules->ignore);
+    zsharp_attributes_free(&rules->attributes);
+}
+
+static int variant_rank(const char *relative) {
+    if (strcmp(relative, ZSHARP_PACKAGE_QUEST_VARIANT) == 0) return 0;
+    if (strcmp(relative, ZSHARP_PACKAGE_ANDROID_VARIANT) == 0) return 1;
+    return 2;
+}
+
 static int compare_files(const void *left, const void *right) {
-    return strcmp(((const PackageFile *)left)->relative,
-                  ((const PackageFile *)right)->relative);
+    const char *first = ((const PackageFile *)left)->relative;
+    const char *second = ((const PackageFile *)right)->relative;
+    int order = variant_rank(first) - variant_rank(second);
+    if (order != 0) return order;
+    return strcmp(first, second);
+}
+
+static int compare_addon_files(const void *left, const void *right) {
+    return addon_path_compare(((const PackageFile *)left)->relative,
+                              ((const PackageFile *)right)->relative);
 }
 
 static int write_u32(FILE *file, uint32_t value) {
@@ -424,26 +808,42 @@ static char *read_text(FILE *file) {
         free(text);
         return NULL;
     }
+    if (memchr(text, '\0', length) != NULL) {
+        free(text);
+        return NULL;
+    }
     text[length] = '\0';
     return text;
 }
 
-static int copy_file_to_stream(const char *path, FILE *output) {
-    FILE *input = fopen(path, "rb");
+static uint32_t crc32_update(uint32_t crc, const unsigned char *data, size_t length);
+
+static int copy_package_file(const PackageFile *item, FILE *output, int source_zip) {
+    FILE *input = fopen(item->absolute, "rb");
     unsigned char buffer[64 * 1024];
-    size_t count;
+    unsigned char digest[ZSHARP_SHA256_SIZE];
+    ZSharpSha256 sha;
+    uint32_t crc = 0;
+    uint64_t remaining = item->size;
+    int ok = 1;
     if (input == NULL) return 0;
-    while ((count = fread(buffer, 1, sizeof(buffer), input)) != 0) {
-        if (fwrite(buffer, 1, count, output) != count) {
-            fclose(input);
-            return 0;
+    if (!source_zip) zsharp_sha256_init(&sha);
+    while (remaining != 0) {
+        size_t count = remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
+        if (fread(buffer, 1, count, input) != count ||
+            fwrite(buffer, 1, count, output) != count) {
+            ok = 0;
+            break;
         }
+        if (source_zip) crc = crc32_update(crc, buffer, count);
+        else zsharp_sha256_update(&sha, buffer, count);
+        remaining -= count;
     }
-    if (ferror(input)) {
-        fclose(input);
-        return 0;
-    }
-    return fclose(input) == 0;
+    if (ok) ok = fgetc(input) == EOF && !ferror(input);
+    if (fclose(input) != 0 || !ok) return 0;
+    if (source_zip) return crc == item->zip_crc;
+    zsharp_sha256_final(&sha, digest);
+    return memcmp(digest, item->hash, sizeof(digest)) == 0;
 }
 
 static uint32_t crc32_update(uint32_t crc, const unsigned char *data,
@@ -503,34 +903,897 @@ static int crc32_file(const char *path, uint32_t *crc) {
     return 1;
 }
 
-static int validate_sources(const PackageFileList *files,
+typedef struct PackageSourceCache {
+    const char *root;
+    const PackageFileScope *scope;
+    const PackageFileList *addon_files;
+    char *directory;
+    size_t hits;
+    size_t parsed;
+    size_t function_hits;
+    size_t function_stores;
+    int has_dynamic_syntax;
+} PackageSourceCache;
+
+static int parse_addon_source(const PackageFile *item, ZSharpProgram *program,
+                              ZSharpDiagnostic *diagnostic, char *error, size_t error_size);
+
+#ifdef ZSHARP_PARSER_CACHE_ID
+static char *package_function_path(const PackageSourceCache *cache, const char *key) {
+    static const char compiler[] = ZSHARP_PARSER_CACHE_ID;
+    ZSharpSha256 hash;
+    unsigned char digest[ZSHARP_SHA256_SIZE];
+    char name[sizeof("function-") + ZSHARP_SHA256_SIZE * 2 + sizeof(".zbc")] = "function-";
+    zsharp_sha256_init(&hash);
+    zsharp_sha256_update(&hash, compiler, sizeof(compiler));
+    zsharp_sha256_update(&hash, key, strlen(key));
+    zsharp_sha256_final(&hash, digest);
+    zsharp_hash_hex(digest, name + sizeof("function-") - 1);
+    strcat(name, ".zbc");
+    return join_path(cache->directory, name);
+}
+
+static int load_package_function(void *data, const char *key, ZSharpFunction *function) {
+    PackageSourceCache *cache = data;
+    char *entry = package_function_path(cache, key);
+    int ok = entry != NULL &&
+             source_cache_path(cache->root, entry, 0, NULL, NULL, 0) &&
+             zsharp_bytecode_read_cached_function(entry, key, function);
+    free(entry);
+    if (ok) cache->function_hits++;
+    return ok;
+}
+
+static void store_package_function(void *data, const char *key, const ZSharpFunction *function) {
+    PackageSourceCache *cache = data;
+    char *entry = package_function_path(cache, key);
+    char *temporary = NULL;
+    FILE *file;
+    if (entry == NULL) return;
+    if (source_cache_path(cache->root, entry, 0, NULL, NULL, 0)) {
+        file = source_cache_temporary(entry, &temporary);
+        if (file != NULL) {
+            if (fclose(file) == 0 && zsharp_bytecode_write_cached_function(temporary, key, function) &&
+                source_cache_path(cache->root, entry, 0, NULL, NULL, 0) &&
+                source_cache_replace(temporary, entry, NULL, 0))
+                cache->function_stores++;
+            remove_temporary(temporary);
+            free(temporary);
+        }
+    }
+    free(entry);
+}
+#endif
+
+static int parse_package_source(PackageSourceCache *cache, const char *path,
+                                const unsigned char *known_hash,
+                                ZSharpProgram *program, ZSharpDiagnostic *diagnostic,
+                                char *error, size_t error_size) {
+    int ok, cacheable;
+    const ZSharpFunctionCache *function_cache = NULL;
+#ifdef ZSHARP_PARSER_CACHE_ID
+    unsigned char file_hash[ZSHARP_SHA256_SIZE], path_hash[ZSHARP_SHA256_SIZE];
+    char slot[ZSHARP_SHA256_SIZE * 2 + sizeof(".zbc")];
+    char key[sizeof(ZSHARP_PARSER_CACHE_ID) + ZSHARP_SHA256_SIZE * 2];
+    char *entry = NULL;
+    ZSharpFunctionCache functions = { cache, load_package_function, store_package_function };
+    if (cache->directory != NULL &&
+        (known_hash != NULL || zsharp_sha256_file(path, file_hash))) {
+        if (known_hash == NULL) known_hash = file_hash;
+        zsharp_project_identity(path, path_hash);
+        zsharp_hash_hex(path_hash, slot);
+        strcat(slot, ".zbc");
+        memcpy(key, ZSHARP_PARSER_CACHE_ID, sizeof(ZSHARP_PARSER_CACHE_ID) - 1);
+        zsharp_hash_hex(known_hash, key + sizeof(ZSHARP_PARSER_CACHE_ID) - 1);
+        entry = join_path(cache->directory, slot);
+        if (entry != NULL) {
+            if (!source_cache_path(cache->root, entry, 0, NULL, NULL, 0)) {
+                free(entry);
+                entry = NULL;
+            } else if (zsharp_bytecode_read_cached(entry, key, program)) {
+                memset(diagnostic, 0, sizeof(*diagnostic));
+                free(program->project_id);
+                program->project_id = NULL;
+                memset(program->project_identity, 0, sizeof(program->project_identity));
+                memset(program->build_hash, 0, sizeof(program->build_hash));
+                cache->hits++;
+                free(entry);
+                return 1;
+            } else function_cache = &functions;
+        }
+    }
+#endif
+    cache->parsed++;
+    ok = zsharp_project_parse_uncached(path, program, diagnostic, error,
+                                       error_size, known_hash, &cacheable, function_cache);
+    if (ok && !cacheable) cache->has_dynamic_syntax = 1;
+#ifdef ZSHARP_PARSER_CACHE_ID
+    if (ok && cacheable && entry != NULL) {
+        char *temporary = NULL;
+        FILE *reserved = source_cache_temporary(entry, &temporary);
+        if (reserved != NULL) {
+            if (fclose(reserved) == 0 &&
+                zsharp_bytecode_write(temporary, program, key, NULL, NULL, NULL, 0) &&
+                source_cache_path(cache->root, entry, 0, NULL, NULL, 0))
+                source_cache_replace(temporary, entry, NULL, 0);
+            remove_temporary(temporary);
+            free(temporary);
+        }
+    }
+    free(entry);
+#endif
+    return ok;
+}
+
+static int parse_package_import(void *data, const char *path, ZSharpProgram *program,
+                                ZSharpDiagnostic *diagnostic, char *error,
+                                size_t error_size) {
+    PackageSourceCache *cache = data;
+    if (cache->addon_files != NULL) {
+        const char *relative = path_relative_to_root(cache->root, path);
+        if (relative != NULL) {
+            for (size_t i = 0; i < cache->addon_files->count; ++i) {
+                const PackageFile *item = &cache->addon_files->items[i];
+                const char *requested = relative, *entry = item->relative;
+                while (*entry && normalized_separator(*requested) == *entry) {
+                    ++entry;
+                    ++requested;
+                }
+                if (!*entry && !*requested && ends_with(item->relative, ZSHARP_SOURCE_EXTENSION))
+                    return parse_addon_source(item, program, diagnostic, error, error_size);
+            }
+        }
+        memset(diagnostic, 0, sizeof(*diagnostic));
+        package_error(error, error_size, "an add-on can only use its own packaged script modules");
+        return 0;
+    }
+    int excluded = source_excluded_for_target((void *)cache->scope, path, 0);
+    if (excluded != 0) {
+        memset(diagnostic, 0, sizeof(*diagnostic));
+        if (excluded > 0)
+            package_error(error, error_size, "required script '%s' is excluded by .zattributes for %s", path,
+                          cache->scope->rules->target == ZSHARP_BUILD_SXR ? "SXR" : "Android");
+        else package_error(error, error_size, "out of memory applying package exclusions");
+        return 0;
+    }
+    return parse_package_source(cache, path, NULL, program, diagnostic, error, error_size);
+}
+
+static void prepare_package_source_cache(PackageSourceCache *cache, const char *root) {
+    cache->root = root;
+#ifdef ZSHARP_PARSER_CACHE_ID
+    cache->directory = join_path(root, ".ztemp");
+    if (cache->directory != NULL &&
+        !source_cache_path(root, cache->directory, 1, NULL, NULL, 0)) {
+        free(cache->directory);
+        cache->directory = NULL;
+    }
+#endif
+}
+
+static void finish_package_source_cache(PackageSourceCache *cache,
+                                       const ZSharpSourceCache *previous) {
+    zsharp_project_use_source_cache(previous);
+    if (getenv("ZSHARP_PACKAGE_PROFILE") != NULL) {
+        fprintf(stderr, "package source cache: hits=%zu, parsed=%zu\n",
+                cache->hits, cache->parsed);
+        fprintf(stderr, "package function cache: hits=%zu, stored=%zu\n",
+                cache->function_hits, cache->function_stores);
+    }
+    free(cache->directory);
+}
+
+typedef struct PackageStamp {
+    unsigned char input[ZSHARP_SHA256_SIZE];
+    unsigned char output[ZSHARP_SHA256_SIZE];
+} PackageStamp;
+
+static char *package_stamp_path(PackageSourceCache *cache, const char *output_path,
+                                const PackageFileList *files, ZSharpPackageKind kind,
+                                const char *startup, PackageStamp *stamp) {
+#ifdef ZSHARP_PARSER_CACHE_ID
+    static const char format[] = "zsharp-package-inputs-v2:" ZSHARP_PARSER_CACHE_ID;
+    ZSharpSha256 context;
+    unsigned char output_path_hash[ZSHARP_SHA256_SIZE];
+    unsigned char kind_tag = (unsigned char)kind;
+    char stamp_name[ZSHARP_SHA256_SIZE * 2 + sizeof(".package")];
+    if (cache->directory == NULL) return NULL;
+    zsharp_sha256_init(&context);
+    zsharp_sha256_update(&context, format, sizeof(format));
+    zsharp_sha256_update(&context, &kind_tag, sizeof(kind_tag));
+    for (size_t index = 0; index < files->count; index++) {
+        const PackageFile *file = &files->items[index];
+        if (file->generated) continue;
+        zsharp_sha256_update(&context, file->relative, strlen(file->relative) + 1);
+        zsharp_sha256_update(&context, file->hash, sizeof(file->hash));
+    }
+    if (startup != NULL) {
+        char *path = join_path(cache->root, startup);
+        unsigned char hash[ZSHARP_SHA256_SIZE];
+        int ok = path != NULL && zsharp_sha256_file(path, hash);
+        free(path);
+        if (!ok) return NULL;
+        zsharp_sha256_update(&context, startup, strlen(startup) + 1);
+        zsharp_sha256_update(&context, hash, sizeof(hash));
+    }
+    zsharp_sha256_final(&context, stamp->input);
+    zsharp_project_identity(output_path, output_path_hash);
+    zsharp_hash_hex(output_path_hash, stamp_name);
+    strcat(stamp_name, ".package");
+    return join_path(cache->directory, stamp_name);
+#else
+    (void)cache; (void)output_path; (void)files; (void)kind;
+    (void)startup; (void)stamp;
+    return NULL;
+#endif
+}
+
+static int package_stamp_matches(const char *path, const char *output_path,
+                                 const PackageStamp *current) {
+    FILE *file;
+    PackageStamp previous;
+    unsigned char existing[ZSHARP_SHA256_SIZE];
+    int ok;
+    if (path == NULL) return 0;
+    file = source_cache_open(path);
+    if (file == NULL) return 0;
+    ok = fread(&previous, 1, sizeof(previous), file) == sizeof(previous) &&
+         fgetc(file) == EOF && !ferror(file) &&
+         memcmp(previous.input, current->input, sizeof(current->input)) == 0;
+    if (fclose(file) != 0 || !ok) return 0;
+    return zsharp_sha256_file(output_path, existing) &&
+           memcmp(previous.output, existing, sizeof(existing)) == 0;
+}
+
+static void save_package_stamp(const PackageSourceCache *cache, const char *path,
+                               const PackageStamp *stamp) {
+    char *temporary = NULL;
+    FILE *file;
+    int ok;
+    if (!source_cache_path(cache->root, path, 0, NULL, NULL, 0)) return;
+    file = source_cache_temporary(path, &temporary);
+    if (file == NULL) return;
+    ok = fwrite(stamp, 1, sizeof(*stamp), file) == sizeof(*stamp);
+    if (fclose(file) == 0 && ok &&
+        source_cache_path(cache->root, path, 0, NULL, NULL, 0))
+        source_cache_replace(temporary, path, NULL, 0);
+    remove_temporary(temporary);
+    free(temporary);
+}
+
+static int append_program_bytecode(PackageFileList *files, const ZSharpProgram *program,
+                                   const char *project_id, const char *relative,
+                                   const char *output_path, char *error, size_t error_size) {
+    unsigned char digest[ZSHARP_SHA256_SIZE];
+    char suffix[ZSHARP_SHA256_SIZE * 2 + 1];
+    char *target, *temporary = NULL, *name = NULL;
+    FILE *reserved;
+    int ok = 0;
+    zsharp_project_identity(relative, digest);
+    zsharp_hash_hex(digest, suffix);
+    target = malloc(strlen(output_path) + sizeof(suffix) + 1);
+    if (target == NULL) {
+        package_error(error, error_size, "out of memory");
+        return 0;
+    }
+    sprintf(target, "%s.%s", output_path, suffix);
+    reserved = source_cache_temporary(target, &temporary);
+    free(target);
+    if (reserved == NULL) {
+        package_error(error, error_size, "could not stage compiled module '%s'", relative);
+        return 0;
+    }
+    if (fclose(reserved) != 0) {
+        package_error(error, error_size, "could not stage compiled module '%s'", relative);
+        goto done;
+    }
+    name = copy_text(relative);
+    if (name == NULL) {
+        package_error(error, error_size, "out of memory");
+        goto done;
+    }
+    if (!zsharp_bytecode_write(temporary, program, project_id, NULL, NULL, error, error_size) ||
+        !file_list_append(files, name, temporary, error, error_size)) goto done;
+    files->items[files->count - 1].generated = 1;
+    ok = 1;
+done:
+    if (!ok) {
+        remove_temporary(temporary);
+        free(temporary);
+        free(name);
+    }
+    return ok;
+}
+
+static int append_module_bytecode(PackageFileList *files, const ZSharpProgram *program,
+                                  const char *project_id, const char *source,
+                                  const char *output_path, char *error, size_t error_size) {
+    static const char prefix[] = ZSHARP_PACKAGE_MODULE_DIRECTORY;
+    char *relative = malloc(sizeof(prefix) + strlen(source) + sizeof(".zbc"));
+    int ok;
+    if (relative == NULL) {
+        package_error(error, error_size, "out of memory");
+        return 0;
+    }
+    sprintf(relative, "%s/%s.zbc", prefix, source);
+    ok = append_program_bytecode(files, program, project_id, relative, output_path, error, error_size);
+    free(relative);
+    return ok;
+}
+
+static int validate_quest_native_modules(const PackageFileList *files, const char *root,
+                                    const char *project_root, const ZSharpProgram *program,
+                                    char *error, size_t error_size) {
+    for (size_t r = 0; r < program->room_count; r++) {
+        const ZSharpRoom *room = &program->rooms[r];
+        for (size_t f = 0; f < room->function_count; f++) {
+            const ZSharpFunction *function = &room->functions[f];
+            for (size_t i = 0; i < function->instruction_count; i++) {
+                const ZSharpInstruction *instruction = &function->instructions[i];
+                const char *local_module;
+                char *dependency_root;
+                char path[4096];
+                if ((instruction->op != ZOP_CALL_QUALIFIED && instruction->op != ZOP_CALL_QUALIFIED_VALUE) ||
+                    instruction->operand == NULL || (strcmp(instruction->operand, "@c") != 0 &&
+                    strcmp(instruction->operand, "@cpp") != 0)) continue;
+                if (instruction->call_file == NULL ||
+                    !zsharp_project_foreign_root(project_root, instruction->call_file,
+                                                &dependency_root, &local_module, error, error_size))
+                    return 0;
+                int valid = zsharp_quest_native_module_path(path, sizeof(path), dependency_root,
+                                                            local_module, instruction->operand + 1);
+                free(dependency_root);
+                if (!valid) {
+                    package_error(error, error_size, "invalid Quest native module name '%s'", instruction->call_file);
+                    return 0;
+                }
+                for (char *p = path; *p != '\0'; p++)
+                    *p = normalized_separator(*p);
+                const char *relative = path_relative_to_root(root, path);
+                if (relative == NULL) {
+                    package_error(error, error_size, "Quest native module '%s' is outside the project", local_module);
+                    return 0;
+                }
+                size_t entry;
+                for (entry = 0; entry < files->count; entry++)
+                    if (strcmp(files->items[entry].relative, relative) == 0) break;
+                if (entry == files->count) {
+                    package_error(error, error_size,
+                        "SXR needs '%s' for '%s'. Use compileccpp --target SXR and include the result.",
+                        relative, program->source_name);
+                    return 0;
+                }
+                unsigned char header[20];
+                FILE *binary = fopen(files->items[entry].absolute, "rb");
+                size_t bytes = binary == NULL ? 0 : fread(header, 1, sizeof(header), binary);
+                if (binary != NULL) fclose(binary);
+                if (bytes != sizeof(header) || memcmp(header, "\x7f" "ELF\x02\x01\x01", 7) != 0 ||
+                    header[16] != 3 || header[17] != 0 || header[18] != 183 || header[19] != 0) {
+                    package_error(error, error_size, "SXR module '%s' must be an ARM64 ELF shared library", relative);
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static int mod_definition_name(const char *name, size_t length) {
+    static const char start[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
+    static const char rest[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789";
+    if (!length || !*name || !strchr(start, *name)) return 0;
+    for (size_t i = 1; i < length; ++i)
+        if (!name[i] || !strchr(rest, name[i])) return 0;
+    return 1;
+}
+
+static const char modding_guide_name[] = "MODDING.md";
+static const char modding_guide_start[] = "<!-- BEGIN ZSHARP MODDING GUIDE -->";
+static const char modding_guide_end[] = "<!-- END ZSHARP MODDING GUIDE -->";
+
+#define MODDING_GUIDE_MAX (16u * 1024u * 1024u)
+
+typedef struct ModdingGuide {
+    FILE *output;
+    char *temporary;
+    char *path;
+    char *original;
+    size_t original_size;
+    size_t prefix_size;
+    size_t suffix_offset;
+    int has_section;
+    int remove_empty;
+} ModdingGuide;
+
+static const char *modding_guide_marker(const char *text, const char *marker) {
+    size_t length = strlen(marker);
+    for (const char *match = text; (match = strstr(match, marker)) != NULL; match += length) {
+        if ((match == text || match[-1] == '\n') &&
+            (match[length] == '\0' || match[length] == '\n' ||
+             (match[length] == '\r' && match[length + 1] == '\n')))
+            return match;
+    }
+    return NULL;
+}
+
+static int load_modding_guide(ModdingGuide *guide, const char *root,
+                              char *error, size_t error_size) {
+    int exists;
+    uint64_t size;
+    FILE *input;
+    if (guide->path != NULL) return 1;
+    guide->path = join_path(root, modding_guide_name);
+    if (guide->path == NULL) {
+        package_error(error, error_size, "out of memory preparing %s", modding_guide_name);
+        return 0;
+    }
+    if (!source_cache_path(root, guide->path, 0, &exists, error, error_size)) return 0;
+    if (!exists) return 1;
+    if (!get_file_size(guide->path, &size) || size > MODDING_GUIDE_MAX ||
+        (guide->original = malloc((size_t)size + 1)) == NULL ||
+        (input = source_cache_open(guide->path)) == NULL) goto failed;
+    int ok = fread(guide->original, 1, (size_t)size, input) == (size_t)size &&
+             fgetc(input) == EOF && !ferror(input);
+    if (fclose(input) != 0 || !ok || memchr(guide->original, '\0', (size_t)size) != NULL)
+        goto failed;
+    guide->original_size = (size_t)size;
+    guide->prefix_size = guide->suffix_offset = (size_t)size;
+    guide->original[size] = '\0';
+
+    const char *begin = modding_guide_marker(guide->original, modding_guide_start);
+    const char *end = modding_guide_marker(guide->original, modding_guide_end);
+    if (begin == NULL && end == NULL) return 1;
+    if (begin == NULL || end == NULL || begin >= end ||
+        modding_guide_marker(begin + 1, modding_guide_start) != NULL ||
+        modding_guide_marker(end + 1, modding_guide_end) != NULL) {
+        package_error(error, error_size, "malformed generated section in %s", guide->path);
+        return 0;
+    }
+    guide->prefix_size = (size_t)(begin - guide->original);
+    end += sizeof(modding_guide_end) - 1;
+    if (*end == '\r') end++;
+    if (*end == '\n') end++;
+    guide->suffix_offset = (size_t)(end - guide->original);
+    guide->has_section = 1;
+    return 1;
+failed:
+    package_error(error, error_size, "could not read Markdown from '%s'", guide->path);
+    return 0;
+}
+
+static int open_modding_guide(ModdingGuide *guide) {
+    guide->output = source_cache_temporary(guide->path, &guide->temporary);
+    return guide->output != NULL &&
+        (guide->prefix_size == 0 ||
+         fwrite(guide->original, 1, guide->prefix_size, guide->output) == guide->prefix_size);
+}
+
+static int mod_handler_is_public(const ZSharpFunction *handler) {
+    return handler->is_public && handler->return_type == ZRETURN_VOID && !handler->is_horde;
+}
+
+static const char *mod_parameter_type(const ZSharpParameter *parameter) {
+    switch (parameter->type) {
+        case ZVALUE_NUMBER: return "number";
+        case ZVALUE_TEXT: return "text";
+        case ZVALUE_STATUS: return "status";
+        case ZVALUE_FUNCTION: return "function";
+        case ZVALUE_OBJECT: return parameter->object_type ? parameter->object_type : "object";
+        default: return "unknown";
+    }
+}
+
+static const char *mod_parameter_example(const ZSharpParameter *parameter) {
+    switch (parameter->type) {
+        case ZVALUE_NUMBER: return "0";
+        case ZVALUE_TEXT: return "\"Example\"";
+        case ZVALUE_STATUS: return "alive";
+        default: return NULL;
+    }
+}
+
+static int write_modding_handler(FILE *output, const ZSharpFunction *handler,
+                                 const char *pid, const char *module, int module_length) {
+    int example = handler->parameter_count <= ZSHARP_MOD_FEED_LIMIT;
+    fprintf(output, "\n### `%s`\n\n", handler->name);
+    if (handler->parameter_count == 0) fputs("This handler takes no fields.\n", output);
+    for (size_t i = 0; i < handler->parameter_count; i++) {
+        const ZSharpParameter *parameter = &handler->parameters[i];
+        fprintf(output, "- `%s` (`%s`)\n", parameter->name, mod_parameter_type(parameter));
+        if (mod_parameter_example(parameter) == NULL) example = 0;
+        for (size_t j = 0; example && j < i; j++)
+            if (zsharp_mod_field_matches(parameter->name, handler->parameters[j].name)) example = 0;
+    }
+    if (!example) {
+        fputs("\nThis signature cannot use grouped `Mod.feed()` calls. Such feeds accept up to "
+              "64 distinct `text`, `number`, and `status` fields.\n", output);
+        return !ferror(output);
+    }
+    fprintf(output, "\nSave this example as `Script.zsharp` in the mod project. Replace the "
+                    "example values with values accepted by the game.\n\n"
+                    "```zsharp\nzsharp = type.script\n\nnoticed room[Mod] Submission[] (\n"
+                    "    import %s.%.*s():\n\n    noticed brain %s[] (\n"
+                    "        Mod.feed([\"Script.zsharp\"]", pid, module_length, module, handler->name);
+    if (handler->parameter_count > 0) {
+        fputs(",\n            [\"Script.zsharp\"", output);
+        for (size_t i = 0; i < handler->parameter_count; i++) {
+            const ZSharpParameter *parameter = &handler->parameters[i];
+            fprintf(output, ",\n                \"%s\":%s", parameter->name, mod_parameter_example(parameter));
+        }
+        fputs("\n            ]\n        ", output);
+    }
+    fputs("):\n    )\n)\n```\n", output);
+    return !ferror(output);
+}
+
+static int append_modding_definition(ModdingGuide *guide, const char *root, const char *pid,
+                                     const char *relative, const ZSharpProgram *program,
+                                     char *error, size_t error_size) {
+    int module_length = (int)(strlen(relative) - strlen(ZSHARP_MOD_DEFINITION_EXTENSION));
+    if (guide->output == NULL) {
+        if (!load_modding_guide(guide, root, error, error_size)) return 0;
+        if (!open_modding_guide(guide)) goto failed;
+        if (!guide->has_section && guide->prefix_size != 0) {
+            if (guide->original[guide->prefix_size - 1] != '\n') fputc('\n', guide->output);
+            fputc('\n', guide->output);
+        }
+        fprintf(guide->output, "%s\n# Modding `%s`\n\n"
+            "Create a separate Z# 2 project with its own PID and an empty `Dependencies` "
+            "block. Put `%s` on the only line of `game-addon.txt` at its root.\n\n"
+            "Use one of the submissions below. The first list in `Mod.feed()` declares "
+            "the packaged scripts by project-relative path. Each additional list starts "
+            "with one of those paths and gives its named fields. Field names match the game "
+            "handler without regard to case and must be unique across all groups. Companion "
+            "scripts can appear in the first list without any fields or definition import. "
+            "Only the submission script needs its matching import, and the game decides "
+            "when to handle a submission.\n\n"
+            "Build with `zsharp package mod . MyMod` and install with `zsharp addon install "
+            "Packages/MyMod.zmod`. On Android or Quest, open the `.zmod` in the player.\n",
+            modding_guide_start, pid, pid);
+    }
+    fprintf(guide->output, "\n## `%s`\n\nImport with `import %s.%.*s():`.\n",
+            relative, pid, module_length, relative);
+    const ZSharpRoom *room = &program->rooms[0];
+    for (size_t i = 0; i < room->function_count; i++) {
+        const ZSharpFunction *handler = &room->functions[i];
+        if (mod_handler_is_public(handler) &&
+            !write_modding_handler(guide->output, handler, pid, relative, module_length))
+            goto failed;
+    }
+    if (!ferror(guide->output)) return 1;
+failed:
+    package_error(error, error_size, "could not generate '%s'", guide->path);
+    return 0;
+}
+
+static int finish_modding_guide(ModdingGuide *guide, const char *root, const PackageRules *rules,
+                                PackageFileList *files, int *changed,
+                                char *error, size_t error_size) {
+    size_t entry;
+    uint64_t size;
+    unsigned char digest[ZSHARP_SHA256_SIZE], original_digest[ZSHARP_SHA256_SIZE];
+    int generated = guide->output != NULL;
+    for (entry = 0; entry < files->count; ++entry) {
+#ifdef _WIN32
+        if (addon_fold_compare(files->items[entry].relative, modding_guide_name) == 0) break;
+#else
+        if (strcmp(files->items[entry].relative, modding_guide_name) == 0) break;
+#endif
+    }
+    if (!generated) {
+        if (entry == files->count || files->items[entry].size > MODDING_GUIDE_MAX) return 1;
+        if (!load_modding_guide(guide, root, error, error_size)) return 0;
+        if (!guide->has_section) return 1;
+        if (!open_modding_guide(guide)) goto failed;
+    }
+    if (generated) fprintf(guide->output, "\n%s\n", modding_guide_end);
+    size_t suffix_size = guide->original_size - guide->suffix_offset;
+    int ok = suffix_size == 0 ||
+        fwrite(guide->original + guide->suffix_offset, 1, suffix_size, guide->output) == suffix_size;
+    if (fclose(guide->output) != 0) ok = 0;
+    guide->output = NULL;
+    if (!ok || !get_file_size(guide->temporary, &size) || size > MODDING_GUIDE_MAX ||
+        !zsharp_sha256_file(guide->temporary, digest)) goto failed;
+    guide->remove_empty = !generated && size == 0;
+    if (guide->original != NULL && size == guide->original_size) {
+        zsharp_sha256_bytes(guide->original, guide->original_size, original_digest);
+        if (memcmp(digest, original_digest, sizeof(digest)) == 0) {
+            remove_temporary(guide->temporary);
+            free(guide->temporary);
+            guide->temporary = NULL;
+        }
+    }
+    int excluded = package_rule_matches(rules, modding_guide_name, 0);
+    if (excluded < 0) goto failed;
+    if (excluded || guide->remove_empty) {
+        if (entry != files->count) {
+            free(files->items[entry].relative);
+            free(files->items[entry].absolute);
+            files->count--;
+            memmove(&files->items[entry], &files->items[entry + 1],
+                    (files->count - entry) * sizeof(*files->items));
+            *changed = 1;
+        }
+        return 1;
+    }
+    if (entry != files->count && strcmp(files->items[entry].relative, modding_guide_name) == 0 &&
+        size == files->items[entry].size && memcmp(digest, files->items[entry].hash, sizeof(digest)) == 0)
+        return 1;
+    char *name = copy_text(modding_guide_name);
+    char *path = copy_text(guide->temporary != NULL ? guide->temporary : guide->path);
+    if (name == NULL || path == NULL) {
+        free(name);
+        free(path);
+        goto failed;
+    }
+    if (entry == files->count) {
+        if (!file_list_append(files, name, path, error, error_size)) {
+            free(name);
+            free(path);
+            return 0;
+        }
+    } else {
+        PackageFile *item = &files->items[entry];
+        free(item->relative);
+        free(item->absolute);
+        item->relative = name;
+        item->absolute = path;
+        item->size = size;
+        memcpy(item->hash, digest, sizeof(digest));
+    }
+    *changed = 1;
+    return 1;
+failed:
+    package_error(error, error_size, "could not finish '%s'", modding_guide_name);
+    return 0;
+}
+
+static int publish_modding_guide(ModdingGuide *guide, const char *root, char *error, size_t error_size) {
+    int exists;
+    if (guide->temporary == NULL) return 1;
+    if (!source_cache_path(root, guide->path, 0, &exists, error, error_size)) return 0;
+    if (exists == (guide->original != NULL)) {
+        unsigned char digest[ZSHARP_SHA256_SIZE], original_digest[ZSHARP_SHA256_SIZE];
+        if (!exists) return source_cache_replace(guide->temporary, guide->path, error, error_size);
+        zsharp_sha256_bytes(guide->original, guide->original_size, original_digest);
+        if (zsharp_sha256_file(guide->path, digest) &&
+            memcmp(digest, original_digest, sizeof(digest)) == 0) {
+            if (guide->remove_empty) {
+                if (remove_package_file(guide->path)) return 1;
+                package_error(error, error_size, "could not remove the generated guide '%s'", guide->path);
+                return 0;
+            }
+            return source_cache_replace(guide->temporary, guide->path, error, error_size);
+        }
+    }
+    package_error(error, error_size, "'%s' changed while packaging", guide->path);
+    return 0;
+}
+
+static void free_modding_guide(ModdingGuide *guide) {
+    if (guide->output != NULL) fclose(guide->output);
+    if (guide->temporary != NULL) remove_temporary(guide->temporary);
+    free(guide->temporary);
+    free(guide->path);
+    free(guide->original);
+}
+
+int zsharp_mod_definition_valid(const ZSharpProgram *program, char *error, size_t error_size) {
+    const ZSharpRoom *room;
+    size_t public_brains = 0;
+    int imports_mod = 0;
+    if (program->script_type != ZSCRIPT_MOD_DEFINITION || program->has_window ||
+        program->room_count != 1) {
+        package_error(error, error_size, "a .zsmod definition must declare one Mod room");
+        return 0;
+    }
+    room = &program->rooms[0];
+    if (!room->is_mod || (room->parent_name && *room->parent_name) || room->is_horde ||
+        room->visibility != ZVISIBILITY_NOTICED) {
+        package_error(error, error_size, "a .zsmod definition requires a top-level noticed room[Mod]");
+        return 0;
+    }
+    for (size_t i = 0; i < room->import_count; ++i)
+        if (strcmp(room->imports[i].path, "ZSharp.Mod") == 0) imports_mod = 1;
+    if (!imports_mod) {
+        package_error(error, error_size, "a .zsmod definition requires import ZSharp.Mod()");
+        return 0;
+    }
+    if (zsharp_program_uses_mod_feed(program)) {
+        package_error(error, error_size, "Mod.feed belongs in a .zmod submission, not a .zsmod definition");
+        return 0;
+    }
+    for (size_t i = 0; i < room->function_count; ++i) {
+        const ZSharpFunction *function = &room->functions[i];
+        if (mod_handler_is_public(function)) ++public_brains;
+    }
+    if (!public_brains) {
+        package_error(error, error_size, "a .zsmod definition requires a noticed brain");
+        return 0;
+    }
+    return 1;
+}
+
+static int mod_paths_allowed(const ZSharpModFeed *grouped, char *error, size_t error_size) {
+    for (size_t i = 0; i < grouped->path_count; ++i) {
+        const char *path = grouped->paths[i];
+        if (!ends_with(path, ZSHARP_SOURCE_EXTENSION) || !addon_path_allowed(path, 0)) {
+            package_error(error, error_size, "Mod.feed script '%s' must be a project-relative .zsharp path", path);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int mod_paths_packaged(const ZSharpModFeed *grouped, const PackageFileList *files,
+                              char *error, size_t error_size) {
+    if (!mod_paths_allowed(grouped, error, error_size)) return 0;
+    for (size_t i = 0; i < grouped->path_count; ++i) {
+        size_t j = 0;
+        while (j < files->count && strcmp(files->items[j].relative, grouped->paths[i])) ++j;
+        if (j == files->count) {
+            package_error(error, error_size, "Mod.feed script '%s' is unavailable in the mod package", grouped->paths[i]);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Add-on sources are untrusted. Use the built-in parser directly so
+ * project-native syntax providers are never loaded by an add-on build. */
+static int parse_addon_source(const PackageFile *item, ZSharpProgram *program,
+                              ZSharpDiagnostic *diagnostic, char *error, size_t error_size) {
+    FILE *file;
+    char *source;
+    unsigned char hash[ZSHARP_SHA256_SIZE];
+    int ok;
+    const char *stem = strrchr(item->relative, '/');
+    char name[256];
+    size_t length;
+    memset(diagnostic, 0, sizeof(*diagnostic));
+    stem = stem == NULL ? item->relative : stem + 1;
+    length = strlen(stem) - strlen(ZSHARP_SOURCE_EXTENSION);
+    if (item->size > PACKAGE_MAX_TEXT || length == 0 || length >= sizeof(name)) {
+        package_error(error, error_size, "invalid or oversized add-on script '%s'", item->relative);
+        return 0;
+    }
+    memcpy(name, stem, length);
+    name[length] = '\0';
+    source = malloc((size_t)item->size + 1);
+    if (source == NULL) {
+        package_error(error, error_size, "out of memory");
+        return 0;
+    }
+    file = source_cache_open(item->absolute);
+    ok = file != NULL &&
+        fread(source, 1, (size_t)item->size, file) == (size_t)item->size &&
+        fgetc(file) == EOF && !ferror(file);
+    if (file != NULL) fclose(file);
+    if (ok) {
+        source[item->size] = '\0';
+        zsharp_sha256_bytes(source, (size_t)item->size, hash);
+        ok = memcmp(hash, item->hash, sizeof(hash)) == 0 &&
+             memchr(source, '\0', (size_t)item->size) == NULL;
+    }
+    if (ok) ok = zsharp_parse_source(source, name, program, diagnostic);
+    else package_error(error, error_size, "could not verify add-on script '%s'", item->relative);
+    free(source);
+    return ok;
+}
+
+static int validate_sources(PackageFileList *files,
                             const ZSharpSettings *settings,
                             const char *root, int force_game,
+                            PackageSourceCache *cache, const char *module_output,
+                            const char **game_startup, ZSharpPackageKind kind,
+                            const char *addon_target, ModdingGuide *guide,
                             ZSharpValidationContext *validation, char *error,
                             size_t error_size) {
-    size_t index;
-    for (index = 0; index < files->count; index++) {
+    size_t index, source_count = files->count;
+    unsigned target = cache->scope->rules->target;
+    int addon = is_addon(kind);
+    for (index = 0; index < source_count; index++) {
         ZSharpProgram program;
         ZSharpDiagnostic diagnostic;
+        ZSharpScriptType script_type;
+        const char *relative = files->items[index].relative;
+        const char *absolute = files->items[index].absolute;
         char parse_error[512] = {0};
-        if (!ends_with(files->items[index].relative, ZSHARP_SOURCE_EXTENSION))
+        int definition = addon_ends_with(relative, ZSHARP_MOD_DEFINITION_EXTENSION);
+        if (!definition && !ends_with(relative, ZSHARP_SOURCE_EXTENSION))
             continue;
-        if (!zsharp_project_parse_file(files->items[index].absolute, &program,
-                                       &diagnostic, parse_error,
-                                       sizeof(parse_error))) {
+        if (definition) {
+            size_t name_length = strlen(relative) - strlen(ZSHARP_MOD_DEFINITION_EXTENSION);
+            if (kind != ZSHARP_PACKAGE_GAME || settings->zsharp_version[0] < 2 ||
+                ZSHARP_VERSION_MAJOR < 2 || !ends_with(relative, ZSHARP_MOD_DEFINITION_EXTENSION) ||
+                !mod_definition_name(relative, name_length) || files->items[index].size > PACKAGE_MAX_TEXT) {
+                package_error(error, error_size,
+                    "%s: a Z# 2 game needs a root-level .zsmod definition named with an identifier (at most 1 MiB)",
+                    relative);
+                return 0;
+            }
+            if (!mod_definition_name(settings->project_id, strlen(settings->project_id))) {
+                package_error(error, error_size,
+                              "%s: the game PID must be an identifier usable in a Z# import", relative);
+                return 0;
+            }
+        }
+        int parsed = addon
+            ? parse_addon_source(&files->items[index], &program, &diagnostic,
+                                 parse_error, sizeof(parse_error))
+            : parse_package_source(cache, absolute, files->items[index].hash,
+                                   &program, &diagnostic, parse_error, sizeof(parse_error));
+        if (!parsed) {
             if (diagnostic.message[0] != '\0')
                 package_error(error, error_size, "%s:%u:%u: %s",
-                              files->items[index].relative, diagnostic.line,
+                              relative, diagnostic.line,
                               diagnostic.column, diagnostic.message);
             else package_error(error, error_size, "%s", parse_error);
             return 0;
         }
-        if (strncmp(files->items[index].relative, "Dependencies/", 13) == 0) {
+        if (definition != (program.script_type == ZSCRIPT_MOD_DEFINITION)) {
+            package_error(error, error_size, "%s: use 'zsharp = type.script:mod' only with .zsmod definitions",
+                          relative);
+            zsharp_program_free(&program);
+            return 0;
+        }
+        if (definition && !zsharp_mod_definition_valid(&program, parse_error, sizeof(parse_error))) {
+            package_error(error, error_size, "%s: %s", relative, parse_error);
+            zsharp_program_free(&program);
+            return 0;
+        }
+        if (addon) {
+            int allowed = program.script_type == ZSCRIPT_NORMAL && !program.has_window &&
+                zsharp_bytecode_check_player_features(&program, 0, parse_error, sizeof(parse_error));
+            for (size_t r = 0; allowed && r < program.room_count; ++r) {
+                const ZSharpRoom *room = &program.rooms[r];
+                for (size_t i = 0; i < room->import_count; ++i)
+                    if (strchr(room->imports[i].path, ':') != NULL) allowed = 0;
+            }
+            if (!allowed) {
+                package_error(error, error_size, "%s: add-on scripts must be ordinary Z# modules without foreign code or windows",
+                              relative);
+                zsharp_program_free(&program);
+                return 0;
+            }
+            if (zsharp_program_uses_mod_feed(&program)) {
+                ZSharpModFeed grouped;
+                if (kind != ZSHARP_PACKAGE_MOD ||
+                    !zsharp_mod_submission(&program, addon_target, &grouped, NULL, NULL,
+                                           parse_error, sizeof(parse_error)) ||
+                    !mod_paths_packaged(&grouped, files, parse_error, sizeof(parse_error))) {
+                    package_error(error, error_size, "%s: %s", relative,
+                                  kind == ZSHARP_PACKAGE_MOD ? parse_error : "Mod submissions require a .zmod package");
+                    zsharp_program_free(&program);
+                    return 0;
+                }
+            }
+        } else if (!definition) {
+            for (size_t r = 0; r < program.room_count; ++r) {
+                if (!program.rooms[r].is_mod) continue;
+                package_error(error, error_size, "%s: Mod submissions require a .zmod package", relative);
+                zsharp_program_free(&program);
+                return 0;
+            }
+        }
+        if (target == ZSHARP_BUILD_ANDROID &&
+            !zsharp_bytecode_check_player_features(&program, 0, parse_error, sizeof(parse_error))) {
+            package_error(error, error_size, "%s Android build: %s Exclude the script with .zattributes.",
+                          relative, parse_error);
+            zsharp_program_free(&program);
+            return 0;
+        }
+        if (strncmp(relative, "Dependencies/", 13) == 0) {
             ZSharpSettings dependency_settings;
-            char *dependency_root = zsharp_project_find_root(files->items[index].absolute, error, error_size);
+            char *dependency_root = zsharp_project_find_root(absolute, error, error_size);
             int valid = dependency_root && zsharp_settings_load(dependency_root, &dependency_settings, &diagnostic, error, error_size);
             if (valid) {
                 valid = zsharp_project_validate(&program, &dependency_settings, dependency_root, error, error_size);
+                if (valid && target == ZSHARP_BUILD_SXR)
+                    valid = validate_quest_native_modules(files, root, dependency_root, &program, error, error_size);
+                if (valid && module_output != NULL)
+                    valid = append_module_bytecode(files, &program, dependency_settings.project_id,
+                                                   relative, module_output, error, error_size);
                 zsharp_settings_free(&dependency_settings);
             }
             free(dependency_root);
@@ -538,10 +1801,29 @@ static int validate_sources(const PackageFileList *files,
             if (!valid) return 0;
             continue;
         }
-        if (force_game && program.script_type == ZSCRIPT_NORMAL)
+        script_type = program.script_type;
+        if (force_game && script_type == ZSCRIPT_NORMAL) {
+            if (game_startup != NULL &&
+                (*game_startup == NULL || strcmp(relative, *game_startup) < 0))
+                *game_startup = relative;
             program.script_type = ZSCRIPT_GAME;
-        if (!zsharp_project_validate_with_context(&program, settings, root, validation, error,
-                                     error_size)) {
+        }
+        if (!zsharp_project_validate_with_context(&program, settings, root, validation, error, error_size) ||
+            (target == ZSHARP_BUILD_SXR && !validate_quest_native_modules(files, root, root, &program,
+                                                                        error, error_size))) {
+            zsharp_program_free(&program);
+            return 0;
+        }
+        program.script_type = script_type;
+        if (definition && guide != NULL &&
+            !append_modding_definition(guide, root, settings->project_id, relative,
+                                       &program, error, error_size)) {
+            zsharp_program_free(&program);
+            return 0;
+        }
+        if (module_output != NULL &&
+            !append_module_bytecode(files, &program, settings->project_id, relative,
+                                    module_output, error, error_size)) {
             zsharp_program_free(&program);
             return 0;
         }
@@ -550,81 +1832,31 @@ static int validate_sources(const PackageFileList *files,
     return 1;
 }
 
-static char *find_game_startup(const PackageFileList *files, char *error,
-                               size_t error_size) {
-    char *first_script = NULL;
-    size_t index;
-    for (index = 0; index < files->count; index++) {
-        ZSharpProgram program;
-        ZSharpDiagnostic diagnostic;
-        char parse_error[512] = {0};
-        if (strncmp(files->items[index].relative, "Dependencies/", 13) == 0) continue;
-        if (!ends_with(files->items[index].relative,
-                       ZSHARP_SOURCE_EXTENSION))
-            continue;
-        if (!zsharp_project_parse_file(files->items[index].absolute, &program,
-                                       &diagnostic, parse_error,
-                                       sizeof(parse_error))) {
-            free(first_script);
-            package_error(error, error_size, "%s",
-                          diagnostic.message[0] != '\0'
-                              ? diagnostic.message
-                              : parse_error);
-            return NULL;
-        }
-        if (program.script_type == ZSCRIPT_NORMAL &&
-            (first_script == NULL ||
-             strcmp(files->items[index].relative, first_script) < 0)) {
-            char *replacement = copy_text(files->items[index].relative);
-            if (replacement == NULL) {
-                zsharp_program_free(&program);
-                free(first_script);
-                package_error(error, error_size, "out of memory");
-                return NULL;
-            }
-            free(first_script);
-            first_script = replacement;
-        }
-        zsharp_program_free(&program);
-    }
-    if (first_script != NULL) return first_script;
-    package_error(error, error_size,
-                  "game packages require at least one zsharp = type.script file");
-    return NULL;
-}
-
-static int validate_game_objects(const PackageFileList *files,
-                                 const ZSharpSettings *settings,
-                                 const char *root,
-                                 const char *startup_relative,
+static int validate_game_package(const char *root, const char *startup_relative,
+                                 const PackageFileList *files,
                                  ZSharpValidationContext *validation,
                                  char *error, size_t error_size) {
-    size_t index;
+    if (startup_relative == NULL) {
+        package_error(error, error_size,
+                      "game packages require at least one zsharp = type.script file");
+        return 0;
+    }
     if (!zsharp_project_validation_game(validation, root, error, error_size)) return 0;
-    for (index = 0; index < files->count; index++) {
-        if (strcmp(files->items[index].relative, startup_relative) == 0) {
-            ZSharpProgram program;
-            ZSharpDiagnostic diagnostic;
-            char parse_error[512] = {0};
-            int ok;
-            if (!zsharp_project_parse_file(files->items[index].absolute,
-                                           &program, &diagnostic,
-                                           parse_error,
-                                           sizeof(parse_error))) {
-                package_error(error, error_size, "%s",
-                              diagnostic.message[0] != '\0'
-                                  ? diagnostic.message : parse_error);
+    for (size_t index = 0; index < validation->game->object_count; index++) {
+        const ZSharpPlacementScript *attachment = validation->game->objects[index].script;
+        if (attachment == NULL) continue;
+        for (size_t source = 0; source < attachment->source_count; source++) {
+            const char *path = attachment->sources[source].relative_script;
+            size_t file;
+            for (file = 0; file < files->count; file++)
+                if (!strcmp(files->items[file].relative, path)) break;
+            if (file == files->count) {
+                package_error(error, error_size, "placement script '%s' is excluded from the game package", path);
                 return 0;
             }
-            program.script_type = ZSCRIPT_GAME;
-            ok = zsharp_project_validate_with_context(&program, settings, root, validation, error,
-                                         error_size);
-            zsharp_program_free(&program);
-            return ok;
         }
     }
-    package_error(error, error_size, "could not validate the game startup");
-    return 0;
+    return 1;
 }
 
 static int append_startup_bytecode(PackageFileList *files,
@@ -632,25 +1864,25 @@ static int append_startup_bytecode(PackageFileList *files,
                                    const char *root,
                                    const char *startup_relative,
                                    int force_game,
+                                   PackageSourceCache *cache,
                                    ZSharpValidationContext *validation,
-                                   const char *output_path,
-                                   char **temporary_path, char *error,
+                                   const char *output_path, char *error,
                                    size_t error_size) {
     ZSharpProgram program;
     ZSharpDiagnostic diagnostic;
-    unsigned char identity[ZSHARP_SHA256_SIZE];
-    unsigned char build_hash[ZSHARP_SHA256_SIZE];
+    const unsigned char *source_hash = NULL;
     char *startup = NULL;
-    char *temporary = NULL;
-    char *relative = NULL;
-    char *owned_absolute = NULL;
-    size_t temporary_length;
     int ok = 0;
-    if (temporary_path != NULL) *temporary_path = NULL;
     startup = join_path(root, startup_relative);
     if (startup == NULL) goto memory_error;
-    if (!zsharp_project_parse_file(startup, &program, &diagnostic, error,
-                                   error_size)) {
+    for (size_t index = 0; index < files->count; index++) {
+        if (strcmp(files->items[index].relative, startup_relative) == 0) {
+            source_hash = files->items[index].hash;
+            break;
+        }
+    }
+    if (!parse_package_source(cache, startup, source_hash, &program, &diagnostic,
+                               error, error_size)) {
         if (diagnostic.message[0] != '\0')
             package_error(error, error_size, "%s:%u:%u: %s",
                           startup_relative, diagnostic.line,
@@ -658,9 +1890,14 @@ static int append_startup_bytecode(PackageFileList *files,
         goto done;
     }
     if (force_game) program.script_type = ZSCRIPT_GAME;
-    if (!zsharp_project_validate_with_context(&program, settings, root, validation, error,
-                                 error_size)) {
+    else if (!zsharp_project_validate_with_context(&program, settings, root, validation, error,
+                                                   error_size)) {
         zsharp_program_free(&program);
+        goto done;
+    }
+    if (output_path == NULL) {
+        zsharp_program_free(&program);
+        ok = 1;
         goto done;
     }
     free(program.source_name);
@@ -669,40 +1906,14 @@ static int append_startup_bytecode(PackageFileList *files,
         zsharp_program_free(&program);
         goto memory_error;
     }
-    temporary_length = strlen(output_path) + 17;
-    temporary = (char *)malloc(temporary_length);
-    if (temporary == NULL) {
-        zsharp_program_free(&program);
-        goto memory_error;
-    }
-    snprintf(temporary, temporary_length, "%s.startup.zbc.tmp", output_path);
-    if (!zsharp_bytecode_write(temporary, &program, settings->project_id,
-                               identity, build_hash, error, error_size)) {
-        zsharp_program_free(&program);
-        goto done;
-    }
+    ok = append_program_bytecode(files, &program, settings->project_id,
+                                 ZSHARP_PACKAGE_STARTUP_BYTECODE, output_path, error, error_size);
     zsharp_program_free(&program);
-    relative = copy_text(ZSHARP_PACKAGE_STARTUP_BYTECODE);
-    owned_absolute = copy_text(temporary);
-    if (relative == NULL || owned_absolute == NULL) goto memory_error;
-    if (!file_list_append(files, relative, owned_absolute, error, error_size))
-        goto done;
-    relative = NULL;
-    owned_absolute = NULL;
-    if (temporary_path != NULL) {
-        *temporary_path = temporary;
-        temporary = NULL;
-    }
-    ok = 1;
     goto done;
 memory_error:
     package_error(error, error_size, "out of memory");
 done:
-    if (!ok && temporary != NULL) remove(temporary);
     free(startup);
-    free(temporary);
-    free(relative);
-    free(owned_absolute);
     return ok;
 }
 
@@ -710,6 +1921,7 @@ void zsharp_package_info_free(ZSharpPackageInfo *info) {
     if (info == NULL) return;
     free(info->project_id);
     free(info->project_name);
+    free(info->target_game_id);
     memset(info, 0, sizeof(*info));
 }
 
@@ -724,7 +1936,8 @@ static int read_header(FILE *file, ZSharpPackageInfo *info, char *error,
         memcmp(magic, PACKAGE_MAGIC, sizeof(magic)) != 0 ||
         !read_u32(file, &format) || format != PACKAGE_FORMAT ||
         !read_u32(file, &kind) ||
-        (kind != ZSHARP_PACKAGE_APP && kind != ZSHARP_PACKAGE_GAME)) {
+        (kind != ZSHARP_PACKAGE_APP && kind != ZSHARP_PACKAGE_GAME &&
+         !is_addon((ZSharpPackageKind)kind))) {
         package_error(error, error_size, "not a supported Z# package");
         return 0;
     }
@@ -870,7 +2083,148 @@ static ZSharpPackageKind package_kind(const char *path) {
     if (ends_with(path, ".zapp")) return ZSHARP_PACKAGE_APP;
     if (ends_with(path, ".zgame")) return ZSHARP_PACKAGE_GAME;
     if (ends_with(path, ".zpackage")) return ZSHARP_PACKAGE_PACK;
+    if (addon_ends_with(path, ".zmod")) return ZSHARP_PACKAGE_MOD;
+    if (addon_ends_with(path, ".zdlc")) return ZSHARP_PACKAGE_DLC;
     return 0;
+}
+
+static int read_addon_stream(FILE *file, ZSharpPackageInfo *info,
+                             const char *requested, char **asset,
+                             const ZSharpModFeed *grouped,
+                             char *error, size_t error_size) {
+    char *prior = NULL, *relative = NULL, *text = NULL;
+    uint64_t total = 0;
+    int have_settings = 0, ok = 0;
+    int found_paths[ZSHARP_MOD_FEED_LIMIT] = {0};
+    if (!safe_addon_id(info->project_id) || info->file_count < 2) {
+        package_error(error, error_size, "invalid game add-on header");
+        return 0;
+    }
+    for (uint32_t index = 0; index < info->file_count; ++index) {
+        uint64_t size;
+        unsigned char expected[ZSHARP_SHA256_SIZE];
+        int manifest = index == 0, settings, wanted;
+        relative = read_text(file);
+        if (!relative || !addon_path_allowed(relative, 1) ||
+            (manifest ? strcmp(relative, ZSHARP_PACKAGE_ADDON_MANIFEST) != 0
+                      : addon_path_compare(prior, relative) >= 0) ||
+            !read_u64(file, &size) || size > PACKAGE_MAX_TOTAL - total ||
+            fread(expected, 1, sizeof(expected), file) != sizeof(expected)) {
+            package_error(error, error_size, "game add-on has an invalid or duplicate entry");
+            goto done;
+        }
+        total += size;
+        settings = strcmp(relative, ZSHARP_SETTINGS_FILE) == 0;
+        wanted = requested && strcmp(relative, requested) == 0;
+        if (grouped && ends_with(relative, ZSHARP_SOURCE_EXTENSION)) {
+            for (size_t i = 0; i < grouped->path_count; ++i)
+                if (strcmp(relative, grouped->paths[i]) == 0) found_paths[i] = 1;
+        }
+        if (manifest || settings || wanted) {
+            unsigned char actual[ZSHARP_SHA256_SIZE];
+            if (size > (manifest ? ADDON_MAX_MANIFEST : PACKAGE_MAX_TEXT)) {
+                package_error(error, error_size, "game add-on text entry '%s' is too large", relative);
+                goto done;
+            }
+            text = malloc((size_t)size + 1);
+            if (!text) {
+                package_error(error, error_size, "out of memory");
+                goto done;
+            }
+            if (fread(text, 1, (size_t)size, file) != size) {
+                package_error(error, error_size, "game add-on entry '%s' is truncated", relative);
+                goto done;
+            }
+            text[(size_t)size] = '\0';
+            zsharp_sha256_bytes(text, (size_t)size, actual);
+            if (memcmp(expected, actual, sizeof(actual)) != 0 || memchr(text, '\0', (size_t)size)) {
+                package_error(error, error_size, "game add-on text entry '%s' failed integrity or text validation", relative);
+                goto done;
+            }
+            if (manifest) {
+                info->target_game_id = parse_addon_manifest(text, (size_t)size, info->project_id, error, error_size);
+                if (!info->target_game_id) goto done;
+            } else if (settings) {
+                ZSharpSettings project;
+                ZSharpDiagnostic diagnostic = {0};
+                int matches;
+                if (!zsharp_settings_parse_source(text, &project, &diagnostic, error, error_size)) {
+                    package_error(error, error_size, "game add-on settings are invalid: %s", diagnostic.message);
+                    goto done;
+                }
+                matches = validate_addon_settings(&project, error, error_size) &&
+                          strcmp(project.project_id, info->project_id) == 0 &&
+                          strcmp(project.project_name, info->project_name) == 0 &&
+                          memcmp(project.version, info->version, sizeof(info->version)) == 0;
+                zsharp_settings_free(&project);
+                if (!matches) {
+                    if (error != NULL && error_size > 0 && error[0] == '\0')
+                        package_error(error, error_size, "game add-on settings do not match its package header");
+                    goto done;
+                }
+                have_settings = 1;
+            } else {
+                *asset = text;
+                text = NULL;
+            }
+            free(text);
+            text = NULL;
+        } else {
+            ZSharpSha256 hash;
+            unsigned char buffer[64 * 1024];
+            unsigned char actual[ZSHARP_SHA256_SIZE];
+            zsharp_sha256_init(&hash);
+            while (size > 0) {
+                size_t count = size < sizeof(buffer) ? (size_t)size : sizeof(buffer);
+                if (fread(buffer, 1, count, file) != count) {
+                    package_error(error, error_size, "game add-on entry '%s' is truncated", relative);
+                    goto done;
+                }
+                zsharp_sha256_update(&hash, buffer, count);
+                size -= count;
+            }
+            zsharp_sha256_final(&hash, actual);
+            if (memcmp(expected, actual, sizeof(actual)) != 0) {
+                package_error(error, error_size, "game add-on entry '%s' failed integrity verification", relative);
+                goto done;
+            }
+        }
+        free(prior);
+        prior = relative;
+        relative = NULL;
+    }
+    if (!have_settings || fgetc(file) != EOF || ferror(file)) {
+        package_error(error, error_size, "game add-on is missing settings or has trailing data");
+    } else if (requested && !*asset) {
+        package_error(error, error_size, "add-on entry '%s' is unavailable", requested);
+    } else {
+        for (size_t i = 0; grouped && i < grouped->path_count; ++i) {
+            if (found_paths[i]) continue;
+            package_error(error, error_size, "Mod.feed script '%s' is unavailable in the mod package",
+                          grouped->paths[i]);
+            goto done;
+        }
+        ok = 1;
+    }
+done:
+    free(text);
+    free(relative);
+    free(prior);
+    if (!ok && asset != NULL) {
+        free(*asset);
+        *asset = NULL;
+    }
+    return ok;
+}
+
+static int read_package_kind_matches(const char *path, ZSharpPackageKind kind,
+                                     char *error, size_t error_size) {
+    ZSharpPackageKind expected = package_kind(path);
+    if ((is_addon(kind) || is_addon(expected)) && expected != kind) {
+        package_error(error, error_size, "game add-on extension does not match the package type");
+        return 0;
+    }
+    return 1;
 }
 
 static int read_source_zip_info(FILE *file, const char *package_path,
@@ -951,6 +2305,7 @@ static int read_source_zip_info(FILE *file, const char *package_path,
     info->kind = kind;
     memcpy(info->version, settings.version, sizeof(info->version));
     info->file_count = entry_count;
+    info->source_package = 1;
     zsharp_settings_free(&settings);
     if (info->project_id == NULL || info->project_name == NULL) {
         zsharp_package_info_free(info);
@@ -969,6 +2324,7 @@ int zsharp_package_read_info(const char *package_path, ZSharpPackageInfo *info,
     FILE *file = fopen(package_path, "rb");
     unsigned char prefix[4];
     int ok;
+    memset(info, 0, sizeof(*info));
     if (file == NULL) {
         package_error(error, error_size, "could not open '%s'", package_path);
         return 0;
@@ -979,32 +2335,119 @@ int zsharp_package_read_info(const char *package_path, ZSharpPackageInfo *info,
         package_error(error, error_size, "package header is truncated");
         return 0;
     }
-    ok = zip_u32(prefix) == 0x04034b50u
-        ? read_source_zip_info(file, package_path, info, error, error_size)
-        : read_header(file, info, error, error_size);
+    if (zip_u32(prefix) == 0x04034b50u) {
+        if (is_addon(package_kind(package_path))) {
+            package_error(error, error_size, "game add-ons must be compiled packages");
+            ok = 0;
+        } else ok = read_source_zip_info(file, package_path, info, error, error_size);
+    } else {
+        ok = read_header(file, info, error, error_size) &&
+             read_package_kind_matches(package_path, info->kind, error, error_size);
+        if (ok && is_addon(info->kind))
+            ok = read_addon_stream(file, info, NULL, NULL, NULL, error, error_size);
+    }
     fclose(file);
+    if (!ok) zsharp_package_info_free(info);
     return ok;
 }
 
-int zsharp_package_create(const char *project_path, const char *output_path,
-                          char *error, size_t error_size) {
-    ZSharpPackageKind kind = package_kind(output_path);
+static int read_addon_text(const char *archive, const char *expected_game_id,
+    const char *expected_addon_id, ZSharpPackageKind kind, const char *relative,
+    char **contents, const ZSharpModFeed *grouped, char *error, size_t error_size) {
+    ZSharpPackageInfo info = {0};
+    FILE *file;
+    int ok = 0;
+    *contents = NULL;
+    file = fopen(archive, "rb");
+    if (file == NULL) {
+        package_error(error, error_size, "could not open installed add-on");
+        return 0;
+    }
+    if (read_header(file, &info, error, error_size) &&
+        read_package_kind_matches(archive, info.kind, error, error_size)) {
+        if (info.kind != kind) {
+            package_error(error, error_size, "installed add-on does not match the requested package kind");
+        } else if (read_addon_stream(file, &info, relative, contents, grouped, error, error_size)) {
+            ok = strcmp(info.target_game_id, expected_game_id) == 0 &&
+                 strcmp(info.project_id, expected_addon_id) == 0;
+            if (!ok) {
+                free(*contents);
+                *contents = NULL;
+                package_error(error, error_size, "installed add-on does not match the requested game and add-on IDs");
+            }
+        }
+    }
+    fclose(file);
+    zsharp_package_info_free(&info);
+    return ok;
+}
+
+int zsharp_package_read_addon_text(const char *archive, const char *expected_game_id,
+    const char *expected_addon_id, const char *relative,
+    char **contents, char *error, size_t error_size) {
+    *contents = NULL;
+    if (!addon_path_allowed(relative, 0) || addon_ends_with(relative, ZSHARP_SOURCE_EXTENSION) ||
+        addon_ends_with(relative, ".zsettings") || !strcmp(relative, ZSHARP_PACKAGE_ADDON_MANIFEST)) {
+        package_error(error, error_size, "DLC.readText requires a public asset path");
+        return 0;
+    }
+    return read_addon_text(archive, expected_game_id, expected_addon_id, ZSHARP_PACKAGE_DLC,
+                           relative, contents, NULL, error, error_size);
+}
+
+int zsharp_package_read_mod_module(const char *archive, const char *game_id,
+    const char *addon_id, const char *module, char **source, char *error,
+    size_t error_size) {
+    *source = NULL;
+    if (!module || !ends_with(module, ZSHARP_SOURCE_EXTENSION) || !addon_path_allowed(module, 0)) {
+        package_error(error, error_size, "Mod.run requires an explicit project-relative .zsharp module path");
+        return 0;
+    }
+    return read_addon_text(archive, game_id, addon_id, ZSHARP_PACKAGE_MOD, module,
+                           source, NULL, error, error_size);
+}
+
+int zsharp_package_check_mod_paths(const char *archive, const char *game_id,
+    const char *addon_id, const char *module, const char *expected_source,
+    const ZSharpModFeed *grouped, char *error, size_t error_size) {
+    char *source = NULL;
+    if (!mod_paths_allowed(grouped, error, error_size) ||
+        !read_addon_text(archive, game_id, addon_id, ZSHARP_PACKAGE_MOD, module,
+                         &source, grouped, error, error_size)) return 0;
+    int matches = strcmp(source, expected_source) == 0;
+    free(source);
+    if (!matches)
+        package_error(error, error_size, "installed mod changed while reading Mod.feed");
+    return matches;
+}
+
+static int create_bytecoded_package(const char *project_path, const char *output_path,
+                                     BytecodedBuild build, char *error, size_t error_size) {
+    ZSharpPackageKind kind = build.kind;
     char *root = NULL;
     char *temporary = NULL;
-    char *bytecode_temporary = NULL;
-    char *game_startup = NULL;
+    char *stamp_path = NULL, *addon_target = NULL;
     const char *startup_relative = NULL;
     PackageFileList files = {0};
+    ModdingGuide guide = {0};
     ZSharpValidationContext validation = {0};
+    PackageSourceCache cache = {0};
+    PackageRules rules = {.target = build.target};
+    PackageFileScope scope = {NULL, &rules};
+    ZSharpProjectFileFilter project_filter = {&scope, source_excluded_for_target};
+    const ZSharpProjectFileFilter *previous_filter;
+    PackageStamp stamp;
+    ZSharpSourceCache cache_scope = { &cache, parse_package_import };
+    const ZSharpSourceCache *previous_cache;
     ZSharpSettings settings;
     ZSharpDiagnostic diagnostic;
     FILE *output = NULL;
     uint64_t total = 0;
     size_t index;
-    int ok = 0;
+    int ok = 0, reuse, record_stamp, guide_changed = 0, addon = is_addon(kind);
     if (kind == 0 || kind == ZSHARP_PACKAGE_PACK) {
         package_error(error, error_size,
-                      "package output must end in .zapp or .zgame");
+                      "package output must end in .zapp, .zgame, .zmod, or .zdlc");
         return 0;
     }
     root = zsharp_project_find_root(project_path, error, error_size);
@@ -1017,7 +2460,8 @@ int zsharp_package_create(const char *project_path, const char *output_path,
         free(root);
         return 0;
     }
-    if (!zsharp_project_validate_settings(&settings, root, error,
+    if ((addon && !validate_addon_settings(&settings, error, error_size)) ||
+        !zsharp_project_validate_settings(&settings, root, error,
                                           error_size)) {
         zsharp_settings_free(&settings);
         free(root);
@@ -1032,26 +2476,100 @@ int zsharp_package_create(const char *project_path, const char *output_path,
         free(root);
         return 0;
     }
-    if (!zsharp_package_prepare_dependencies(root, NULL, 0, error, error_size) ||
-        !collect_package_files(root, &settings, &files, error, error_size) ||
-        !validate_sources(&files, &settings, root,
-                          kind == ZSHARP_PACKAGE_GAME, &validation, error, error_size))
+    prepare_package_source_cache(&cache, root);
+    scope.root = root;
+    cache.scope = &scope;
+    previous_cache = zsharp_project_use_source_cache(&cache_scope);
+    previous_filter = zsharp_project_use_file_filter(&project_filter);
+    if (!package_rules_load(&rules, root, &settings, error, error_size) ||
+        (!addon && !prepare_package_dependencies(root, &rules, error, error_size)) ||
+        !collect_package_files(root, &settings, &rules, &files, error, error_size))
         goto done;
-    if (kind == ZSHARP_PACKAGE_GAME) {
-        game_startup = find_game_startup(&files, error, error_size);
-        if (game_startup == NULL) goto done;
-        if (!validate_game_objects(&files, &settings, root, game_startup, &validation, error,
-                                   error_size)) goto done;
-        startup_relative = game_startup;
-    } else if (settings.native_target_count == 0) {
-        startup_relative = settings.window_startup;
+    if (addon) {
+        char manifest[ADDON_MAX_MANIFEST + 1];
+        size_t length;
+        int valid;
+        FILE *source;
+        qsort(files.items, files.count, sizeof(*files.items), compare_addon_files);
+        if (!require_packaged_file(&files, ZSHARP_PACKAGE_ADDON_MANIFEST, error, error_size))
+            goto done;
+        for (index = 0; index < files.count; ++index) {
+            const char *relative = files.items[index].relative;
+            if (!addon_path_allowed(relative, 0) ||
+                (index && compare_addon_files(&files.items[index - 1], &files.items[index]) == 0)) {
+                package_error(error, error_size, "invalid or duplicate add-on path '%s'", relative);
+                goto done;
+            }
+        }
+        source = source_cache_open(files.items[0].absolute);
+        if (!source) {
+            package_error(error, error_size, "could not read %s", ZSHARP_PACKAGE_ADDON_MANIFEST);
+            goto done;
+        }
+        length = fread(manifest, 1, sizeof(manifest), source);
+        valid = !ferror(source) && length <= ADDON_MAX_MANIFEST;
+        fclose(source);
+        if (!valid) {
+            package_error(error, error_size, "%s is too large or unreadable", ZSHARP_PACKAGE_ADDON_MANIFEST);
+            goto done;
+        }
+        addon_target = parse_addon_manifest(manifest, length, settings.project_id, error, error_size);
+        if (!addon_target) goto done;
+        cache.addon_files = &files;
     }
-    if (startup_relative != NULL &&
-        !append_startup_bytecode(&files, &settings, root, startup_relative,
-                                 kind == ZSHARP_PACKAGE_GAME, &validation, output_path,
-                                 &bytecode_temporary, error, error_size))
-        goto done;
+    if (build.quest_payload != NULL &&
+        !append_game_variant(&files, ZSHARP_PACKAGE_QUEST_VARIANT, build.quest_payload,
+                             &settings, error, error_size)) goto done;
+    if (build.android_payload != NULL &&
+        !append_game_variant(&files, ZSHARP_PACKAGE_ANDROID_VARIANT, build.android_payload,
+                             &settings, error, error_size)) goto done;
+    if (kind == ZSHARP_PACKAGE_APP && settings.native_target_count == 0)
+        startup_relative = settings.window_startup;
     qsort(files.items, files.count, sizeof(*files.items), compare_files);
+    if (!build.transient && !addon)
+        stamp_path = package_stamp_path(&cache, output_path, &files, kind,
+                                        startup_relative, &stamp);
+    reuse = package_stamp_matches(stamp_path, output_path, &stamp);
+    if (!validate_sources(&files, &settings, root, kind == ZSHARP_PACKAGE_GAME,
+                          &cache, !reuse && (startup_relative != NULL ||
+                                             kind == ZSHARP_PACKAGE_GAME || addon) ? output_path : NULL,
+                          kind == ZSHARP_PACKAGE_GAME ? &startup_relative : NULL,
+                          kind, addon_target, &guide, &validation, error, error_size))
+        goto done;
+    if (kind == ZSHARP_PACKAGE_GAME &&
+        !validate_game_package(root, startup_relative, &files, &validation, error, error_size))
+        goto done;
+    if (kind == ZSHARP_PACKAGE_GAME &&
+        !finish_modding_guide(&guide, root, &rules, &files, &guide_changed, error, error_size))
+        goto done;
+    if (startup_relative != NULL &&
+        (!reuse || kind != ZSHARP_PACKAGE_GAME) &&
+        !append_startup_bytecode(&files, &settings, root, startup_relative,
+                                 kind == ZSHARP_PACKAGE_GAME, &cache, &validation,
+                                 reuse ? NULL : output_path,
+                                 error, error_size))
+        goto done;
+    if (reuse && !cache.has_dynamic_syntax && !guide_changed) {
+        ok = build.transient || publish_modding_guide(&guide, root, error, error_size);
+        goto done;
+    }
+    if (reuse) {
+        if ((startup_relative != NULL &&
+             !validate_sources(&files, &settings, root, kind == ZSHARP_PACKAGE_GAME,
+                               &cache, output_path, NULL, kind, NULL, NULL,
+                               &validation, error, error_size)) ||
+            (startup_relative != NULL &&
+             !append_startup_bytecode(&files, &settings, root, startup_relative,
+                                      kind == ZSHARP_PACKAGE_GAME, &cache, &validation,
+                                      output_path, error, error_size)))
+            goto done;
+    }
+    qsort(files.items, files.count, sizeof(*files.items),
+          addon ? compare_addon_files : compare_files);
+    if (guide_changed && !build.transient && !addon) {
+        free(stamp_path);
+        stamp_path = package_stamp_path(&cache, output_path, &files, kind, NULL, &stamp);
+    }
     for (index = 0; index < files.count; index++) {
         if (UINT64_MAX - total < files.items[index].size ||
             (total += files.items[index].size) > PACKAGE_MAX_TOTAL) {
@@ -1059,15 +2577,9 @@ int zsharp_package_create(const char *project_path, const char *output_path,
             goto done;
         }
     }
-    temporary = (char *)malloc(strlen(output_path) + 5);
-    if (temporary == NULL) {
-        package_error(error, error_size, "out of memory");
-        goto done;
-    }
-    sprintf(temporary, "%s.tmp", output_path);
-    output = fopen(temporary, "wb");
+    output = source_cache_temporary(output_path, &temporary);
     if (output == NULL) {
-        package_error(error, error_size, "could not create '%s'", temporary);
+        package_error(error, error_size, "could not stage '%s'", output_path);
         goto done;
     }
     if (fwrite(PACKAGE_MAGIC, 1, PACKAGE_MAGIC_SIZE, output) !=
@@ -1084,23 +2596,26 @@ int zsharp_package_create(const char *project_path, const char *output_path,
         if (!write_text(output, item->relative) ||
             !write_u64(output, item->size) ||
             fwrite(item->hash, 1, sizeof(item->hash), output) !=
-                sizeof(item->hash) ||
-            !copy_file_to_stream(item->absolute, output)) goto write_failed;
+                sizeof(item->hash)) goto write_failed;
+        if (!copy_package_file(item, output, 0)) {
+            package_error(error, error_size,
+                          "could not copy '%s' with its expected digest; check for concurrent edits",
+                          item->relative);
+            goto done;
+        }
     }
     if (fclose(output) != 0) {
         output = NULL;
         goto write_failed_closed;
     }
     output = NULL;
-#ifdef _WIN32
-    if (!MoveFileExA(temporary, output_path,
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-#else
-    if (rename(temporary, output_path) != 0) {
-#endif
-        package_error(error, error_size, "could not finalize '%s'", output_path);
+    record_stamp = stamp_path != NULL && !cache.has_dynamic_syntax &&
+                   zsharp_sha256_file(temporary, stamp.output);
+    if (!source_cache_replace(temporary, output_path, error, error_size))
         goto done;
-    }
+    if (!build.transient && !publish_modding_guide(&guide, root, error, error_size))
+        goto done;
+    if (record_stamp) save_package_stamp(&cache, stamp_path, &stamp);
     ok = 1;
     goto done;
 write_failed:
@@ -1110,18 +2625,73 @@ write_failed_closed:
     package_error(error, error_size, "could not write '%s'", output_path);
 done:
     if (output != NULL) fclose(output);
-    if (!ok && temporary != NULL) remove(temporary);
-    if (bytecode_temporary != NULL) remove(bytecode_temporary);
+    if (!ok && temporary != NULL) remove_temporary(temporary);
     free(temporary);
-    free(bytecode_temporary);
-    free(game_startup);
+    free(stamp_path);
+    free(addon_target);
     if (getenv("ZSHARP_PACKAGE_PROFILE") != NULL)
         fprintf(stderr, "package validation: game model loads=%zu, placements=%zu\n",
                 validation.game_model_loads, validation.game == NULL ? 0 : validation.game->object_count);
+    finish_package_source_cache(&cache, previous_cache);
+    zsharp_project_use_file_filter(previous_filter);
+    package_rules_free(&rules);
     zsharp_project_validation_free(&validation);
     file_list_free(&files);
+    free_modding_guide(&guide);
     zsharp_settings_free(&settings);
     free(root);
+    return ok;
+}
+
+int zsharp_package_create(const char *project_path, const char *output_path,
+                          char *error, size_t error_size) {
+    BytecodedBuild build = {.kind = package_kind(output_path)};
+    return create_bytecoded_package(project_path, output_path, build, error, error_size);
+}
+
+static int stage_game_variant(const char *root, const char *output_path, unsigned target,
+                              char **path, char *error, size_t error_size) {
+    FILE *reservation = source_cache_temporary(output_path, path);
+    if (reservation == NULL) {
+        package_error(error, error_size, "could not stage a mobile game build");
+        return 0;
+    }
+    if (fclose(reservation) != 0) {
+        package_error(error, error_size, "could not close the mobile game staging file");
+        return 0;
+    }
+    BytecodedBuild build = {.kind = ZSHARP_PACKAGE_GAME, .target = target, .transient = 1};
+    return create_bytecoded_package(root, *path, build, error, error_size);
+}
+
+static int create_universal_game(const char *root, const char *output_path,
+                                 char *error, size_t error_size) {
+    ZSharpSettings settings;
+    ZSharpDiagnostic diagnostic;
+    if (!zsharp_settings_load(root, &settings, &diagnostic, error, error_size)) {
+        if (diagnostic.message[0] != '\0')
+            package_error(error, error_size, "project.zsettings:%u:%u: %s", diagnostic.line,
+                          diagnostic.column, diagnostic.message);
+        return 0;
+    }
+    int quest = settings.xr_allowed;
+    int android = (settings.allowed_devices & ZSHARP_DEVICE_ANDROID) != 0;
+    zsharp_settings_free(&settings);
+    if (!quest && !android) {
+        package_error(error, error_size, "universal packages require XR: true or Android: true in AllowedDevices");
+        return 0;
+    }
+    char *quest_path = NULL;
+    char *android_path = NULL;
+    int ok = (!quest || stage_game_variant(root, output_path, ZSHARP_BUILD_SXR, &quest_path, error, error_size)) &&
+             (!android || stage_game_variant(root, output_path, ZSHARP_BUILD_ANDROID, &android_path, error, error_size));
+    BytecodedBuild desktop = {.kind = ZSHARP_PACKAGE_GAME, .quest_payload = quest_path,
+                             .android_payload = android_path};
+    if (ok) ok = create_bytecoded_package(root, output_path, desktop, error, error_size);
+    if (quest_path != NULL) remove_temporary(quest_path);
+    if (android_path != NULL) remove_temporary(android_path);
+    free(quest_path);
+    free(android_path);
     return ok;
 }
 
@@ -1156,14 +2726,24 @@ static int write_zip_central_header(FILE *output, const PackageFile *item) {
 }
 
 static int create_source_zip(const char *project_path,
-                             const char *output_path, char *error,
+                             const char *output_path, unsigned build_target, char *error,
                              size_t error_size) {
     ZSharpPackageKind kind = package_kind(output_path);
     char *root = NULL;
     char *temporary = NULL;
-    char *game_startup = NULL;
+    const char *game_startup = NULL;
     PackageFileList files = {0};
+    ModdingGuide guide = {0};
     ZSharpValidationContext validation = {0};
+    PackageSourceCache cache = {0};
+    PackageRules rules = {.target = build_target == ZSHARP_BUILD_UNIVERSAL ? 0 : build_target,
+                          .source_dependency = kind == ZSHARP_PACKAGE_PACK,
+                          .universal_source = build_target == ZSHARP_BUILD_UNIVERSAL};
+    PackageFileScope scope = {NULL, &rules};
+    ZSharpProjectFileFilter project_filter = {&scope, source_excluded_for_target};
+    const ZSharpProjectFileFilter *previous_filter;
+    ZSharpSourceCache cache_scope = { &cache, parse_package_import };
+    const ZSharpSourceCache *previous_cache;
     ZSharpSettings settings;
     ZSharpDiagnostic diagnostic;
     FILE *output = NULL;
@@ -1171,7 +2751,7 @@ static int create_source_zip(const char *project_path,
     long central_offset;
     long central_end;
     size_t comment_length = strlen(SOURCE_ZIP_COMMENT);
-    int ok = 0;
+    int ok = 0, guide_changed = 0;
     root = zsharp_project_find_root(project_path, error, error_size);
     if (root == NULL) return 0;
     if (!zsharp_settings_load(root, &settings, &diagnostic, error,
@@ -1183,6 +2763,11 @@ static int create_source_zip(const char *project_path,
         free(root);
         return 0;
     }
+    prepare_package_source_cache(&cache, root);
+    scope.root = root;
+    cache.scope = &scope;
+    previous_cache = zsharp_project_use_source_cache(&cache_scope);
+    previous_filter = zsharp_project_use_file_filter(&project_filter);
     if (!zsharp_project_validate_settings(&settings, root, error,
                                           error_size)) {
         goto done;
@@ -1194,17 +2779,20 @@ static int create_source_zip(const char *project_path,
                       "app packages require a Window Startup entry or Native target");
         goto done;
     }
-    if (!zsharp_package_prepare_dependencies(root, NULL, 0, error, error_size) ||
-        !collect_package_files(root, &settings, &files, error, error_size) ||
-        !validate_sources(&files, &settings, root,
-                          kind == ZSHARP_PACKAGE_GAME, &validation, error, error_size))
+    if (!package_rules_load(&rules, root, &settings, error, error_size) ||
+        !prepare_package_dependencies(root, &rules, error, error_size) ||
+        !collect_package_files(root, &settings, &rules, &files, error, error_size))
         goto done;
-    if (kind == ZSHARP_PACKAGE_GAME) {
-        game_startup = find_game_startup(&files, error, error_size);
-        if (game_startup == NULL) goto done;
-        if (!validate_game_objects(&files, &settings, root, game_startup, &validation, error,
-                                   error_size)) goto done;
-    }
+    qsort(files.items, files.count, sizeof(*files.items), compare_files);
+    if (!validate_sources(&files, &settings, root, kind == ZSHARP_PACKAGE_GAME,
+                          &cache, NULL, &game_startup, kind, NULL, &guide, &validation, error, error_size))
+        goto done;
+    if (kind == ZSHARP_PACKAGE_GAME &&
+        !validate_game_package(root, game_startup, &files, &validation, error, error_size))
+        goto done;
+    if (kind == ZSHARP_PACKAGE_GAME &&
+        !finish_modding_guide(&guide, root, &rules, &files, &guide_changed, error, error_size))
+        goto done;
     if (files.count == 0 || files.count > UINT16_MAX) {
         package_error(error, error_size,
                       "unbytecoded packages support at most %u files",
@@ -1223,24 +2811,22 @@ static int create_source_zip(const char *project_path,
             goto done;
         }
     }
-    temporary = (char *)malloc(strlen(output_path) + 5);
-    if (temporary == NULL) {
-        package_error(error, error_size, "out of memory");
-        goto done;
-    }
-    sprintf(temporary, "%s.tmp", output_path);
-    output = fopen(temporary, "wb");
+    output = source_cache_temporary(output_path, &temporary);
     if (output == NULL) {
-        package_error(error, error_size, "could not create '%s'", temporary);
+        package_error(error, error_size, "could not stage '%s'", output_path);
         goto done;
     }
     for (index = 0; index < files.count; index++) {
         long offset = ftell(output);
         if (offset < 0 || (uint64_t)offset > UINT32_MAX) goto zip_too_large;
         files.items[index].zip_offset = (uint32_t)offset;
-        if (!write_zip_local_header(output, &files.items[index]) ||
-            !copy_file_to_stream(files.items[index].absolute, output))
-            goto write_failed;
+        if (!write_zip_local_header(output, &files.items[index])) goto write_failed;
+        if (!copy_package_file(&files.items[index], output, 1)) {
+            package_error(error, error_size,
+                          "could not copy '%s' with its expected CRC; check for concurrent edits",
+                          files.items[index].relative);
+            goto done;
+        }
     }
     central_offset = ftell(output);
     if (central_offset < 0 || (uint64_t)central_offset > UINT32_MAX)
@@ -1267,15 +2853,9 @@ static int create_source_zip(const char *project_path,
         goto write_failed_closed;
     }
     output = NULL;
-#ifdef _WIN32
-    if (!MoveFileExA(temporary, output_path,
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-#else
-    if (rename(temporary, output_path) != 0) {
-#endif
-        package_error(error, error_size, "could not finalize '%s'", output_path);
+    if (!source_cache_replace(temporary, output_path, error, error_size))
         goto done;
-    }
+    if (!publish_modding_guide(&guide, root, error, error_size)) goto done;
     ok = 1;
     goto done;
 zip_too_large:
@@ -1289,14 +2869,17 @@ write_failed_closed:
     package_error(error, error_size, "could not write '%s'", output_path);
 done:
     if (output != NULL) fclose(output);
-    if (!ok && temporary != NULL) remove(temporary);
+    if (!ok && temporary != NULL) remove_temporary(temporary);
     free(temporary);
-    free(game_startup);
     if (getenv("ZSHARP_PACKAGE_PROFILE") != NULL)
         fprintf(stderr, "package validation: game model loads=%zu, placements=%zu\n",
                 validation.game_model_loads, validation.game == NULL ? 0 : validation.game->object_count);
+    finish_package_source_cache(&cache, previous_cache);
+    zsharp_project_use_file_filter(previous_filter);
+    package_rules_free(&rules);
     zsharp_project_validation_free(&validation);
     file_list_free(&files);
+    free_modding_guide(&guide);
     zsharp_settings_free(&settings);
     free(root);
     return ok;
@@ -1330,12 +2913,17 @@ static int valid_package_name(const char *name, char *error,
                       "use the filename without .zapp or .zgame (or .zpackage)");
         return 0;
     }
+    if (addon_ends_with(name, ".zmod") || addon_ends_with(name, ".zdlc")) {
+        package_error(error, error_size, "use the filename without .zmod or .zdlc");
+        return 0;
+    }
     return 1;
 }
 
 int zsharp_package_create_named(const char *project_path,
                                 ZSharpPackageKind kind,
                                 const char *package_name,
+                                unsigned build_target,
                                 char **output_path, char *error,
                                 size_t error_size) {
     const char *extension;
@@ -1346,8 +2934,17 @@ int zsharp_package_create_named(const char *project_path,
     size_t filename_length;
     int ok = 0;
     if (output_path != NULL) *output_path = NULL;
-    if (kind != ZSHARP_PACKAGE_APP && kind != ZSHARP_PACKAGE_GAME && kind != ZSHARP_PACKAGE_PACK) {
-        package_error(error, error_size, "package type must be app, game or pack");
+    if (kind != ZSHARP_PACKAGE_APP && kind != ZSHARP_PACKAGE_GAME &&
+        kind != ZSHARP_PACKAGE_PACK && !is_addon(kind)) {
+        package_error(error, error_size, "package type must be app, game, pack, mod, or dlc");
+        return 0;
+    }
+    if (is_addon(kind) && build_target != 0) {
+        package_error(error, error_size, "game add-ons do not accept a platform build target");
+        return 0;
+    }
+    if (build_target == ZSHARP_BUILD_UNIVERSAL && kind != ZSHARP_PACKAGE_GAME) {
+        package_error(error, error_size, "the universal target is available for game packages");
         return 0;
     }
     if (!valid_package_name(package_name, error, error_size)) return 0;
@@ -1356,7 +2953,8 @@ int zsharp_package_create_named(const char *project_path,
     packages = join_path(root, "Packages");
     if (packages == NULL ||
         !make_directories(packages, error, error_size)) goto done;
-    extension = kind == ZSHARP_PACKAGE_APP ? ".zapp" : kind == ZSHARP_PACKAGE_GAME ? ".zgame" : ".zpackage";
+    extension = kind == ZSHARP_PACKAGE_APP ? ".zapp" : kind == ZSHARP_PACKAGE_GAME ? ".zgame" :
+                kind == ZSHARP_PACKAGE_PACK ? ".zpackage" : kind == ZSHARP_PACKAGE_MOD ? ".zmod" : ".zdlc";
     filename_length = strlen(package_name) + strlen(extension);
     filename = (char *)malloc(filename_length + 1);
     if (filename == NULL) {
@@ -1369,9 +2967,13 @@ int zsharp_package_create_named(const char *project_path,
         package_error(error, error_size, "out of memory");
         goto done;
     }
-    if (!(kind == ZSHARP_PACKAGE_PACK
-          ? create_source_zip(root, destination, error, error_size)
-          : zsharp_package_create(root, destination, error, error_size))) goto done;
+    BytecodedBuild build = {.kind = kind, .target = build_target};
+    if (kind == ZSHARP_PACKAGE_PACK)
+        ok = create_source_zip(root, destination, 0, error, error_size);
+    else if (build_target == ZSHARP_BUILD_UNIVERSAL)
+        ok = create_universal_game(root, destination, error, error_size);
+    else ok = create_bytecoded_package(root, destination, build, error, error_size);
+    if (!ok) goto done;
     if (output_path != NULL) {
         *output_path = destination;
         destination = NULL;
@@ -1387,7 +2989,8 @@ done:
 
 int zsharp_package_create_unbytecoded_named(
     const char *project_path, ZSharpPackageKind kind,
-    const char *package_name, char **output_path, char *error,
+    const char *package_name, unsigned build_target,
+    char **output_path, char *error,
     size_t error_size) {
     const char *extension;
     static const char suffix[] = "-unbytecoded";
@@ -1398,6 +3001,10 @@ int zsharp_package_create_unbytecoded_named(
     size_t filename_length;
     int ok = 0;
     if (output_path != NULL) *output_path = NULL;
+    if (build_target == ZSHARP_BUILD_UNIVERSAL && kind != ZSHARP_PACKAGE_GAME) {
+        package_error(error, error_size, "the universal target is available for game packages");
+        return 0;
+    }
     if (kind != ZSHARP_PACKAGE_APP && kind != ZSHARP_PACKAGE_GAME) {
         package_error(error, error_size, "package type must be app or game");
         return 0;
@@ -1423,7 +3030,7 @@ int zsharp_package_create_unbytecoded_named(
         package_error(error, error_size, "out of memory");
         goto done;
     }
-    if (!create_source_zip(root, destination, error, error_size)) goto done;
+    if (!create_source_zip(root, destination, build_target, error, error_size)) goto done;
     if (output_path != NULL) {
         *output_path = destination;
         destination = NULL;
@@ -1480,6 +3087,16 @@ static int safe_relative_path(const char *path) {
     }
 }
 
+char *zsharp_package_startup_source(const char *root, const char *bytecode_path) {
+    char *relative = zsharp_bytecode_source_name(bytecode_path);
+    char *result = NULL;
+    if (relative != NULL && safe_relative_path(relative) &&
+        ends_with(relative, ZSHARP_SOURCE_EXTENSION))
+        result = join_path(root, relative);
+    free(relative);
+    return result;
+}
+
 static char *cache_base(char *error, size_t error_size) {
     const char *base = getenv("ZSHARP_PACKAGE_CACHE");
     char *first;
@@ -1527,7 +3144,7 @@ static char *cache_base(char *error, size_t error_size) {
 
 static int make_directory(const char *path) {
 #ifdef _WIN32
-    if (CreateDirectoryA(path, NULL)) return 1;
+    if (package_create_directory(path)) return 1;
     return GetLastError() == ERROR_ALREADY_EXISTS;
 #else
     if (mkdir(path, 0700) == 0) return 1;
@@ -1587,7 +3204,24 @@ static int make_parent_directories(const char *path, char *error,
     return ok;
 }
 
-static char *package_cache_root(const char *package_path,
+static int hash_open_package(FILE *file, unsigned char digest[ZSHARP_SHA256_SIZE]) {
+    fpos_t position;
+    ZSharpSha256 hash;
+    unsigned char buffer[64 * 1024];
+    size_t count;
+    int ok;
+    if (fgetpos(file, &position) != 0 || fseek(file, 0, SEEK_SET) != 0) return 0;
+    zsharp_sha256_init(&hash);
+    while ((count = fread(buffer, 1, sizeof(buffer), file)) != 0)
+        zsharp_sha256_update(&hash, buffer, count);
+    ok = !ferror(file);
+    if (fsetpos(file, &position) != 0 || !ok) return 0;
+    zsharp_sha256_final(&hash, digest);
+    return 1;
+}
+
+static char *package_cache_root(const char *package_path, FILE *file,
+                                char *archive_hash,
                                 const ZSharpPackageInfo *info, char *error,
                                 size_t error_size) {
     unsigned char package_hash[ZSHARP_SHA256_SIZE];
@@ -1601,11 +3235,13 @@ static char *package_cache_root(const char *package_path,
         package_error(error, error_size, "package PID is invalid");
         return NULL;
     }
-    if (!zsharp_sha256_file(package_path, package_hash)) {
+    if (!(file != NULL ? hash_open_package(file, package_hash)
+                        : zsharp_sha256_file(package_path, package_hash))) {
         package_error(error, error_size, "could not hash '%s'", package_path);
         return NULL;
     }
     zsharp_hash_hex(package_hash, hash_hex);
+    if (archive_hash != NULL) memcpy(archive_hash, hash_hex, sizeof(hash_hex));
     snprintf(version, sizeof(version), "%u.%u.%u.%u", info->version[0],
              info->version[1], info->version[2], info->version[3]);
     base = cache_base(error, error_size);
@@ -1619,37 +3255,82 @@ static char *package_cache_root(const char *package_path,
     return result;
 }
 
-static int write_entry(FILE *package, const char *target, uint64_t size,
-                       const unsigned char expected[ZSHARP_SHA256_SIZE],
-                       char *error, size_t error_size) {
-    FILE *output;
+static int verify_compiled_entry(FILE *package, FILE *cached, FILE *output,
+                                const char *target, uint64_t size,
+                                const unsigned char expected[ZSHARP_SHA256_SIZE],
+                                int verify_hash, int *matches, char *error, size_t error_size) {
     unsigned char buffer[64 * 1024];
+    unsigned char cached_buffer[64 * 1024];
     uint64_t remaining = size;
     unsigned char actual[ZSHARP_SHA256_SIZE];
-    if (!make_parent_directories(target, error, error_size)) return 0;
-    output = fopen(target, "wb");
-    if (output == NULL) {
-        package_error(error, error_size, "could not extract '%s'", target);
-        return 0;
-    }
+    ZSharpSha256 hash;
+    int same = cached != NULL;
+    if (verify_hash) zsharp_sha256_init(&hash);
     while (remaining > 0) {
         size_t wanted = remaining > sizeof(buffer) ? sizeof(buffer)
                                                     : (size_t)remaining;
         if (fread(buffer, 1, wanted, package) != wanted ||
-            fwrite(buffer, 1, wanted, output) != wanted) {
-            fclose(output);
-            package_error(error, error_size, "package data is truncated");
+            (output != NULL && fwrite(buffer, 1, wanted, output) != wanted)) {
+            package_error(error, error_size, "could not read or extract package entry '%s'", target);
             return 0;
         }
+        if (same && (fread(cached_buffer, 1, wanted, cached) != wanted ||
+                     memcmp(buffer, cached_buffer, wanted) != 0)) same = 0;
+        if (verify_hash) zsharp_sha256_update(&hash, buffer, wanted);
         remaining -= wanted;
     }
-    if (fclose(output) != 0 || !zsharp_sha256_file(target, actual) ||
-        memcmp(actual, expected, ZSHARP_SHA256_SIZE) != 0) {
-        package_error(error, error_size,
-                      "package entry '%s' failed SHA-256 verification", target);
+    if (verify_hash) {
+        zsharp_sha256_final(&hash, actual);
+        if (memcmp(actual, expected, ZSHARP_SHA256_SIZE) != 0) {
+            package_error(error, error_size,
+                          "package entry '%s' failed SHA-256 verification", target);
+            return 0;
+        }
+    }
+    if (same && (fgetc(cached) != EOF || ferror(cached))) same = 0;
+    if (matches != NULL) *matches = same;
+    return 1;
+}
+
+static int write_entry(FILE *package, const char *base, const char *target, uint64_t size,
+                       const unsigned char expected[ZSHARP_SHA256_SIZE],
+                       int verified_archive, char *error, size_t error_size) {
+    FILE *cached, *output;
+    char *temporary = NULL;
+    int ok, matches = 0;
+    if (!source_cache_path(base, target, 0, NULL, error, error_size)) return 0;
+    cached = source_cache_open(target);
+    if (cached != NULL) {
+        fpos_t position;
+        ok = fgetpos(package, &position) == 0;
+        if (ok)
+            ok = verify_compiled_entry(package, cached, NULL, target, size, expected,
+                                       !verified_archive, &matches, error, error_size);
+        else package_error(error, error_size, "could not locate package entry '%s'", target);
+        if (fclose(cached) != 0) matches = 0;
+        if (!ok) return 0;
+        if (matches) return zsharp_package_enable_go_companion(target, error, error_size);
+        if (fsetpos(package, &position) != 0) {
+            package_error(error, error_size, "could not reread package entry '%s'", target);
+            return 0;
+        }
+    }
+    output = source_cache_temporary(target, &temporary);
+    if (output == NULL) {
+        package_error(error, error_size, "could not extract '%s'", target);
         return 0;
     }
-    return zsharp_package_enable_go_companion(target, error, error_size);
+    ok = verify_compiled_entry(package, NULL, output, target, size, expected,
+                               1, NULL, error, error_size);
+    if (fclose(output) != 0) {
+        package_error(error, error_size, "could not finish extracting '%s'", target);
+        ok = 0;
+    }
+    if (ok) ok = source_cache_path(base, target, 0, NULL, error, error_size) &&
+                 source_cache_replace(temporary, target, error, error_size);
+    if (!ok) remove_temporary(temporary);
+    free(temporary);
+    return ok && zsharp_package_enable_go_companion(target, error, error_size);
 }
 
 static int verify_zip_entry(FILE *package, FILE *cached, FILE *output,
@@ -1735,12 +3416,12 @@ static int source_cache_path(const char *base, const char *path, int directory,
         *cursor = '\0';
 #ifdef _WIN32
         {
-            DWORD attributes = GetFileAttributesA(copy);
+            DWORD attributes = package_file_attributes(copy);
             present = attributes != INVALID_FILE_ATTRIBUTES;
             if (!present && wanted_directory &&
                 (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) {
-                if (CreateDirectoryA(copy, NULL) || GetLastError() == ERROR_ALREADY_EXISTS)
-                    attributes = GetFileAttributesA(copy);
+                if (package_create_directory(copy) || GetLastError() == ERROR_ALREADY_EXISTS)
+                    attributes = package_file_attributes(copy);
                 present = attributes != INVALID_FILE_ATTRIBUTES;
             }
             if ((present && ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
@@ -1777,9 +3458,12 @@ static FILE *source_cache_open(const char *path) {
     int descriptor;
 #ifdef _WIN32
     BY_HANDLE_FILE_INFORMATION information;
-    HANDLE handle = CreateFileA(path, GENERIC_READ,
+    wchar_t *wide = package_windows_path(path);
+    if (wide == NULL) return NULL;
+    HANDLE handle = CreateFileW(wide, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wide);
     if (handle == INVALID_HANDLE_VALUE) return NULL;
     if (!GetFileInformationByHandle(handle, &information) ||
         (information.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT |
@@ -1812,12 +3496,29 @@ static FILE *source_cache_temporary(const char *target, char **path) {
     *path = (char *)malloc(capacity);
     if (*path == NULL) return NULL;
 #ifdef _WIN32
+    const char *name = target;
+    for (const char *cursor = target; *cursor != '\0'; cursor++)
+        if (*cursor == '/' || *cursor == '\\') name = cursor + 1;
+    size_t directory_length = (size_t)(name - target);
+    memcpy(*path, target, directory_length);
     for (unsigned attempt = 0; attempt < 100; attempt++) {
-        snprintf(*path, capacity, "%s.zsharp-tmp-%lu-%u", target,
+        snprintf(*path + directory_length, capacity - directory_length, ".zsharp-tmp-%lu-%u",
                  (unsigned long)GetCurrentProcessId(), attempt);
-        descriptor = _open(*path, _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY |
-                            _O_NOINHERIT, _S_IREAD | _S_IWRITE);
-        if (descriptor >= 0 || errno != EEXIST) break;
+        wchar_t *wide = package_windows_path(*path);
+        if (wide == NULL) break;
+        HANDLE handle = CreateFileW(wide, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                    FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD failure = GetLastError();
+        free(wide);
+        if (handle != INVALID_HANDLE_VALUE) {
+            descriptor = _open_osfhandle((intptr_t)handle, _O_WRONLY | _O_BINARY | _O_NOINHERIT);
+            if (descriptor < 0) {
+                CloseHandle(handle);
+                remove_temporary(*path);
+            }
+            break;
+        }
+        if (failure != ERROR_FILE_EXISTS && failure != ERROR_ALREADY_EXISTS) break;
     }
     if (descriptor >= 0) file = _fdopen(descriptor, "wb");
     if (descriptor >= 0 && file == NULL) _close(descriptor);
@@ -1828,7 +3529,7 @@ static FILE *source_cache_temporary(const char *target, char **path) {
     if (descriptor >= 0 && file == NULL) close(descriptor);
 #endif
     if (file == NULL) {
-        if (descriptor >= 0) remove(*path);
+        if (descriptor >= 0) remove_temporary(*path);
         free(*path);
         *path = NULL;
     }
@@ -1838,12 +3539,16 @@ static FILE *source_cache_temporary(const char *target, char **path) {
 static int source_cache_replace(const char *temporary, const char *target,
                                  char *error, size_t error_size) {
 #ifdef _WIN32
-    int ok = MoveFileExA(temporary, target,
-                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    wchar_t *from = package_windows_path(temporary);
+    wchar_t *to = package_windows_path(target);
+    int ok = from != NULL && to != NULL && MoveFileExW(from, to,
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    free(from);
+    free(to);
 #else
     int ok = rename(temporary, target) == 0;
 #endif
-    if (!ok) package_error(error, error_size, "could not replace cached package file '%s'", target);
+    if (!ok) package_error(error, error_size, "could not replace '%s'", target);
     return ok;
 }
 
@@ -1865,7 +3570,7 @@ static int source_cache_write(FILE *package, const char *base, const char *targe
     }
     if (ok) ok = source_cache_path(base, target, 0, NULL, error, error_size) &&
                  source_cache_replace(temporary, target, error, error_size);
-    if (!ok) remove(temporary);
+    if (!ok) remove_temporary(temporary);
     free(temporary);
     return ok && zsharp_package_enable_go_companion(target, error, error_size);
 }
@@ -1879,6 +3584,35 @@ static int source_cache_reserved_path(const char *relative) {
         if (character != (unsigned char)marker[index]) return 0;
     }
     return relative[index] == '\0' || relative[index] == '/';
+}
+
+static int complete_marker_valid(const char *marker, const char *expected) {
+    char contents[96];
+    size_t length = strlen(expected);
+    FILE *complete = source_cache_open(marker);
+    int ok;
+    if (complete == NULL) return 0;
+    ok = length <= sizeof(contents) && fread(contents, 1, length, complete) == length &&
+         memcmp(contents, expected, length) == 0 &&
+         fgetc(complete) == EOF && !ferror(complete);
+    return fclose(complete) == 0 && ok;
+}
+
+static int complete_cache(const char *base, const char *marker, const char *contents, char *error,
+                          size_t error_size) {
+    char *temporary = NULL;
+    FILE *complete = source_cache_temporary(marker, &temporary);
+    int ok = complete != NULL;
+    if (ok && fputs(contents, complete) < 0) ok = 0;
+    if (complete != NULL && fclose(complete) != 0) ok = 0;
+    if (ok) ok = source_cache_path(base, marker, 0, NULL, error, error_size) &&
+                 source_cache_replace(temporary, marker, error, error_size);
+    if (!ok) {
+        if (temporary != NULL) remove_temporary(temporary);
+        package_error(error, error_size, "could not finish installing the package cache");
+    }
+    free(temporary);
+    return ok;
 }
 
 static int extract_source_zip(const char *package_path, char **project_root,
@@ -1902,7 +3636,7 @@ static int extract_source_zip(const char *package_path, char **project_root,
         !zip_eocd(package, &entry_count, &central_offset, error, error_size) ||
         entry_count != info->file_count || fseek(package, 0, SEEK_SET) != 0)
         goto done;
-    root = package_cache_root(package_path, info, error, error_size);
+    root = package_cache_root(package_path, package, NULL, info, error, error_size);
     base = cache_base(error, error_size);
     marker = root == NULL ? NULL : join_path(root,
                                              ".zsharp-package-complete");
@@ -1910,17 +3644,7 @@ static int extract_source_zip(const char *package_path, char **project_root,
     if (!make_directories(base, error, error_size) ||
         !source_cache_path(base, root, 1, NULL, error, error_size) ||
         !source_cache_path(base, marker, 0, &marker_existed, error, error_size)) goto done;
-    {
-        static const char complete_text[] = "verified\n";
-        char contents[sizeof(complete_text) - 1];
-        FILE *complete = source_cache_open(marker);
-        if (complete != NULL) {
-            marker_valid = fread(contents, 1, sizeof(contents), complete) == sizeof(contents) &&
-                           memcmp(contents, complete_text, sizeof(contents)) == 0 &&
-                           fgetc(complete) == EOF && !ferror(complete);
-            if (fclose(complete) != 0) marker_valid = 0;
-        }
-    }
+    marker_valid = complete_marker_valid(marker, "verified\n");
     for (index = 0; index < entry_count; index++) {
         char *relative = NULL;
         char *target;
@@ -2008,25 +3732,8 @@ static int extract_source_zip(const char *package_path, char **project_root,
         }
         zsharp_settings_free(&settings);
     }
-    if (!marker_valid || cache_changed) {
-        char *temporary = NULL;
-        FILE *complete = source_cache_temporary(marker, &temporary);
-        int complete_ok = complete != NULL;
-        if (complete_ok && fputs("verified\n", complete) < 0)
-            complete_ok = 0;
-        if (complete != NULL && fclose(complete) != 0)
-            complete_ok = 0;
-        if (complete_ok)
-            complete_ok = source_cache_path(base, marker, 0, NULL, error, error_size) &&
-                          source_cache_replace(temporary, marker, error, error_size);
-        if (!complete_ok && temporary != NULL) remove(temporary);
-        free(temporary);
-        if (!complete_ok) {
-            package_error(error, error_size,
-                          "could not finish installing the package cache");
-            goto done;
-        }
-    }
+    if ((!marker_valid || cache_changed) &&
+        !complete_cache(base, marker, "verified\n", error, error_size)) goto done;
     *project_root = root;
     if (new_install != NULL) *new_install = !marker_existed;
     root = NULL;
@@ -2319,7 +4026,8 @@ done:
 }
 
 static int prepare_dependencies(const char *root, const char *const *providers, size_t provider_count,
-    const char **stack, unsigned depth, unsigned *visits, char *error, size_t error_size) {
+    const char **stack, unsigned depth, unsigned *visits, const PackageFileScope *scope,
+    char *error, size_t error_size) {
     ZSharpSettings settings;
     ZSharpDiagnostic diagnostic;
     char *directory = NULL;
@@ -2354,6 +4062,7 @@ static int prepare_dependencies(const char *root, const char *const *providers, 
         lock.descriptor = -1;
 #endif
         if (strcmp(dependency->project_id, "zsharpwindow") == 0 || strcmp(dependency->project_id, "zsharpgame") == 0 ||
+            strcmp(dependency->project_id, "zsharpheadless") == 0 ||
             strcmp(dependency->project_id, "zsharp") == 0 || strcmp(dependency->project_id, "zos") == 0) continue;
         for (provider = 0; provider < provider_count; provider++)
             if (strcmp(providers[provider], dependency->project_id) == 0) break;
@@ -2362,11 +4071,26 @@ static int prepare_dependencies(const char *root, const char *const *providers, 
             package_error(error, error_size, "invalid dependency project ID"); goto done;
         }
         snprintf(version, sizeof(version), "%u.%u.%u.%u", dependency->version[0], dependency->version[1], dependency->version[2], dependency->version[3]);
-        if (!dependency_lock_acquire(directory, dependency->project_id, version, &lock, error, error_size)) goto dependency_done;
-        locked = 1;
         parent = join_path(directory, dependency->project_id);
         destination = parent ? join_path(parent, version) : NULL;
-        if (!destination || !dependency_directory_safe(parent, error, error_size) ||
+        if (!destination) {
+            package_error(error, error_size, "out of memory");
+            goto dependency_done;
+        }
+        if (scope != NULL) {
+            int excluded = source_excluded_for_target((void *)scope, destination, 1);
+            if (excluded < 0) {
+                package_error(error, error_size, "out of memory applying package exclusions");
+                goto dependency_done;
+            }
+            if (excluded > 0) {
+                step_ok = 1;
+                goto dependency_done;
+            }
+        }
+        if (!dependency_lock_acquire(directory, dependency->project_id, version, &lock, error, error_size)) goto dependency_done;
+        locked = 1;
+        if (!dependency_directory_safe(parent, error, error_size) ||
             !dependency_directory_safe(destination, error, error_size)) goto dependency_done;
         if (!find_dependency_archive(directory, dependency, &archive, error, error_size)) goto dependency_done;
         marker = join_path(destination, ".zsharp-dependency-complete");
@@ -2404,7 +4128,7 @@ static int prepare_dependencies(const char *root, const char *const *providers, 
                 }
             } else if (!install_dependency_archive(archive, destination, dependency, error, error_size)) goto dependency_done;
         }
-        step_ok = prepare_dependencies(destination, providers, provider_count, stack, depth + 1, visits, error, error_size);
+        step_ok = prepare_dependencies(destination, providers, provider_count, stack, depth + 1, visits, scope, error, error_size);
 dependency_done:
         if (locked) dependency_lock_release(&lock);
         if (temporary) remove(temporary);
@@ -2422,7 +4146,15 @@ int zsharp_package_prepare_dependencies(const char *root,
     const char *const *providers, size_t provider_count, char *error, size_t error_size) {
     const char *stack[32];
     unsigned visits = 0;
-    return prepare_dependencies(root, providers, provider_count, stack, 0, &visits, error, error_size);
+    return prepare_dependencies(root, providers, provider_count, stack, 0, &visits, NULL, error, error_size);
+}
+
+static int prepare_package_dependencies(const char *root, const PackageRules *rules,
+                                        char *error, size_t error_size) {
+    const char *stack[32];
+    unsigned visits = 0;
+    const PackageFileScope scope = {root, rules};
+    return prepare_dependencies(root, NULL, 0, stack, 0, &visits, &scope, error, error_size);
 }
 
 int zsharp_package_extract(const char *package_path, char **project_root,
@@ -2430,12 +4162,16 @@ int zsharp_package_extract(const char *package_path, char **project_root,
                            char *error,
                            size_t error_size) {
     FILE *package = fopen(package_path, "rb");
+    char *base = NULL;
     char *root = NULL;
     char *marker = NULL;
     uint64_t total = 0;
     uint32_t index;
     int ok = 0;
     int marker_existed = 0;
+    int verified_archive;
+    char archive_hash[ZSHARP_SHA256_SIZE * 2 + 1];
+    char marker_contents[sizeof(archive_hash) + sizeof("verified sha256 \n")];
     unsigned char prefix[4];
     if (project_root != NULL) *project_root = NULL;
     if (new_install != NULL) *new_install = 0;
@@ -2451,30 +4187,40 @@ int zsharp_package_extract(const char *package_path, char **project_root,
         return 0;
     }
     if (zip_u32(prefix) == 0x04034b50u) {
+        if (is_addon(package_kind(package_path))) {
+            package_error(error, error_size, "game add-ons must be compiled packages");
+            goto done;
+        }
         fclose(package);
         return extract_source_zip(package_path, project_root, info,
                                   new_install, error, error_size);
     }
-    if (!read_header(package, info, error, error_size)) goto done;
-    root = package_cache_root(package_path, info, error, error_size);
-    marker = root == NULL ? NULL : join_path(root, ".zsharp-package-complete");
-    if (root == NULL || marker == NULL) goto done;
-#ifdef _WIN32
-    marker_existed = GetFileAttributesA(marker) != INVALID_FILE_ATTRIBUTES;
-#else
-    {
-        struct stat marker_status;
-        marker_existed = stat(marker, &marker_status) == 0 &&
-                         S_ISREG(marker_status.st_mode);
+    if (!read_header(package, info, error, error_size) ||
+        !read_package_kind_matches(package_path, info->kind, error, error_size)) goto done;
+    if (is_addon(info->kind)) {
+        fpos_t entries;
+        if (fgetpos(package, &entries) != 0 ||
+            !read_addon_stream(package, info, NULL, NULL, NULL, error, error_size) ||
+            fsetpos(package, &entries) != 0) goto done;
     }
-#endif
-    if (!make_directories(root, error, error_size)) goto done;
+    root = package_cache_root(package_path, package, archive_hash, info, error, error_size);
+    base = cache_base(error, error_size);
+    marker = root == NULL ? NULL : join_path(root, ".zsharp-package-complete");
+    if (base == NULL || root == NULL || marker == NULL ||
+        !make_directories(base, error, error_size) ||
+        !source_cache_path(base, root, 1, NULL, error, error_size) ||
+        !source_cache_path(base, marker, 0, &marker_existed, error, error_size)) goto done;
+    snprintf(marker_contents, sizeof(marker_contents), "verified sha256 %s\n", archive_hash);
+    /* The marker binds earlier entry verification to these exact archive bytes.
+     * Still compare every cached file to the archive and verify any repair. */
+    verified_archive = marker_existed && complete_marker_valid(marker, marker_contents);
     for (index = 0; index < info->file_count; index++) {
         char *relative = read_text(package);
         char *target;
         uint64_t size;
         unsigned char expected[ZSHARP_SHA256_SIZE];
         if (relative == NULL || !safe_relative_path(relative) ||
+            source_cache_reserved_path(relative) ||
             !read_u64(package, &size) ||
             fread(expected, 1, sizeof(expected), package) != sizeof(expected) ||
             UINT64_MAX - total < size || (total += size) > PACKAGE_MAX_TOTAL) {
@@ -2489,7 +4235,7 @@ int zsharp_package_extract(const char *package_path, char **project_root,
             package_error(error, error_size, "out of memory");
             goto done;
         }
-        if (!write_entry(package, target, size, expected, error, error_size)) {
+        if (!write_entry(package, base, target, size, expected, verified_archive, error, error_size)) {
             free(target);
             goto done;
         }
@@ -2520,25 +4266,15 @@ int zsharp_package_extract(const char *package_path, char **project_root,
         }
         zsharp_settings_free(&settings);
     }
-    {
-        FILE *complete = fopen(marker, "wb");
-        int complete_ok = complete != NULL;
-        if (complete_ok && fputs("verified\n", complete) < 0)
-            complete_ok = 0;
-        if (complete != NULL && fclose(complete) != 0)
-            complete_ok = 0;
-        if (!complete_ok) {
-            package_error(error, error_size,
-                          "could not finish installing the package cache");
-            goto done;
-        }
-    }
+    if (!verified_archive &&
+        !complete_cache(base, marker, marker_contents, error, error_size)) goto done;
     *project_root = root;
     if (new_install != NULL) *new_install = !marker_existed;
     root = NULL;
     ok = 1;
 done:
     fclose(package);
+    free(base);
     free(marker);
     free(root);
     if (!ok) zsharp_package_info_free(info);
@@ -2546,34 +4282,52 @@ done:
 }
 
 #ifdef _WIN32
-static int remove_tree(const char *directory, char *error,
-                       size_t error_size) {
-    WIN32_FIND_DATAA entry;
-    char *pattern = join_path(directory, "*");
+static int remove_windows_tree(const wchar_t *directory) {
+    WIN32_FIND_DATAW entry;
+    size_t length = wcslen(directory);
+    wchar_t *path = malloc((length + MAX_PATH + 2) * sizeof(*path));
     HANDLE search;
     int ok = 1;
-    if (pattern == NULL) return 0;
-    search = FindFirstFileA(pattern, &entry);
-    free(pattern);
+    if (path == NULL) return 0;
+    DWORD attributes = GetFileAttributesW(directory);
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        free(path);
+        return 0;
+    }
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        free(path);
+        return RemoveDirectoryW(directory) != 0;
+    }
+    wmemcpy(path, directory, length);
+    path[length++] = L'\\';
+    wcscpy(path + length, L"*");
+    search = FindFirstFileW(path, &entry);
     if (search != INVALID_HANDLE_VALUE) {
         do {
-            char *path;
-            if (strcmp(entry.cFileName, ".") == 0 ||
-                strcmp(entry.cFileName, "..") == 0) continue;
-            path = join_path(directory, entry.cFileName);
-            if (path == NULL) { ok = 0; break; }
+            if (wcscmp(entry.cFileName, L".") == 0 ||
+                wcscmp(entry.cFileName, L"..") == 0) continue;
+            wcscpy(path + length, entry.cFileName);
             if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
                 (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
-                ok = remove_tree(path, error, error_size);
+                ok = remove_windows_tree(path);
             else if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
-                ok = RemoveDirectoryA(path) != 0;
+                ok = RemoveDirectoryW(path) != 0;
             else
-                ok = DeleteFileA(path) != 0;
-            free(path);
-        } while (ok && FindNextFileA(search, &entry));
+                ok = DeleteFileW(path) != 0;
+        } while (ok && FindNextFileW(search, &entry));
+        if (ok && GetLastError() != ERROR_NO_MORE_FILES) ok = 0;
         FindClose(search);
+    } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+        ok = 0;
     }
-    if (ok) ok = RemoveDirectoryA(directory) != 0;
+    free(path);
+    return ok && RemoveDirectoryW(directory) != 0;
+}
+
+static int remove_tree(const char *directory, char *error, size_t error_size) {
+    wchar_t *wide = package_windows_path(directory);
+    int ok = wide != NULL && remove_windows_tree(wide);
+    free(wide);
     if (!ok) package_error(error, error_size,
                            "could not completely remove '%s'", directory);
     return ok;
@@ -2612,11 +4366,11 @@ int zsharp_package_uninstall(const char *package_path, int delete_package,
     int ok = 1;
     if (!zsharp_package_read_info(package_path, &info, error, error_size))
         return 0;
-    root = package_cache_root(package_path, &info, error, error_size);
+    root = package_cache_root(package_path, NULL, NULL, &info, error, error_size);
     zsharp_package_info_free(&info);
     if (root == NULL) return 0;
 #ifdef _WIN32
-    if (GetFileAttributesA(root) != INVALID_FILE_ATTRIBUTES)
+    if (package_file_attributes(root) != INVALID_FILE_ATTRIBUTES)
         ok = remove_tree(root, error, error_size);
 #else
     {

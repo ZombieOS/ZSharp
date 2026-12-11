@@ -1,0 +1,21 @@
+zsharp = type.settings
+
+Project: "Tap Orbit":
+PID: "tap_orbit":
+Version: [1.0.0.0]:
+Authors: ["ZombieOS"]:
+Description: "A three-lane 2D touch game.":
+ZSharp: [1.5.0.0]:
+AllowedDevices (
+ Windows: true:
+ Linux: true:
+ MacOS: true:
+ Android: true:
+ XR: false:
+):
+Dependencies (
+ zsharpgame:1.0.0.1
+):
+Window (
+ StartScene: "Orbit.zscene":
+):

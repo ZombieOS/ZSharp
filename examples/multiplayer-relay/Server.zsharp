@@ -1,0 +1,31 @@
+zsharp = type.script
+
+noticed room RelayServer[] (
+ import ZSharp.Multiplayer():
+ import multiplayer_relay_server.Client.Protocol():
+ noticed number Port = 27035:
+ noticed number MaxPeers = 8:
+
+ noticed brain Start[] (
+  if[Multiplayer.host(Port, MaxPeers)] (
+   Print("Multiplayer Relay listening on TCP " + Port):
+   text Color = "blue":
+   number Ticks = 0:
+   loop (
+    text Next = Function.call(Protocol:RelayProtocol:ReceiveMove [Color]):
+    if[Next != Color or Ticks == 0] (
+     Color = Next:
+     Function.call(Protocol:RelayProtocol:Broadcast [Color]):
+    ) else ()
+    Ticks = (Ticks + 1) % 10:
+    wait(50ms):
+   )
+  ) else (
+   Print("Could not host: " + Multiplayer.error()):
+  )
+ )
+
+ noticed brain Shutdown[] (
+  Multiplayer.close():
+ )
+)

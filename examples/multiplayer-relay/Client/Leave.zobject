@@ -1,0 +1,16 @@
+zsharp = type.object
+
+noticed object Leave[] (
+ shape: button:
+ scaleX: 0.0032:
+ scaleY: 0.0032:
+ text: "LEAVE":
+ width: 146:
+ height: 55:
+ fontSize: 24:
+ color: #264D76:
+ hoverColor: #386485:
+ event(
+  left: "RelayGame:RelayGame:Leave":
+ )
+)

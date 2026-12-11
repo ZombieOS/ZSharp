@@ -1,0 +1,8 @@
+zsharp = type.object
+noticed object Instruction[] (
+ shape: text:
+ text: "BEACON RELAY   /   Match the bright tower":
+ color: #E7F1FF:
+ fontSize: 22:
+ layer: 20:
+)

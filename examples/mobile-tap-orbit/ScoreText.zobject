@@ -1,0 +1,8 @@
+zsharp = type.object
+noticed object ScoreText[] (
+ shape: text:
+ text: "Hits 0/8   Misses 0":
+ color: #F4F7FF:
+ fontSize: 28:
+ layer: 20:
+)

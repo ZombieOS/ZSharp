@@ -1499,13 +1499,22 @@ static int set_window_property_ui(void *data, const char *path,
         } else if (element->type == ZUI_TEXT_INPUT &&
                    strcmp(changed->name, "contents") == 0) {
             control->placeholder_active = 0;
-            if (control->is_multiline)
-                state->api.text_buffer_set_text(control->text_buffer,
-                                                changed->text_value, -1);
-            else
-                state->api.entry_set_text(control->widget,
-                                          changed->text_value);
-            update_contents(state, control, changed->text_value);
+            if (!control->is_image_input) {
+                /* GTK emits changed during deletion, before inserting the new
+                 * text. Keep the model's string alive until the insert ends. */
+                control->filtering_input = 1;
+                if (control->is_multiline)
+                    state->api.text_buffer_set_text(control->text_buffer,
+                                                    changed->text_value, -1);
+                else
+                    state->api.entry_set_text(control->widget,
+                                              changed->text_value);
+                control->filtering_input = 0;
+                if (control->is_multiline)
+                    text_buffer_changed(control->text_buffer, control);
+                else
+                    entry_changed(control->widget, control);
+            }
         } else if (element->type == ZUI_TEXT_INPUT &&
                    strcmp(changed->name, "focus") == 0) {
             state->api.widget_grab_focus(changed->status_value

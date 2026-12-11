@@ -9,8 +9,12 @@ int main(int argc, char **argv) {
     ZSharpUpdatePreferences preferences;
     char error[512] = {0};
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+#ifdef ZSHARP_UPDATE_VERSION
+        puts(ZSHARP_UPDATE_VERSION);
+#else
         printf("%d.%d.%d.%d\n", ZSHARP_VERSION_MAJOR, ZSHARP_VERSION_MINOR,
                ZSHARP_VERSION_PATCH, ZSHARP_VERSION_REVISION);
+#endif
         return 0;
     }
     if (argc != 3 ||

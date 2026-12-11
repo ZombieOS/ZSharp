@@ -96,7 +96,7 @@ int zsharp_game_navigation_can_see(const ZSharpGameModel *model,
             blocker->scene == NULL || model->active_scene == NULL ||
             strcmp(blocker->scene, model->active_scene) != 0 ||
             !blocker->visible || blocker->trigger ||
-            blocker->collider == ZGAME_COLLIDER_NONE ||
+            !zsharp_game_object_collision_enabled(blocker) ||
             blocker->shape == ZGAME_SHAPE_NAV ||
             blocker->shape == ZGAME_SHAPE_LIGHT) continue;
         origin[0] = observer->x;
@@ -198,7 +198,7 @@ static int path_clear(const ZSharpGameModel *model,
         const ZSharpGameObject *box = &model->objects[index];
         if (box == ai || !same_scene(model, box) || !box->visible ||
             box->body != ZGAME_BODY_STATIC ||
-            box->collider == ZGAME_COLLIDER_NONE || box->trigger ||
+            !zsharp_game_object_collision_enabled(box) || box->trigger ||
             box->shape == ZGAME_SHAPE_NAV ||
             box->shape == ZGAME_SHAPE_LIGHT) continue;
         if (line_hits_box(ai, box, ax, az, bx, bz)) return 0;
@@ -312,7 +312,7 @@ static int build_grid_path(ZSharpGameModel *model, ZSharpGameObject *ai,
         float half_x, half_z;
         if (box == ai || !same_scene(model, box) || !box->visible ||
             box->body != ZGAME_BODY_STATIC || box->trigger ||
-            box->collider == ZGAME_COLLIDER_NONE ||
+            !zsharp_game_object_collision_enabled(box) ||
             box->shape == ZGAME_SHAPE_NAV ||
             box->shape == ZGAME_SHAPE_LIGHT ||
             fabsf(ai->y - box->y) > half_y) continue;

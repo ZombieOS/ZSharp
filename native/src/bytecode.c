@@ -1,6 +1,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "bytecode.h"
+#include "web_ops.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -9,7 +10,218 @@
 
 static const unsigned char BYTECODE_MAGIC[4] = {'Z', 'S', 'B', 'C'};
 static const uint16_t BYTECODE_MAJOR = 0;
-static const uint16_t BYTECODE_MINOR = 27;
+static const uint16_t BYTECODE_MINOR = 34;
+
+#define MOD_FEED_MAX_OPERANDS (1u + 5u * ZSHARP_MOD_FEED_LIMIT)
+
+static int mod_literal(ZSharpOpCode op) {
+    return op == ZOP_PUSH_TEXT || op == ZOP_PUSH_NUMBER ||
+           op == ZOP_PUSH_STATUS || op == ZOP_PUSH_NULL;
+}
+
+static int mod_label_char(int ch) {
+    return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
+}
+
+int zsharp_mod_field_matches(const char *left, const char *right) {
+    while (*left && mod_label_char(*left) == mod_label_char(*right)) {
+        ++left;
+        ++right;
+    }
+    return *left == *right;
+}
+
+static int mod_feed_count(const ZSharpInstruction *input, size_t *count) {
+    const char *digit = input->operand;
+    size_t value = 0;
+    if (input->op != ZOP_PUSH_NUMBER || !digit || !*digit) return 0;
+    for (; *digit; ++digit) {
+        if (*digit < '0' || *digit > '9') return 0;
+        value = value * 10 + (size_t)(*digit - '0');
+        if (value > ZSHARP_MOD_FEED_LIMIT) return 0;
+    }
+    *count = value;
+    return 1;
+}
+
+static int mod_grouped_feed(const ZSharpFunction *function, ZSharpModFeed *grouped,
+                            char *error, size_t error_size) {
+    const ZSharpInstruction *items = function->instructions;
+    size_t end, next = 1;
+    int has_group[ZSHARP_MOD_FEED_LIMIT] = {0};
+    if (function->instruction_count < 3) goto invalid;
+    end = function->instruction_count - 1;
+    if (items[end].op != ZOP_MOD_FEED_GROUPED || items[end].argument_count != end ||
+        end > MOD_FEED_MAX_OPERANDS || !mod_feed_count(items, &grouped->path_count) ||
+        !grouped->path_count || grouped->path_count > end - next) goto invalid;
+
+    for (size_t i = 0; i < grouped->path_count; ++i) {
+        const ZSharpInstruction *path = &items[next++];
+        if (path->op != ZOP_PUSH_TEXT || !path->operand || !*path->operand) goto invalid;
+        for (size_t j = 0; j < i; ++j) {
+            if (!zsharp_mod_field_matches(grouped->paths[j], path->operand)) continue;
+            snprintf(error, error_size, "duplicate Mod.feed script '%s'", path->operand);
+            return 0;
+        }
+        grouped->paths[i] = path->operand;
+    }
+    while (next < end) {
+        const ZSharpInstruction *path = &items[next++];
+        size_t slot = 0, pairs;
+        if (path->op != ZOP_PUSH_TEXT || !path->operand || !*path->operand ||
+            next == end || !mod_feed_count(&items[next++], &pairs) ||
+            pairs > ZSHARP_MOD_FEED_LIMIT - grouped->field_count || pairs > (end - next) / 2)
+            goto invalid;
+        while (slot < grouped->path_count && strcmp(grouped->paths[slot], path->operand)) ++slot;
+        if (slot == grouped->path_count) {
+            snprintf(error, error_size, "Mod.feed group script '%s' is not declared in the script list",
+                     path->operand);
+            return 0;
+        }
+        if (has_group[slot]) {
+            snprintf(error, error_size, "duplicate Mod.feed group for script '%s'", path->operand);
+            return 0;
+        }
+        has_group[slot] = 1;
+        for (size_t i = 0; i < pairs; ++i) {
+            const ZSharpInstruction *key = &items[next++];
+            const ZSharpInstruction *value = &items[next++];
+            if (key->op != ZOP_PUSH_TEXT || !key->operand || !*key->operand ||
+                !mod_literal(value->op)) goto invalid;
+            for (size_t j = 0; j < grouped->field_count; ++j) {
+                if (!zsharp_mod_field_matches(grouped->fields[j].name, key->operand)) continue;
+                snprintf(error, error_size, "duplicate Mod.feed field '%s'", key->operand);
+                return 0;
+            }
+            grouped->fields[grouped->field_count++] = (ZSharpModField){key->operand, value};
+        }
+    }
+    return 1;
+
+invalid:
+    snprintf(error, error_size, "Mod.feed requires a script list and valid named field groups");
+    return 0;
+}
+
+int zsharp_program_uses_mod_feed(const ZSharpProgram *program) {
+    for (size_t r = 0; r < program->room_count; ++r)
+        for (size_t f = 0; f < program->rooms[r].function_count; ++f) {
+            const ZSharpFunction *function = &program->rooms[r].functions[f];
+            for (size_t i = 0; i < function->instruction_count; ++i)
+                if (function->instructions[i].op == ZOP_MOD_FEED ||
+                    function->instructions[i].op == ZOP_MOD_FEED_GROUPED) return 1;
+        }
+    return 0;
+}
+
+int zsharp_mod_submission(const ZSharpProgram *program, const char *game_id,
+    ZSharpModFeed *grouped, const ZSharpFunction **handler, const char **definition,
+    char *error, size_t error_size) {
+    const ZSharpRoom *room;
+    const ZSharpFunction *function;
+    const ZSharpInstruction *feed;
+    const char *import, *name, *dot;
+    size_t length;
+    *grouped = (ZSharpModFeed){0};
+    if (!program || !game_id || program->script_type != ZSCRIPT_NORMAL ||
+        program->has_window || program->room_count != 1) goto bad_room;
+    room = &program->rooms[0];
+    if (!room->is_mod || (room->parent_name && *room->parent_name) || room->is_horde ||
+        room->visibility != ZVISIBILITY_NOTICED ||
+        room->variable_count || room->json_schema_count || room->attribute_field_count ||
+        room->import_count != 1 || room->function_count != 1) goto bad_room;
+    function = &room->functions[0];
+    if (!function->is_public || function->is_horde || function->return_type != ZRETURN_VOID ||
+        function->parameter_count || !function->instruction_count) goto bad_feed;
+    import = room->imports[0].path;
+    length = strlen(game_id);
+    dot = strchr(import, '.');
+    if (!dot || (size_t)(dot - import) != length || strncmp(game_id, import, length)) goto bad_import;
+    name = dot + 1;
+    if (!*name || name[strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")])
+        goto bad_import;
+    feed = &function->instructions[function->instruction_count - 1];
+    if (feed->op == ZOP_MOD_FEED_GROUPED) {
+        if (!mod_grouped_feed(function, grouped, error, error_size)) return 0;
+    } else {
+        if (feed->op != ZOP_MOD_FEED || feed->argument_count > ZSHARP_MOD_FEED_LIMIT ||
+            feed->argument_count != function->instruction_count - 1)
+            goto bad_feed;
+        for (size_t i = 0; i < feed->argument_count; ++i)
+            if (!mod_literal(function->instructions[i].op)) goto bad_feed;
+    }
+    if (handler) *handler = function;
+    if (definition) *definition = name;
+    return 1;
+bad_room:
+    snprintf(error, error_size, "a mod submission needs one noticed room[Mod], one import and one brain");
+    return 0;
+bad_feed:
+    snprintf(error, error_size, "the mod brain must contain exactly one Mod.feed call with literal arguments");
+    return 0;
+bad_import:
+    snprintf(error, error_size, "the mod must import a definition from its target game");
+    return 0;
+}
+
+int zsharp_bytecode_check_player_features(const ZSharpProgram *program, int native_calls,
+                                          char *error, size_t error_size) {
+    for (size_t r = 0; r < program->room_count; ++r) {
+        const ZSharpRoom *room = &program->rooms[r];
+        for (size_t f = 0; f < room->function_count; ++f) {
+            const ZSharpFunction *function = &room->functions[f];
+            for (size_t i = 0; i < function->instruction_count; ++i) {
+                const ZSharpInstruction *instruction = &function->instructions[i];
+                const char *operand = instruction->operand;
+                int foreign_call = (instruction->op == ZOP_CALL_QUALIFIED ||
+                    instruction->op == ZOP_CALL_QUALIFIED_VALUE) && operand != NULL &&
+                    operand[0] == '@' && strcmp(operand, "@callback") != 0;
+                int supported_native = foreign_call && native_calls &&
+                    (strcmp(operand, "@c") == 0 || strcmp(operand, "@cpp") == 0);
+                if ((foreign_call && !supported_native) || instruction->op == ZOP_SYSTEM ||
+                    instruction->op == ZOP_WEB ||
+                    instruction->op == ZOP_BROWSER_BIND || instruction->op == ZOP_BROWSER_JS ||
+                    instruction->op == ZOP_BROWSER_CSS) {
+                    snprintf(error, error_size,
+                             "Module '%s' uses a system, browser, or foreign-language feature unavailable in this player.",
+                             program->source_name);
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+const ZSharpMultiplayerMethod *zsharp_multiplayer_method(int32_t operation) {
+    static const ZSharpMultiplayerMethod methods[] = {
+        [ZMULTIPLAYER_HOST] = {"host", 1, 2},
+        [ZMULTIPLAYER_JOIN] = {"join", 2, 2},
+        [ZMULTIPLAYER_SEND] = {"send", 1, 1},
+        [ZMULTIPLAYER_RECEIVE] = {"receive", 0, 0},
+        [ZMULTIPLAYER_CONNECTED] = {"connected", 0, 0},
+        [ZMULTIPLAYER_IS_HOST] = {"isHost", 0, 0},
+        [ZMULTIPLAYER_PEER_COUNT] = {"peerCount", 0, 0},
+        [ZMULTIPLAYER_SENDER] = {"sender", 0, 0},
+        [ZMULTIPLAYER_ERROR] = {"error", 0, 0},
+        [ZMULTIPLAYER_CLOSE] = {"close", 0, 0},
+        [ZMULTIPLAYER_HOST_ONLINE] = {"hostOnline", 3, 4},
+        [ZMULTIPLAYER_JOIN_ONLINE] = {"joinOnline", 4, 4},
+        [ZMULTIPLAYER_INVITE_CODE] = {"inviteCode", 0, 0}
+    };
+    if (operation < ZMULTIPLAYER_HOST ||
+        (size_t)operation >= sizeof(methods) / sizeof(methods[0])) return NULL;
+    return methods[operation].name ? &methods[operation] : NULL;
+}
+
+static int multiplayer_instruction_valid(const ZSharpInstruction *instruction) {
+    const ZSharpMultiplayerMethod *method =
+        zsharp_multiplayer_method(instruction->number_operand);
+    return method != NULL &&
+           instruction->argument_count >= method->minimum_arguments &&
+           instruction->argument_count <= method->maximum_arguments &&
+           instruction->index_operand <= 1;
+}
 
 int zsharp_call_target_decode(const char *text, ZSharpInstruction *target,
                              char *storage, size_t storage_size,
@@ -203,6 +415,9 @@ void zsharp_program_free(ZSharpProgram *program) {
             free_json_fields(schema->fields, schema->field_count);
         }
         free(room->json_schemas);
+        for (import_index = 0; import_index < room->attribute_field_count; import_index++)
+            free(room->attribute_fields[import_index]);
+        free(room->attribute_fields);
         for (variable_index = 0; variable_index < room->variable_count;
              variable_index++) {
             free_variable(&room->variables[variable_index]);
@@ -256,6 +471,12 @@ void zsharp_program_free(ZSharpProgram *program) {
 
 ZSharpRoom *zsharp_program_add_room(ZSharpProgram *program) {
     ADD_ITEM(program, rooms, room_count, ZSharpRoom);
+}
+
+int zsharp_room_has_attribute(const ZSharpRoom *room, const char *key) {
+    for (size_t i = 0; i < room->attribute_field_count; i++)
+        if (strcmp(room->attribute_fields[i], key) == 0) return 1;
+    return 0;
 }
 
 ZSharpVariable *zsharp_room_add_variable(ZSharpRoom *room) {
@@ -346,7 +567,8 @@ static int write_json_fields(FILE *file, const ZSharpJsonField *fields,
     for (index = 0; index < field_count; index++) {
         const ZSharpJsonField *field = &fields[index];
         if (!write_string(file, field->name) ||
-            !write_u8(file, (uint8_t)field->type)) return 0;
+            !write_u8(file, (uint8_t)(field->type |
+                                     (field->optional ? 0x80u : 0u)))) return 0;
         if (field->type == ZVALUE_OBJECT &&
             (depth >= ZSHARP_JSON_SCHEMA_MAX_DEPTH ||
              !write_json_fields(file, field->fields, field->field_count,
@@ -428,20 +650,48 @@ static int write_instruction(FILE *file,
             return write_string(file, instruction->operand);
         case ZOP_JSON_LOAD:
         case ZOP_JSON_PARSE:
+        case ZOP_LOAD_ATTR:
             return write_string(file, instruction->operand);
+        case ZOP_JSON_STRINGIFY:
+        case ZOP_DLC_INSTALLED:
+        case ZOP_DLC_READ_TEXT:
+        case ZOP_MOD_RUN:
+            return 1;
+        case ZOP_MOD_FEED:
+            return instruction->argument_count <= ZSHARP_MOD_FEED_LIMIT &&
+                   write_u32(file, instruction->argument_count);
+        case ZOP_MOD_FEED_GROUPED:
+            return instruction->argument_count <= MOD_FEED_MAX_OPERANDS &&
+                   write_u32(file, instruction->argument_count);
         case ZOP_RANDOM:
         case ZOP_MATH:
         case ZOP_REGEX:
         case ZOP_TIME:
             return write_u32(file, (uint32_t)instruction->number_operand) &&
                    write_u32(file, instruction->argument_count);
+        case ZOP_WEB:
         case ZOP_NETWORK:
             return write_string(file,instruction->operand) && write_u32(file,(uint32_t)instruction->number_operand) && write_u32(file,instruction->argument_count);
+        case ZOP_TRY:
+            return write_u32(file, instruction->index_operand) &&
+                   write_u32(file, instruction->argument_count) &&
+                   write_u32(file, (uint32_t)instruction->number_operand);
+        case ZOP_TRY_CATCH:
+            return write_string(file, instruction->operand);
+        case ZOP_TRY_FINALLY: case ZOP_TRY_END: case ZOP_THROW:
+            return 1;
         case ZOP_SYSTEM:
             return write_string(file, instruction->operand) &&
                    write_u32(file, instruction->argument_count);
+        case ZOP_MULTIPLAYER:
+            return multiplayer_instruction_valid(instruction) &&
+                   write_u32(file, (uint32_t)instruction->number_operand) &&
+                   write_u32(file, instruction->argument_count) &&
+                   write_u8(file, (uint8_t)instruction->index_operand);
         case ZOP_DELAY:
             return write_string(file, instruction->operand);
+        case ZOP_SCENE_WATCH:
+        case ZOP_SCENE_WAIT:
         case ZOP_ADD:
         case ZOP_SUBTRACT:
         case ZOP_MULTIPLY:
@@ -680,7 +930,9 @@ int zsharp_bytecode_write(
         size_t variable_index;
         size_t function_index;
         ok = write_u8(file, (uint8_t)room->visibility) &&
-             write_u8(file, (uint8_t)room->is_horde) &&
+             write_u8(file, (uint8_t)((room->is_horde != 0) |
+                                     (room->attribute_field_count != 0 ? 2 : 0) |
+                                     (room->is_mod ? 4 : 0))) &&
              write_string(file, room->name) &&
              write_string(file, room->parent_name) &&
              write_string(file, room->qualified_name) &&
@@ -701,6 +953,12 @@ int zsharp_bytecode_write(
                  write_string(file, schema->name) &&
                  write_json_fields(file, schema->fields, schema->field_count,
                                    0);
+        }
+        if (ok && room->attribute_field_count != 0) {
+            ok = room->attribute_field_count <= ZSHARP_ATTR_MAX_FIELDS &&
+                 write_u32(file, (uint32_t)room->attribute_field_count);
+            for (import_index = 0; ok && import_index < room->attribute_field_count; import_index++)
+                ok = write_string(file, room->attribute_fields[import_index]);
         }
         ok = ok &&
              room->variable_count <= UINT32_MAX &&
@@ -835,11 +1093,18 @@ static int read_json_fields(FILE *file, ZSharpJsonField **fields,
         uint8_t type;
         if (field == NULL || !read_string(file, &field->name) ||
             !read_u8(file, &type)) return 0;
-        field->type = (ZSharpValueType)type;
+        field->optional = (type & 0x80u) != 0;
+        if (field->optional && minor < 31) return 0;
+        field->type = (ZSharpValueType)(type & 0x7fu);
         switch (field->type) {
             case ZVALUE_TEXT:
             case ZVALUE_NUMBER:
             case ZVALUE_STATUS:
+                break;
+            case ZVALUE_NULL:
+            case ZVALUE_JSON_ANY:
+            case ZVALUE_JSON_ARRAY:
+                if (minor < 31) return 0;
                 break;
             case ZVALUE_TEXT_ARRAY:
             case ZVALUE_NUMBER_ARRAY:
@@ -936,9 +1201,17 @@ static int read_instruction(FILE *file, ZSharpInstruction *instruction,
         case ZOP_UI_SET_VALUE:
             return read_string(file, &instruction->operand);
         case ZOP_JSON_LOAD:
-            return read_string(file, &instruction->operand);
+            return read_string(file, &instruction->operand) &&
+                   (minor >= 31 || instruction->operand[0] != '\0');
         case ZOP_JSON_PARSE:
-            return minor >= 27 && read_string(file, &instruction->operand);
+            return minor >= 27 && read_string(file, &instruction->operand) &&
+                   (minor >= 31 || (instruction->operand[0] != '\0' &&
+                                    instruction->operand[0] != '?'));
+        case ZOP_JSON_STRINGIFY:
+            return minor >= 31;
+        case ZOP_LOAD_ATTR:
+            return minor >= 30 && read_string(file, &instruction->operand) &&
+                   instruction->operand[0] != '\0';
         case ZOP_RANDOM:
         case ZOP_MATH:
         case ZOP_REGEX:
@@ -946,14 +1219,57 @@ static int read_instruction(FILE *file, ZSharpInstruction *instruction,
             if (!read_u32(file, &value)) return 0;
             instruction->number_operand = (int32_t)value;
             return read_u32(file, &instruction->argument_count);
+        case ZOP_WEB: {
+            const ZSharpWebOperation *method;
+            if (minor < 31 || !read_string(file, &instruction->operand) ||
+                !(method = zsharp_web_operation(instruction->operand)) ||
+                !read_u32(file, &value) || value > 1 || (value && method->result == WEB_VOID) ||
+                !read_u32(file, &instruction->argument_count)) return 0;
+            instruction->number_operand = (int32_t)value;
+            return instruction->argument_count >= method->minimum &&
+                   instruction->argument_count <= method->maximum;
+        }
+        case ZOP_TRY:
+            if (minor < 31 || !read_u32(file, &instruction->index_operand) ||
+                !read_u32(file, &instruction->argument_count) || !read_u32(file, &value) ||
+                value > INT32_MAX) return 0;
+            instruction->number_operand = (int32_t)value;
+            return 1;
+        case ZOP_TRY_CATCH:
+            return minor >= 31 && read_string(file, &instruction->operand) && *instruction->operand;
+        case ZOP_TRY_FINALLY: case ZOP_TRY_END: case ZOP_THROW:
+            return minor >= 31;
+        case ZOP_DLC_INSTALLED:
+        case ZOP_DLC_READ_TEXT:
+            return minor >= 32;
+        case ZOP_MOD_RUN:
+            return minor >= 33;
+        case ZOP_MOD_FEED:
+            return minor >= 33 && read_u32(file, &instruction->argument_count) &&
+                   instruction->argument_count <= ZSHARP_MOD_FEED_LIMIT;
+        case ZOP_MOD_FEED_GROUPED:
+            return minor >= 34 && read_u32(file, &instruction->argument_count) &&
+                   instruction->argument_count <= MOD_FEED_MAX_OPERANDS;
         case ZOP_NETWORK:
             if(!read_string(file,&instruction->operand) || !read_u32(file,&value))return 0;
             instruction->number_operand=(int32_t)value;return read_u32(file,&instruction->argument_count);
         case ZOP_SYSTEM:
             return read_string(file, &instruction->operand) &&
                    read_u32(file, &instruction->argument_count);
+        case ZOP_MULTIPLAYER: {
+            uint8_t produces_value;
+            if (minor < 28 || !read_u32(file, &value) || value > INT32_MAX ||
+                !read_u32(file, &instruction->argument_count) ||
+                !read_u8(file, &produces_value)) return 0;
+            instruction->number_operand = (int32_t)value;
+            instruction->index_operand = produces_value;
+            return multiplayer_instruction_valid(instruction);
+        }
         case ZOP_DELAY:
             return read_string(file, &instruction->operand);
+        case ZOP_SCENE_WATCH:
+        case ZOP_SCENE_WAIT:
+            return minor >= 29;
         case ZOP_ADD:
         case ZOP_SUBTRACT:
         case ZOP_MULTIPLY:
@@ -1207,8 +1523,8 @@ static int read_window(FILE *file, ZSharpWindow *window) {
     return 1;
 }
 
-int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
-                         char *error, size_t error_size) {
+static int read_bytecode(const char *path, const char *cache_key,
+                         ZSharpProgram *program, char *error, size_t error_size) {
     FILE *file = fopen(path, "rb");
     unsigned char magic[4];
     uint16_t major = 0;
@@ -1231,6 +1547,8 @@ int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
          (minor == 14 || minor == 15 || minor == 16 ||
           (minor >= 18 && minor <= BYTECODE_MINOR)) &&
          read_string(file, &program->project_id) &&
+         (cache_key == NULL || (minor == BYTECODE_MINOR &&
+          strcmp(cache_key, program->project_id) == 0)) &&
          read_bytes(file, program->project_identity,
                     sizeof(program->project_identity));
     if (ok) hash_offset = ftell(file);
@@ -1265,7 +1583,7 @@ int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
         uint8_t script_type = 0;
         uint8_t has_window = 0;
         ok = read_u8(file, &script_type) &&
-            script_type <= (uint8_t)ZSCRIPT_ACHIEVEMENT &&
+            script_type <= (uint8_t)(minor >= 33 ? ZSCRIPT_MOD_DEFINITION : ZSCRIPT_ACHIEVEMENT) &&
              read_u8(file, &has_window) && has_window <= 1;
         if (ok) {
             program->script_type = (ZSharpScriptType)script_type;
@@ -1316,11 +1634,27 @@ int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
                                   0, minor);
             if (schema != NULL) schema->is_public = is_public != 0;
         }
+        if (ok && minor >= 30 && (horde_room & 2u)) {
+            uint32_t count;
+            ok = read_u32(file, &count) && count > 0 && count <= ZSHARP_ATTR_MAX_FIELDS;
+            if (ok) {
+                room->attribute_fields = calloc(count, sizeof(*room->attribute_fields));
+                ok = room->attribute_fields != NULL;
+            }
+            for (uint32_t i = 0; ok && i < count; i++) {
+                char *key = NULL;
+                ok = read_string(file, &key) && key[0] != '\0' &&
+                     !zsharp_room_has_attribute(room, key);
+                if (ok) room->attribute_fields[room->attribute_field_count++] = key;
+                else free(key);
+            }
+        }
         ok = ok &&
              read_u32(file, &variable_count) && variable_count <= 1000000u;
         if (room != NULL) {
             room->visibility = (ZSharpVisibility)visibility;
-            room->is_horde = horde_room != 0;
+            room->is_horde = minor >= 30 ? (horde_room & 1u) != 0 : horde_room != 0;
+            room->is_mod = minor >= 33 && (horde_room & 4u) != 0;
         }
         for (variable_index = 0;
              ok && variable_index < variable_count; variable_index++) {
@@ -1376,7 +1710,7 @@ int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
                     outcome_count, sizeof(*function->outcome_names));
                 ok = function->outcome_names != NULL;
             }
-            if (function != NULL) function->outcome_count = outcome_count;
+            if (ok) function->outcome_count = outcome_count;
             for (outcome_index = 0;
                  ok && outcome_index < outcome_count; outcome_index++) {
                 ok = read_string(file,
@@ -1403,4 +1737,81 @@ int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
         zsharp_program_free(program);
     }
     return ok;
+}
+
+int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
+                         char *error, size_t error_size) {
+    return read_bytecode(path, NULL, program, error, error_size);
+}
+
+int zsharp_bytecode_read_cached(const char *path, const char *cache_key,
+                               ZSharpProgram *program) {
+    return read_bytecode(path, cache_key, program, NULL, 0);
+}
+
+int zsharp_bytecode_write_cached_function(const char *path, const char *key,
+                                         const ZSharpFunction *function) {
+    ZSharpFunction body = {
+        .name = "$body",
+        .outcome_names = function->outcome_names,
+        .outcome_count = function->outcome_count,
+        .instructions = function->instructions,
+        .instruction_count = function->instruction_count,
+    };
+    ZSharpRoom room = {
+        .name = "$function-cache",
+        .qualified_name = "$function-cache",
+        .functions = &body,
+        .function_count = 1,
+    };
+    ZSharpProgram program = {
+        .source_name = "$function-cache",
+        .rooms = &room,
+        .room_count = 1,
+    };
+    /* Reuse the normal instruction encoding and content checks. This is a
+       transport wrapper for one body, with no cached declaration metadata. */
+    return zsharp_bytecode_write(path, &program, key, NULL, NULL, NULL, 0);
+}
+
+int zsharp_bytecode_read_cached_function(const char *path, const char *key,
+                                        ZSharpFunction *function) {
+    ZSharpProgram cached;
+    ZSharpFunction *body;
+    if (!zsharp_bytecode_read_cached(path, key, &cached)) return 0;
+    if (strcmp(cached.source_name, "$function-cache") != 0 ||
+        cached.room_count != 1 || cached.rooms[0].function_count != 1 ||
+        strcmp(cached.rooms[0].functions[0].name, "$body") != 0) {
+        zsharp_program_free(&cached);
+        return 0;
+    }
+    body = &cached.rooms[0].functions[0];
+    function->instructions = body->instructions;
+    function->instruction_count = body->instruction_count;
+    function->outcome_names = body->outcome_names;
+    function->outcome_count = body->outcome_count;
+    body->instructions = NULL;
+    body->instruction_count = 0;
+    body->outcome_names = NULL;
+    body->outcome_count = 0;
+    zsharp_program_free(&cached);
+    return 1;
+}
+
+char *zsharp_bytecode_source_name(const char *path) {
+    FILE *file = fopen(path, "rb");
+    unsigned char magic[sizeof(BYTECODE_MAGIC)];
+    uint16_t major, minor;
+    char *project_id = NULL, *source_name = NULL;
+    if (file == NULL) return NULL;
+    if (read_bytes(file, magic, sizeof(magic)) &&
+        memcmp(magic, BYTECODE_MAGIC, sizeof(magic)) == 0 &&
+        read_u16(file, &major) && major == BYTECODE_MAJOR &&
+        read_u16(file, &minor) && minor >= 15 && minor <= BYTECODE_MINOR &&
+        read_string(file, &project_id) &&
+        fseek(file, 2 * ZSHARP_SHA256_SIZE, SEEK_CUR) == 0)
+        read_string(file, &source_name);
+    free(project_id);
+    fclose(file);
+    return source_name;
 }

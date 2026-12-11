@@ -1,0 +1,16 @@
+zsharp = type.object
+
+noticed object Endpoint[] (
+ shape: button:
+ scaleX: 0.0032:
+ scaleY: 0.0032:
+ text: "IPv4:   /   TCP 27035":
+ width: 615:
+ height: 50:
+ fontSize: 18:
+ color: #1F354B:
+ hoverColor: #1F354B:
+ event(
+  left: "RelayGame:RelayGame:NoAction":
+ )
+)

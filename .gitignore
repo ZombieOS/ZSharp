@@ -4,6 +4,7 @@
 /out/
 /_CPack_Packages/
 /a.out
+.ztemp/
 /native/interop/csharp/bin/
 /native/interop/csharp/obj/
 /tests/interop-managed/bin/

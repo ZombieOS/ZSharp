@@ -15,7 +15,9 @@ typedef enum ZSharpValueType {
     ZVALUE_NUMBER_ARRAY = 6,
     ZVALUE_OBJECT_ARRAY = 7,
     ZVALUE_NULL = 8,
-    ZVALUE_FUNCTION = 9
+    ZVALUE_FUNCTION = 9,
+    ZVALUE_JSON_ANY = 10,
+    ZVALUE_JSON_ARRAY = 11
 } ZSharpValueType;
 
 typedef enum ZSharpVisibility {
@@ -81,6 +83,7 @@ typedef struct ZSharpImport {
 typedef struct ZSharpJsonField {
     char *name;
     ZSharpValueType type;
+    int optional;
     struct ZSharpJsonField *fields;
     size_t field_count;
 } ZSharpJsonField;
@@ -97,7 +100,8 @@ typedef enum ZSharpScriptType {
     ZSCRIPT_WINDOW = 1,
     ZSCRIPT_GAME = 2,
     ZSCRIPT_LEGACY_GAME = 3,
-    ZSCRIPT_ACHIEVEMENT = 4
+    ZSCRIPT_ACHIEVEMENT = 4,
+    ZSCRIPT_MOD_DEFINITION = 5
 } ZSharpScriptType;
 
 typedef enum ZSharpUIElementType {
@@ -230,8 +234,55 @@ typedef enum ZSharpOpCode {
     ZOP_APPLICATION_QUIT_MODE = 71,
     ZOP_STORE_LOCAL_STATUS = 72,
     ZOP_SYSTEM = 73,
-    ZOP_JSON_PARSE = 74
+    ZOP_JSON_PARSE = 74,
+    ZOP_MULTIPLAYER = 75,
+    ZOP_SCENE_WATCH = 76,
+    ZOP_SCENE_WAIT = 77,
+    ZOP_LOAD_ATTR = 78,
+    ZOP_WEB = 79,
+    ZOP_JSON_STRINGIFY = 80,
+    ZOP_TRY = 81,
+    ZOP_TRY_CATCH = 82,
+    ZOP_TRY_FINALLY = 83,
+    ZOP_TRY_END = 84,
+    ZOP_THROW = 85,
+    ZOP_DLC_INSTALLED = 86,
+    ZOP_DLC_READ_TEXT = 87,
+    ZOP_MOD_FEED = 88,
+    ZOP_MOD_RUN = 89,
+    ZOP_MOD_FEED_GROUPED = 90
 } ZSharpOpCode;
+
+enum {
+    ZMATH_ASIN = 11,
+    ZMATH_ACOS = 12,
+    ZMATH_ATAN = 13,
+    ZMATH_ATAN2 = 14
+};
+
+typedef enum ZSharpMultiplayerOperation {
+    ZMULTIPLAYER_HOST = 1,
+    ZMULTIPLAYER_JOIN = 2,
+    ZMULTIPLAYER_SEND = 3,
+    ZMULTIPLAYER_RECEIVE = 4,
+    ZMULTIPLAYER_CONNECTED = 5,
+    ZMULTIPLAYER_IS_HOST = 6,
+    ZMULTIPLAYER_PEER_COUNT = 7,
+    ZMULTIPLAYER_SENDER = 8,
+    ZMULTIPLAYER_ERROR = 9,
+    ZMULTIPLAYER_CLOSE = 10,
+    ZMULTIPLAYER_HOST_ONLINE = 11,
+    ZMULTIPLAYER_JOIN_ONLINE = 12,
+    ZMULTIPLAYER_INVITE_CODE = 13
+} ZSharpMultiplayerOperation;
+
+typedef struct ZSharpMultiplayerMethod {
+    const char *name;
+    uint32_t minimum_arguments;
+    uint32_t maximum_arguments;
+} ZSharpMultiplayerMethod;
+
+const ZSharpMultiplayerMethod *zsharp_multiplayer_method(int32_t operation);
 
 typedef struct ZSharpInstruction {
     ZSharpOpCode op;
@@ -267,9 +318,26 @@ typedef struct ZSharpFunction {
     size_t instruction_count;
 } ZSharpFunction;
 
+#define ZSHARP_MOD_FEED_LIMIT 64u
+
+typedef struct ZSharpModField {
+    const char *name;
+    const ZSharpInstruction *value;
+} ZSharpModField;
+
+typedef struct ZSharpModFeed {
+    const char *paths[ZSHARP_MOD_FEED_LIMIT];
+    ZSharpModField fields[ZSHARP_MOD_FEED_LIMIT];
+    size_t path_count;
+    size_t field_count;
+} ZSharpModFeed;
+
+int zsharp_mod_field_matches(const char *left, const char *right);
+
 typedef struct ZSharpRoom {
     ZSharpVisibility visibility;
     int is_horde;
+    int is_mod;
     char *name;
     char *parent_name;
     char *qualified_name;
@@ -277,11 +345,17 @@ typedef struct ZSharpRoom {
     size_t import_count;
     ZSharpJsonSchema *json_schemas;
     size_t json_schema_count;
+    char **attribute_fields;
+    size_t attribute_field_count;
     ZSharpVariable *variables;
     size_t variable_count;
     ZSharpFunction *functions;
     size_t function_count;
 } ZSharpRoom;
+
+#define ZSHARP_ATTR_MAX_FIELDS 256u
+
+int zsharp_room_has_attribute(const ZSharpRoom *room, const char *key);
 
 typedef struct ZSharpProgram {
     char *project_id;
@@ -297,6 +371,12 @@ typedef struct ZSharpProgram {
 
 void zsharp_program_init(ZSharpProgram *program);
 void zsharp_program_free(ZSharpProgram *program);
+int zsharp_bytecode_check_player_features(const ZSharpProgram *program, int native_calls,
+                                          char *error, size_t error_size);
+int zsharp_mod_submission(const ZSharpProgram *program, const char *game_id,
+    ZSharpModFeed *grouped, const ZSharpFunction **function, const char **definition,
+    char *error, size_t error_size);
+int zsharp_program_uses_mod_feed(const ZSharpProgram *program);
 char *zsharp_copy_text(const char *text, size_t length);
 
 ZSharpRoom *zsharp_program_add_room(ZSharpProgram *program);
@@ -319,5 +399,14 @@ int zsharp_bytecode_write(
     size_t error_size);
 int zsharp_bytecode_read(const char *path, ZSharpProgram *program,
                          char *error, size_t error_size);
+/* Cache entries require the current format and an exact source/build key. */
+int zsharp_bytecode_read_cached(const char *path, const char *cache_key,
+                               ZSharpProgram *program);
+int zsharp_bytecode_read_cached_function(const char *path, const char *key,
+                                        ZSharpFunction *function);
+int zsharp_bytecode_write_cached_function(const char *path, const char *key,
+                                         const ZSharpFunction *function);
+/* Reads the source label from a package entry whose SHA-256 was already verified. */
+char *zsharp_bytecode_source_name(const char *path);
 
 #endif

@@ -1,0 +1,413 @@
+zsharp = type.script
+
+noticed room RelayGame[] (
+ import ZSharp.Multiplayer():
+ import ZSharp.XR():
+ import multiplayer_relay.Protocol():
+ import multiplayer_relay.RelayConfig():
+
+ noticed text Address = "":
+ noticed number AddressLength = 0:
+ noticed number Port = 27035:
+ noticed status EditingPort = dead:
+ noticed status Online = dead:
+ noticed text RelayAddress = "":
+ noticed number RelayPort = 8443:
+ noticed text RelayPin = "":
+ noticed status RelayReady = dead:
+ noticed text InviteInput = "":
+ noticed number InviteDigits = 0:
+ noticed text HostInvite = "":
+ noticed status Trying = dead:
+ noticed status InSession = dead:
+ noticed status Headset = dead:
+ noticed text Color = "blue":
+ noticed text ShownColor = "":
+ noticed text Message = "READY":
+ noticed text ShownMessage = "":
+ noticed number Ticks = 0:
+ noticed number LastPeers = -1:
+ noticed number PendingHostFlips = 0:
+
+ noticed brain Start[] (
+  RelayAddress = RelayConfig.RelayConfig.RelayAddress:
+  RelayPort = RelayConfig.RelayConfig.RelayPort:
+  RelayPin = RelayConfig.RelayConfig.RelayPin:
+  RelayReady = (RelayAddress != "" and RelayPin != ""):
+  Headset = XR.active:
+  Function.call(RelayGame:RelayGame:ShowControls):
+  Function.call(RelayGame:RelayGame:SizeScreenControls):
+  Function.call(RelayGame:RelayGame:ShowEndpoint):
+  loop (
+   if[Headset != XR.active] (
+    Headset = XR.active:
+    Function.call(RelayGame:RelayGame:ShowControls):
+   ) else ()
+
+   status Hosting = Multiplayer.isHost():
+   status Connected = Multiplayer.connected():
+   if[Hosting and Connected] (
+    Trying = dead:
+    InSession = alive:
+    if[Online and HostInvite == ""] (
+     HostInvite = Multiplayer.inviteCode():
+     if[HostInvite != ""] (
+      Function.call(RelayGame:RelayGame:ShowEndpoint):
+     ) else ()
+    ) else ()
+    text Next = Color:
+    if[PendingHostFlips > 0] (
+     PendingHostFlips = PendingHostFlips - 1:
+     Next = Function.call(Protocol:RelayProtocol:Flip [Color]):
+    ) else (
+     Next = Function.call(Protocol:RelayProtocol:ReceiveMove [Color]):
+    )
+    if[Next != Color or Ticks == 0] (
+     Color = Next:
+     Function.call(Protocol:RelayProtocol:Broadcast [Color]):
+    ) else ()
+    number Peers = Multiplayer.peerCount():
+    if[Peers != LastPeers or Ticks == 0] (
+     LastPeers = Peers:
+     Message = "HOSTING  /  PEERS " + Peers:
+    ) else ()
+    Ticks = (Ticks + 1) % 10:
+   ) else if[Connected and not Hosting] (
+    Trying = dead:
+    InSession = alive:
+    Message = "JOINED":
+    text Snapshot = Multiplayer.receive():
+    if[Snapshot == "blue" or Snapshot == "amber"] (
+     Color = Snapshot:
+    ) else ()
+   ) else if[Trying or InSession] (
+    text Failure = Multiplayer.error():
+    if[Failure != ""] (
+     Message = Failure:
+     Trying = dead:
+     InSession = dead:
+     HostInvite = "":
+     Function.call(RelayGame:RelayGame:ShowEndpoint):
+    ) else ()
+   ) else ()
+
+   Function.call(RelayGame:RelayGame:ShowGame):
+   number.set:Relay.Beacon.rotationY = Relay.Beacon.rotationY + Game.delta * 26:
+   wait(50ms):
+  )
+ )
+
+ noticed brain Host[DR] (
+  if[Online] (
+   Function.call(RelayGame:RelayGame:HostOnline):
+  ) else if[Port == 0] (
+   Message = "ENTER A PORT FROM 1 TO 65535":
+  ) else (
+   Trying = dead:
+   InSession = dead:
+   LastPeers = -1:
+   Ticks = 0:
+   PendingHostFlips = 0:
+   if[Multiplayer.host(Port, 8)] (
+    Color = "blue":
+    Message = "HOSTING  /  PEERS 0":
+   ) else (
+    Message = Multiplayer.error():
+   )
+  )
+  Function.call(RelayGame:RelayGame:ShowGame):
+ )
+
+ noticed brain Join[DR] (
+  if[Online] (
+   Function.call(RelayGame:RelayGame:JoinOnline):
+  ) else if[Address == ""] (
+   Message = "ENTER THE HOST IPV4 ADDRESS":
+  ) else if[Port == 0] (
+   Message = "ENTER A PORT FROM 1 TO 65535":
+  ) else (
+   Trying = Multiplayer.join(Address, Port):
+   PendingHostFlips = 0:
+   InSession = dead:
+   if[Trying] (
+    Message = "CONNECTING":
+   ) else (
+    Message = Multiplayer.error():
+   )
+  )
+  Function.call(RelayGame:RelayGame:ShowGame):
+ )
+
+ noticed brain Leave[DR] (
+  Multiplayer.close():
+  PendingHostFlips = 0:
+  Trying = dead:
+  InSession = dead:
+  HostInvite = "":
+  Function.call(RelayGame:RelayGame:ShowEndpoint):
+  Message = "LEFT SESSION":
+  Function.call(RelayGame:RelayGame:ShowGame):
+ )
+
+ noticed brain Flip[DR] (
+  if[Multiplayer.isHost() and Multiplayer.connected()] (
+   PendingHostFlips = PendingHostFlips + 1:
+  ) else if[Multiplayer.connected()] (
+   if[not Multiplayer.send("flip")] (
+    Message = Multiplayer.error():
+   ) else ()
+  ) else (
+   Message = "HOST OR JOIN FIRST":
+  )
+  Function.call(RelayGame:RelayGame:ShowGame):
+ )
+
+ noticed brain NoAction[DR] ()
+ noticed brain Mode[DR] (
+  if[Trying or InSession or Multiplayer.connected()] (
+   Message = "LEAVE TO SWITCH MODE":
+  ) else (
+   Online = not Online:
+   EditingPort = dead:
+   if[Online and not RelayReady] (
+    Message = "RELAY NOT CONFIGURED":
+   ) else (
+    Message = "READY":
+   )
+   Function.call(RelayGame:RelayGame:ShowControls):
+   Function.call(RelayGame:RelayGame:ShowEndpoint):
+  )
+  Function.call(RelayGame:RelayGame:ShowGame):
+ )
+ noticed brain Zero[DR] ( Function.call(RelayGame:RelayGame:Digit [0]): )
+ noticed brain One[DR] ( Function.call(RelayGame:RelayGame:Digit [1]): )
+ noticed brain Two[DR] ( Function.call(RelayGame:RelayGame:Digit [2]): )
+ noticed brain Three[DR] ( Function.call(RelayGame:RelayGame:Digit [3]): )
+ noticed brain Four[DR] ( Function.call(RelayGame:RelayGame:Digit [4]): )
+ noticed brain Five[DR] ( Function.call(RelayGame:RelayGame:Digit [5]): )
+ noticed brain Six[DR] ( Function.call(RelayGame:RelayGame:Digit [6]): )
+ noticed brain Seven[DR] ( Function.call(RelayGame:RelayGame:Digit [7]): )
+ noticed brain Eight[DR] ( Function.call(RelayGame:RelayGame:Digit [8]): )
+ noticed brain Nine[DR] ( Function.call(RelayGame:RelayGame:Digit [9]): )
+
+ noticed brain Dot[DR] (
+  if[not Online and not EditingPort and AddressLength < 15] (
+   Address = Address + ".":
+   AddressLength = AddressLength + 1:
+   Function.call(RelayGame:RelayGame:ShowEndpoint):
+  ) else ()
+ )
+
+ noticed brain Clear[DR] (
+  if[Online] (
+   InviteInput = "":
+   InviteDigits = 0:
+  ) else if[EditingPort] (
+   Port = 0:
+  ) else (
+   Address = "":
+   AddressLength = 0:
+  )
+  Function.call(RelayGame:RelayGame:ShowEndpoint):
+ )
+
+ noticed brain Edit[DR] (
+  if[not Online] (
+   EditingPort = not EditingPort:
+   Function.call(RelayGame:RelayGame:ShowEndpoint):
+  ) else ()
+ )
+
+ silent brain Digit[number Value] (
+  if[Online] (
+   if[InviteDigits < 16] (
+    InviteInput = InviteInput + Value:
+    InviteDigits = InviteDigits + 1:
+   ) else ()
+  ) else if[EditingPort] (
+   number Next = Port * 10 + Value:
+   if[Next <= 65535] (
+    Port = Next:
+   ) else ()
+  ) else if[AddressLength < 15] (
+   Address = Address + Value:
+   AddressLength = AddressLength + 1:
+  ) else ()
+  Function.call(RelayGame:RelayGame:ShowEndpoint):
+ )
+
+ silent brain HostOnline[] (
+  if[not RelayReady] (
+   Message = "RELAY NOT CONFIGURED":
+  ) else if[Trying or InSession or Multiplayer.connected()] (
+   Message = "LEAVE BEFORE HOSTING":
+  ) else (
+   Trying = Multiplayer.hostOnline(RelayAddress, RelayPort, RelayPin, 8):
+   PendingHostFlips = 0:
+   LastPeers = -1:
+   Ticks = 0:
+   if[Trying] (
+    Color = "blue":
+    Message = "OPENING ONLINE ROOM":
+   ) else (
+    Message = Multiplayer.error():
+   )
+  )
+ )
+
+ silent brain JoinOnline[] (
+  if[not RelayReady] (
+   Message = "RELAY NOT CONFIGURED":
+  ) else if[Trying or InSession or Multiplayer.connected()] (
+   Message = "LEAVE BEFORE JOINING":
+  ) else if[InviteDigits != 16] (
+   Message = "ENTER A 16-DIGIT INVITE":
+  ) else (
+   Trying = Multiplayer.joinOnline(RelayAddress, RelayPort, RelayPin, InviteInput):
+   if[Trying] (
+    Message = "JOINING ONLINE ROOM":
+   ) else (
+    Message = Multiplayer.error():
+   )
+  )
+ )
+
+ silent brain SizeScreenControls[] (
+  Relay.ScreenStatus.scaleX.set: 1:
+  Relay.ScreenStatus.scaleY.set: 1:
+  Relay.ScreenEndpoint.scaleX.set: 1:
+  Relay.ScreenEndpoint.scaleY.set: 1:
+  Relay.ScreenHost.scaleX.set: 1:
+  Relay.ScreenHost.scaleY.set: 1:
+  Relay.ScreenJoin.scaleX.set: 1:
+  Relay.ScreenJoin.scaleY.set: 1:
+  Relay.ScreenFlip.scaleX.set: 1:
+  Relay.ScreenFlip.scaleY.set: 1:
+  Relay.ScreenLeave.scaleX.set: 1:
+  Relay.ScreenLeave.scaleY.set: 1:
+  Relay.ScreenOne.scaleX.set: 1:
+  Relay.ScreenOne.scaleY.set: 1:
+  Relay.ScreenTwo.scaleX.set: 1:
+  Relay.ScreenTwo.scaleY.set: 1:
+  Relay.ScreenThree.scaleX.set: 1:
+  Relay.ScreenThree.scaleY.set: 1:
+  Relay.ScreenFour.scaleX.set: 1:
+  Relay.ScreenFour.scaleY.set: 1:
+  Relay.ScreenFive.scaleX.set: 1:
+  Relay.ScreenFive.scaleY.set: 1:
+  Relay.ScreenSix.scaleX.set: 1:
+  Relay.ScreenSix.scaleY.set: 1:
+  Relay.ScreenSeven.scaleX.set: 1:
+  Relay.ScreenSeven.scaleY.set: 1:
+  Relay.ScreenEight.scaleX.set: 1:
+  Relay.ScreenEight.scaleY.set: 1:
+  Relay.ScreenNine.scaleX.set: 1:
+  Relay.ScreenNine.scaleY.set: 1:
+  Relay.ScreenDot.scaleX.set: 1:
+  Relay.ScreenDot.scaleY.set: 1:
+  Relay.ScreenZero.scaleX.set: 1:
+  Relay.ScreenZero.scaleY.set: 1:
+  Relay.ScreenClear.scaleX.set: 1:
+  Relay.ScreenClear.scaleY.set: 1:
+  Relay.ScreenEdit.scaleX.set: 1:
+  Relay.ScreenEdit.scaleY.set: 1:
+  Relay.ScreenMode.scaleX.set: 1:
+  Relay.ScreenMode.scaleY.set: 1:
+ )
+
+ silent brain ShowControls[] (
+  if[Headset] (
+   Relay.Beacon.positionX.set: 1.36:
+   Relay.Beacon.positionY.set: 1.24:
+   Relay.Plinth.positionX.set: 1.36:
+   Relay.Plinth.positionY.set: 0.5:
+  ) else (
+   Relay.Beacon.positionX.set: 0:
+   Relay.Beacon.positionY.set: 0.34:
+   Relay.Plinth.positionX.set: 0:
+   Relay.Plinth.positionY.set: 0.05:
+  )
+  Relay.ScreenStatus.visible.set: (not Headset):
+  Relay.VrStatus.visible.set: (Headset):
+  Relay.ScreenEndpoint.visible.set: (not Headset):
+  Relay.VrEndpoint.visible.set: (Headset):
+  Relay.ScreenHost.visible.set: (not Headset):
+  Relay.VrHost.visible.set: (Headset):
+  Relay.ScreenJoin.visible.set: (not Headset):
+  Relay.VrJoin.visible.set: (Headset):
+  Relay.ScreenFlip.visible.set: (not Headset):
+  Relay.VrFlip.visible.set: (Headset):
+  Relay.ScreenLeave.visible.set: (not Headset):
+  Relay.VrLeave.visible.set: (Headset):
+  Relay.ScreenOne.visible.set: (not Headset):
+  Relay.VrOne.visible.set: (Headset):
+  Relay.ScreenTwo.visible.set: (not Headset):
+  Relay.VrTwo.visible.set: (Headset):
+  Relay.ScreenThree.visible.set: (not Headset):
+  Relay.VrThree.visible.set: (Headset):
+  Relay.ScreenFour.visible.set: (not Headset):
+  Relay.VrFour.visible.set: (Headset):
+  Relay.ScreenFive.visible.set: (not Headset):
+  Relay.VrFive.visible.set: (Headset):
+  Relay.ScreenSix.visible.set: (not Headset):
+  Relay.VrSix.visible.set: (Headset):
+  Relay.ScreenSeven.visible.set: (not Headset):
+  Relay.VrSeven.visible.set: (Headset):
+  Relay.ScreenEight.visible.set: (not Headset):
+  Relay.VrEight.visible.set: (Headset):
+  Relay.ScreenNine.visible.set: (not Headset):
+  Relay.VrNine.visible.set: (Headset):
+  Relay.ScreenDot.visible.set: (not Headset and not Online):
+  Relay.VrDot.visible.set: (Headset and not Online):
+  Relay.ScreenZero.visible.set: (not Headset):
+  Relay.VrZero.visible.set: (Headset):
+  Relay.ScreenClear.visible.set: (not Headset):
+  Relay.VrClear.visible.set: (Headset):
+  Relay.ScreenEdit.visible.set: (not Headset and not Online):
+  Relay.VrEdit.visible.set: (Headset and not Online):
+  Relay.ScreenMode.visible.set: (not Headset):
+  Relay.VrMode.visible.set: (Headset):
+ )
+
+ silent brain ShowEndpoint[] (
+  text Endpoint = "IPV4 " + Address + "  /  TCP " + Port:
+  text EditLabel = "EDIT PORT":
+  text ModeLabel = "MODE LAN":
+  if[Online] (
+   ModeLabel = "MODE ONLINE":
+   Endpoint = "INVITE " + InviteInput:
+   if[HostInvite != ""] (
+    Endpoint = "SHARE " + HostInvite:
+   ) else if[InviteInput == ""] (
+    Endpoint = "HOST OR ENTER AN INVITE":
+   ) else ()
+  ) else if[EditingPort] (
+   EditLabel = "EDIT ADDRESS":
+  ) else ()
+  text.set.Relay.ScreenEndpoint.text = Endpoint:
+  text.set.Relay.VrEndpoint.text = Endpoint:
+  text.set.Relay.ScreenEdit.text = EditLabel:
+  text.set.Relay.VrEdit.text = EditLabel:
+  text.set.Relay.ScreenMode.text = ModeLabel:
+  text.set.Relay.VrMode.text = ModeLabel:
+ )
+
+ silent brain ShowGame[] (
+  if[Message != ShownMessage or Color != ShownColor] (
+   text Display = Message + "  /  " + Color:
+   if[Color == "amber"] (
+    Relay.Beacon.color.set: #FFB85A:
+    Relay.ScreenStatus.color.set: #8C5329:
+    Relay.VrStatus.color.set: #8C5329:
+   ) else (
+    Relay.Beacon.color.set: #58ABFF:
+    Relay.ScreenStatus.color.set: #254F7C:
+    Relay.VrStatus.color.set: #254F7C:
+   )
+   text.set.Relay.ScreenStatus.text = Display:
+   text.set.Relay.VrStatus.text = Display:
+   ShownColor = Color:
+   ShownMessage = Message:
+  ) else ()
+ )
+)

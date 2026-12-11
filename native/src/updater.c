@@ -121,9 +121,13 @@ static char *parent_directory(const char *path) {
 }
 
 static void current_version(char *version, size_t capacity) {
+#ifdef ZSHARP_UPDATE_VERSION
+    snprintf(version, capacity, "%s", ZSHARP_UPDATE_VERSION);
+#else
     snprintf(version, capacity, "%d.%d.%d.%d",
              ZSHARP_VERSION_MAJOR, ZSHARP_VERSION_MINOR,
              ZSHARP_VERSION_PATCH, ZSHARP_VERSION_REVISION);
+#endif
 }
 
 static const char *update_manifest_url(char *url, size_t capacity,

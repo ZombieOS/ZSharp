@@ -74,7 +74,7 @@ foreach ($target in $targets) {
     $arguments = @(
         "cc",
         "-target", $target.Triple,
-        "-std=gnu17",
+        "-std=gnu23",
         "-O2",
         "-s",
         "-Wall",

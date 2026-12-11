@@ -1,0 +1,8 @@
+zsharp = type.object
+noticed object Heading[] (
+ shape: text:
+ text: "TAP ORBIT":
+ color: #F4F7FF:
+ fontSize: 48:
+ layer: 20:
+)

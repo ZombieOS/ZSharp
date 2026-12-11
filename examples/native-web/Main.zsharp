@@ -1,0 +1,79 @@
+zsharp = type.script
+
+noticed room Main[] (
+ import ZSharp.Server():
+ import ZSharp.Session():
+ import ZSharp.Log():
+ import ZSharp.Numeric():
+ import ZSharp.ENV():
+ import ZSharp.SQL():
+
+ noticed brain Start[] (
+  if[ENV.has("ZSHARP_WEB_DEMO_SECRET")] (
+   Log.redact(ENV.get("ZSHARP_WEB_DEMO_SECRET")):
+  ) else ()
+  Session.configure("zsharp-demo", 3600, dead, "Strict"):
+  Server.middleware([Main:Main:Access]):
+  Server.route("GET", "/hello/:name", [Main:Main:Hello]):
+  Server.route("POST", "/echo", [Main:Main:Echo]):
+  Server.route("POST", "/login", [Main:Main:Login]):
+  Server.route("POST", "/rotate", [Main:Main:Rotate]):
+  Server.route("POST", "/logout", [Main:Main:Logout]):
+  Server.route("GET", "/failure", [Main:Main:Fail]):
+  Server.route("GET", "/round", [Main:Main:Round]):
+  Server.route("POST", "/shutdown", [Main:Main:StopServer]):
+  Server.listen("127.0.0.1", 0, "public", 8, 1024, 3000):
+  Print("Listening " + Server.port()):
+ )
+
+ noticed brain Access[] (
+  Log.write("info", "request " + Server.method()):
+  Server.setHeader("X-ZSharp-Demo", "alive"):
+ )
+
+ noticed brain Hello[] (
+  Server.setHeader("Content-Type", "text/plain; charset=utf-8"):
+  Server.respond(200, Server.param("name") + " " + Server.query("message")):
+ )
+
+ noticed brain Echo[] (
+  Server.setHeader("Content-Type", "application/octet-stream"):
+  Server.setHeader("X-Echo", Server.header("X-Test")):
+  Server.respondHex(200, Server.bodyHex()):
+ )
+
+ noticed brain Login[] (
+  // A fixed identity for this loopback fixture. Real sign-in verifies credentials first.
+  Server.respond(200, Session.start("demo-user")):
+ )
+
+ noticed brain Rotate[] (
+  if[Session.authorized("demo-user") and Session.verifyCSRF(Server.header("X-CSRF"))] (
+   Server.respond(200, Session.rotate()):
+  ) else (
+   Server.respond(403, ""):
+  )
+ )
+
+ noticed brain Logout[] (
+  if[Session.verifyCSRF(Server.header("X-CSRF"))] (
+   Session.invalidate():
+   Server.respond(204, ""):
+  ) else (
+   Server.respond(403, ""):
+  )
+ )
+
+ noticed brain Fail[] (
+  throw("private request exception"):
+ )
+
+ noticed brain Round[] (
+  Server.respond(200, "minor units " + Numeric.divide(25, 2, 0, "half-even")):
+ )
+
+ noticed brain StopServer[] (
+  Server.respond(204, ""):
+  Server.stop():
+ )
+)

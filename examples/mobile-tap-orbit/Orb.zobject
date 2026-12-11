@@ -1,0 +1,7 @@
+zsharp = type.object
+noticed object Orb[] (
+ shape: circle:
+ width: 103:
+ height: 103:
+ color: #394D79:
+)

@@ -1,0 +1,71 @@
+zsharp = type.script
+
+noticed room RelayGame[] (
+ import ZSharp.XR():
+ noticed number Charge = 0:
+ noticed number Target = 1:
+ noticed status Headset = dead:
+
+ noticed brain Start[] (
+  Function.call(Rules:RelayGame:Refresh):
+  loop (
+   if[Headset != XR.active] (
+    Headset = XR.active:
+    Relay.PhoneBlue.visible.set: (not Headset):
+    Relay.PhoneAmber.visible.set: (not Headset):
+    Relay.Instruction.visible.set: (not Headset):
+    Relay.VrBlue.visible.set: Headset:
+    Relay.VrAmber.visible.set: Headset:
+   ) else ()
+   number.set:Relay.BlueBeacon.rotationY = Relay.BlueBeacon.rotationY + (Game.delta * 50):
+   number.set:Relay.AmberBeacon.rotationY = Relay.AmberBeacon.rotationY - (Game.delta * 50):
+   wait(30ms):
+  )
+ )
+
+ noticed brain Blue[DR] ( Function.call(Rules:RelayGame:Choose [1]): )
+ noticed brain Amber[DR] ( Function.call(Rules:RelayGame:Choose [2]): )
+
+ silent brain Choose[number Button] (
+  if[Charge == 5] (
+   number.set:Charge = 0:
+   number.set:Target = 1:
+   text.set.Relay.Instruction.text = "BEACON RELAY   /   Match the bright tower":
+  ) else if[Button == Target] (
+   number.set:Charge = Charge + 1:
+   if[Charge == 1 or Charge == 2 or Charge == 4] (
+    number.set:Target = 2:
+   ) else (
+    number.set:Target = 1:
+   )
+  ) else (
+   number.set:Charge = 0:
+   number.set:Target = 1:
+  )
+  Function.call(Rules:RelayGame:Refresh):
+ )
+
+ silent brain Refresh[] (
+  Relay.BlueBeacon.color.set: #375476:
+  Relay.AmberBeacon.color.set: #56463C:
+  if[Charge == 5] (
+   Relay.BlueBeacon.color.set: #8DEBB5:
+   Relay.AmberBeacon.color.set: #8DEBB5:
+   text.set.Relay.Instruction.text = "RELAY COMPLETE   /   Tap either button to replay":
+  ) else if[Target == 1] (
+   Relay.BlueBeacon.color.set: #70C1FF:
+  ) else (
+   Relay.AmberBeacon.color.set: #FFB85A:
+  )
+  Relay.ProgressOne.color.set: #32465B:
+  Relay.ProgressTwo.color.set: #32465B:
+  Relay.ProgressThree.color.set: #32465B:
+  Relay.ProgressFour.color.set: #32465B:
+  Relay.ProgressFive.color.set: #32465B:
+  if[Charge >= 1] ( Relay.ProgressOne.color.set: #8DEBB5: ) else ()
+  if[Charge >= 2] ( Relay.ProgressTwo.color.set: #8DEBB5: ) else ()
+  if[Charge >= 3] ( Relay.ProgressThree.color.set: #8DEBB5: ) else ()
+  if[Charge >= 4] ( Relay.ProgressFour.color.set: #8DEBB5: ) else ()
+  if[Charge >= 5] ( Relay.ProgressFive.color.set: #8DEBB5: ) else ()
+ )
+)

@@ -54,6 +54,8 @@ typedef struct ZSharpGameRenderObject {
     float light_angle;
     int cast_shadows;
     int visible;
+    int xr_avatar;
+    int avatar_grasp[2];
     int layer;
     const char *text;
     const char *asset_path;
@@ -86,6 +88,7 @@ typedef struct ZSharpGameRenderFrame {
     const void *shadow_index; /* renderer-owned, valid only during this draw */
     int projection_prepared;
     float view_basis[9], projection_focal, projection_tangent;
+    const struct ZSharpGameAvatarFrame *avatar_frame;
 } ZSharpGameRenderFrame;
 
 typedef struct ZSharpGameVulkan ZSharpGameVulkan;
@@ -115,6 +118,9 @@ int zsharp_game_vulkan_world_filtered(ZSharpGameVulkan *,const ZSharpGameRenderF
 
 ZSharpGameVulkan *zsharp_game_vulkan_create(SDL_Window *window, char *error,
                                              size_t error_size);
+#ifdef ZSHARP_HAS_OPENXR
+ZSharpGameVulkan *zsharp_game_vulkan_create_world(char *error, size_t error_size);
+#endif
 int zsharp_game_vulkan_draw(ZSharpGameVulkan *renderer, int resized,
                             const ZSharpGameRenderFrame *frame,
                             char *error, size_t error_size);

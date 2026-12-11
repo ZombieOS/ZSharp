@@ -1,0 +1,22 @@
+zsharp = type.scene
+noticed scene Orbit[] (
+ scene Orbit (
+  title: "Tap Orbit":
+  background: #111936:
+  gravityY: 0:
+ )
+ objects[JSON] (
+  [
+   {"id":"Heading","name":"Heading","location":{"x":-458,"y":270}},
+   {"id":"Instructions","name":"Instructions","location":{"x":-458,"y":205}},
+   {"id":"ScoreText","name":"Score","location":{"x":-458,"y":140}},
+   {"id":"Orb","name":"LeftOrb","location":{"x":-300,"y":10}},
+   {"id":"Orb","name":"CenterOrb","location":{"x":0,"y":10}},
+   {"id":"Orb","name":"RightOrb","location":{"x":300,"y":10}},
+   {"id":"LaneButton","name":"LeftButton","location":{"x":-300,"y":-125}},
+   {"id":"CenterButton","name":"CenterButton","location":{"x":0,"y":-125}},
+   {"id":"RightButton","name":"RightButton","location":{"x":300,"y":-125}},
+   {"id":"ResetButton","name":"ResetButton","location":{"x":0,"y":-250}}
+  ]
+ )
+)

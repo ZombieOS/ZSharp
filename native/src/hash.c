@@ -7,13 +7,6 @@
 #include <stdio.h>
 #include <string.h>
 
-typedef struct Sha256Context {
-    uint32_t state[8];
-    uint64_t byte_count;
-    unsigned char block[64];
-    size_t block_length;
-} Sha256Context;
-
 static const uint32_t SHA256_CONSTANTS[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
     0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -37,7 +30,7 @@ static uint32_t rotate_right(uint32_t value, unsigned amount) {
     return (value >> amount) | (value << (32u - amount));
 }
 
-static void sha256_transform(Sha256Context *context,
+static void sha256_transform(ZSharpSha256 *context,
                              const unsigned char block[64]) {
     uint32_t words[64];
     uint32_t a;
@@ -102,7 +95,7 @@ static void sha256_transform(Sha256Context *context,
     context->state[7] += h;
 }
 
-static void sha256_init(Sha256Context *context) {
+void zsharp_sha256_init(ZSharpSha256 *context) {
     static const uint32_t initial[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
@@ -112,8 +105,9 @@ static void sha256_init(Sha256Context *context) {
     context->block_length = 0;
 }
 
-static void sha256_update(Sha256Context *context, const unsigned char *data,
+void zsharp_sha256_update(ZSharpSha256 *context, const void *bytes,
                           size_t length) {
+    const unsigned char *data = bytes;
     size_t index = 0;
     context->byte_count += (uint64_t)length;
     while (index < length) {
@@ -132,7 +126,7 @@ static void sha256_update(Sha256Context *context, const unsigned char *data,
     }
 }
 
-static void sha256_final(Sha256Context *context,
+void zsharp_sha256_final(ZSharpSha256 *context,
                          unsigned char output[ZSHARP_SHA256_SIZE]) {
     uint64_t bit_count = context->byte_count * 8u;
     size_t index;
@@ -163,26 +157,33 @@ static void sha256_final(Sha256Context *context,
 void zsharp_project_identity(const char *project_id,
                              unsigned char output[ZSHARP_SHA256_SIZE]) {
     static const unsigned char prefix[] = "zsharp.project.identity.v1:";
-    Sha256Context context;
-    sha256_init(&context);
-    sha256_update(&context, prefix, sizeof(prefix) - 1);
-    sha256_update(&context, (const unsigned char *)project_id,
-                  strlen(project_id));
-    sha256_final(&context, output);
+    ZSharpSha256 context;
+    zsharp_sha256_init(&context);
+    zsharp_sha256_update(&context, prefix, sizeof(prefix) - 1);
+    zsharp_sha256_update(&context, project_id, strlen(project_id));
+    zsharp_sha256_final(&context, output);
+}
+
+void zsharp_sha256_bytes(const void *data, size_t length,
+                         unsigned char output[ZSHARP_SHA256_SIZE]) {
+    ZSharpSha256 context;
+    zsharp_sha256_init(&context);
+    zsharp_sha256_update(&context, data, length);
+    zsharp_sha256_final(&context, output);
 }
 
 int zsharp_sha256_file_except(const char *path, long skip_offset,
                               size_t skip_length,
                               unsigned char output[ZSHARP_SHA256_SIZE]) {
     FILE *file;
-    Sha256Context context;
+    ZSharpSha256 context;
     unsigned char buffer[8192];
     long position = 0;
     size_t read_count;
     if (skip_offset < 0) return 0;
     file = fopen(path, "rb");
     if (file == NULL) return 0;
-    sha256_init(&context);
+    zsharp_sha256_init(&context);
     while ((read_count = fread(buffer, 1, sizeof(buffer), file)) > 0) {
         size_t begin = 0;
         size_t end = read_count;
@@ -195,15 +196,16 @@ int zsharp_sha256_file_except(const char *path, long skip_offset,
                 ? (size_t)(skip_end - position)
                 : read_count;
         }
-        if (end > begin) sha256_update(&context, buffer + begin, end - begin);
+        if (end > begin) zsharp_sha256_update(&context, buffer + begin, end - begin);
         if (chunk_end > skip_end && position < skip_offset) {
             size_t after = (size_t)(skip_end - position);
-            sha256_update(&context, buffer + after, read_count - after);
+            zsharp_sha256_update(&context, buffer + after, read_count - after);
         }
         position = chunk_end;
     }
-    if (ferror(file) || fclose(file) != 0) return 0;
-    sha256_final(&context, output);
+    int read_error = ferror(file);
+    if (fclose(file) != 0 || read_error) return 0;
+    zsharp_sha256_final(&context, output);
     return 1;
 }
 

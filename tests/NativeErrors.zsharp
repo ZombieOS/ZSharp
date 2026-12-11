@@ -1,0 +1,58 @@
+zsharp = type.script
+
+noticed room Main[] (
+ import ZSharp.Numeric():
+ import ZSharp.ENV():
+ import ZSharp.Log():
+
+ noticed brain Start[] (
+  Print("file=" + ENV.get("Demo", "fixture.env")):
+  status HasEmpty = ENV.has("Blank", "fixture.env"):
+  status HasMissing = ENV.has("Missing", "fixture.env"):
+  Print("present " + HasEmpty + " missing " + HasMissing):
+  Print("system=" + ENV.get("NATIVE_WEB_OS_TEST", "fixture.env")):
+  Log.redact(ENV.get("Demo", "fixture.env")):
+  Log.write("warn", "secret: " + ENV.get("Demo", "fixture.env"), "test-request"):
+  try (
+   Print(1 / 0):
+  ) catch[Failure] (
+   Print(Failure):
+  ) finally (
+   Print("after error"):
+  )
+  try (
+   try (
+    throw("nested"):
+   ) finally (
+    Print("nested cleanup"):
+   )
+  ) catch[Failure] (
+   Print(Failure):
+  )
+  loop (
+   try (
+    loop.end:
+   ) finally (
+    Print("before loop end"):
+   )
+  )
+  number Answer = Function.call(NativeErrors:Main:Answer):
+  Print("answer " + Answer):
+  Print(Numeric.divide(-5, 2, 0, "floor")):
+  Print(Numeric.divide(9, 7, 4)):
+  try (
+   text Value = ENV.get("Nothing", "bad.env"):
+   Print(Value):
+  ) catch[Failure] (
+   Print(Failure):
+  )
+ )
+
+ noticed number Answer[] (
+  try (
+   feed(42):
+  ) finally (
+   Print("before return"):
+  )
+ )
+)

@@ -29,6 +29,16 @@ typedef struct ZSharpSourceList {
     size_t count;
 } ZSharpSourceList;
 
+/* Scope a package's file-list filter to the current thread and restore the
+ * previous filter when finished. The callback receives a filesystem path
+ * and returns zero to include it, one to skip it, or a negative value on OOM. */
+typedef struct ZSharpProjectFileFilter {
+    void *data;
+    int (*excludes)(void *data, const char *path, int directory);
+} ZSharpProjectFileFilter;
+
+const ZSharpProjectFileFilter *zsharp_project_use_file_filter(const ZSharpProjectFileFilter *filter);
+
 int zsharp_project_list_sources(const char *project_root,
                                 ZSharpSourceList *sources,
                                 char *error, size_t error_size);
@@ -42,6 +52,20 @@ void zsharp_project_source_list_free(ZSharpSourceList *sources);
 int zsharp_project_parse_file(const char *path, ZSharpProgram *program,
                               ZSharpDiagnostic *diagnostic, char *error,
                               size_t error_size);
+
+/* The package builder scopes a parser cache to its current thread and restores
+ * the previous value on exit. Imported modules use the same cache. */
+typedef struct ZSharpSourceCache {
+    void *data;
+    int (*parse)(void *data, const char *path, ZSharpProgram *program,
+                 ZSharpDiagnostic *diagnostic, char *error, size_t error_size);
+} ZSharpSourceCache;
+
+const ZSharpSourceCache *zsharp_project_use_source_cache(const ZSharpSourceCache *cache);
+int zsharp_project_parse_uncached(const char *path, ZSharpProgram *program,
+                                  ZSharpDiagnostic *diagnostic, char *error,
+                                  size_t error_size, const unsigned char *expected_hash,
+                                  int *cacheable, const ZSharpFunctionCache *functions);
 
 int zsharp_project_validate(const ZSharpProgram *program,
                             const ZSharpSettings *settings,
@@ -63,6 +87,9 @@ int zsharp_project_validate_with_context(const ZSharpProgram *program,
 int zsharp_project_validation_game(ZSharpValidationContext *context,
                             const char *project_root,
                             char *error, size_t error_size);
+struct ZSharpPlacementScript;
+int zsharp_project_validate_placement_scripts(const struct ZSharpPlacementScript *attachment,
+                           ZSharpProgram *const *programs, char *error, size_t error_size);
 void zsharp_project_validation_free(ZSharpValidationContext *context);
 
 int zsharp_project_authorize_call(const ZSharpProgram *program,

@@ -1,0 +1,8 @@
+zsharp = type.object
+noticed object Instructions[] (
+ shape: text:
+ text: "Tap the lane under the bright orb. Reach 8 hits.":
+ color: #ADBDDA:
+ fontSize: 20:
+ layer: 20:
+)

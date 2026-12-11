@@ -44,7 +44,7 @@ void zsharp_c_syntax_free(ZSharpCustomSyntaxRule *rules, size_t count) {
 static int reserved_start(const ZSharpToken *token) {
     static const char *reserved[] = {
         "Print", "Function", "Foreign", "File", "number", "text", "JSON", "object", "feed",
-        "if", "loop", "continue", "wait", "delay", "status",
+        "if", "loop", "OnSceneChange", "continue", "wait", "delay", "status",
         "Math", "Regex", "input", "Game", "Application", "alive", "dead",
         "true", "false", "navPoint"
     };
@@ -321,6 +321,7 @@ static int register_module(SyntaxCollector *collector, const char *root,
 int zsharp_c_syntax_collect(const char *source, const char *project_root,
                             const char *project_id,
                             ZSharpCustomSyntaxRule **rules, size_t *count,
+                            int *uses_modules,
                             char *error, size_t error_size) {
     SyntaxCollector collector = {0};
     ZSharpLexer lexer;
@@ -329,6 +330,7 @@ int zsharp_c_syntax_collect(const char *source, const char *project_root,
     size_t module_count = 0, index;
     *rules = NULL;
     *count = 0;
+    *uses_modules = 0;
     zsharp_lexer_init(&lexer, source);
     while ((token = zsharp_lexer_next(&lexer)).type != ZTOKEN_EOF) {
         ZSharpLexer lookahead;
@@ -344,6 +346,7 @@ int zsharp_c_syntax_collect(const char *source, const char *project_root,
         if (!zsharp_token_equals(&next, "c") ||
             colon.type != ZTOKEN_COLON ||
             project.type != ZTOKEN_IDENTIFIER) continue;
+        *uses_modules = 1;
         if (strlen(project_id) != project.length || memcmp(project.start, project_id, project.length) != 0) {
             if (project.length + 2 >= sizeof(module)) continue;
             memcpy(module, project.start, project.length);

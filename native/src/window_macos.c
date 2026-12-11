@@ -1118,6 +1118,7 @@ static int set_window_property_ui(void *data, const char *path,
                 return 0;
             }
             send_void_id(api, control->widget, "setImage:", image);
+            send_void(api, image, "release");
         }
         if (changed->type == ZUI_PROPERTY_MEASUREMENT ||
             strcmp(changed->name, "anchorX") == 0 ||

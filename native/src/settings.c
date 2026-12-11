@@ -36,8 +36,12 @@ static void settings_advance(SettingsParser *parser) {
     if (parser->failed) return;
     parser->current = zsharp_lexer_next(&parser->lexer);
     if (parser->current.type == ZTOKEN_ERROR) {
-        settings_fail(parser, &parser->current, "unexpected character '%.*s'",
-                      (int)parser->current.length, parser->current.start);
+        if (zsharp_token_is_unterminated_comment(&parser->current)) {
+            settings_fail(parser, &parser->current, "unterminated block comment");
+        } else {
+            settings_fail(parser, &parser->current, "unexpected character '%.*s'",
+                          (int)parser->current.length, parser->current.start);
+        }
     }
 }
 
@@ -515,7 +519,10 @@ void zsharp_settings_init(ZSharpSettings *settings) {
 
 int zsharp_settings_host_allowed(const ZSharpSettings *settings, char *error, size_t capacity) {
 #if defined(__ANDROID__)
-    unsigned bit=0;const char *name="Android";
+    unsigned bit=ZSHARP_DEVICE_ANDROID;const char *name="Android";
+#ifdef ZSHARP_ANDROID_OPENXR
+    if (settings->xr_allowed) return 1;
+#endif
 #elif defined(_WIN32)
     unsigned bit=1;const char *name="Windows";
 #elif defined(__APPLE__)
@@ -745,7 +752,8 @@ int zsharp_settings_parse_source(const char *source, ZSharpSettings *settings,
                 else if (settings_match_word(&parser, "Linux")) bit = 2;
                 else if (settings_match_word(&parser, "MacOS")) bit = 4;
                 else if (settings_match_word(&parser, "XR")) bit = 8;
-                else { settings_fail(&parser, &parser.current, "AllowedDevices expects Windows, Linux, MacOS or XR"); break; }
+                else if (settings_match_word(&parser, "Android")) bit = ZSHARP_DEVICE_ANDROID;
+                else { settings_fail(&parser, &parser.current, "AllowedDevices expects Windows, Linux, MacOS, Android or XR"); break; }
                 if (fields & bit) { settings_fail(&parser, &parser.current, "duplicate AllowedDevices field"); break; }
                 fields |= bit;
                 settings_consume_type(&parser, ZTOKEN_COLON, "':' after device name");
@@ -1007,11 +1015,11 @@ int zsharp_settings_parse_source(const char *source, ZSharpSettings *settings,
                       "the Z# generation must be Z1 or newer");
     }
     if (!parser.failed &&
-        settings->zsharp_version[0] > ZSHARP_CURRENT_GENERATION) {
+        settings->zsharp_version[0] > ZSHARP_VERSION_MAJOR) {
         settings_fail(&parser, &parser.current,
                       "this compiler supports through Z%u, but the project "
                       "requires Z%u",
-                      ZSHARP_CURRENT_GENERATION,
+                      (unsigned)ZSHARP_VERSION_MAJOR,
                       settings->zsharp_version[0]);
     }
     if (!parser.failed &&
@@ -1101,6 +1109,14 @@ const ZSharpDependency *zsharp_settings_find_dependency(
         }
     }
     return NULL;
+}
+
+int zsharp_settings_has_placement_scripts(const ZSharpSettings *settings) {
+    const ZSharpDependency *game = zsharp_settings_find_dependency(settings, "zsharpgame");
+    if (game == NULL) return 0;
+    return game->version[0] > 1 ||
+           (game->version[0] == 1 &&
+            (game->version[1] != 0 || game->version[2] != 0 || game->version[3] >= 2));
 }
 
 const ZSharpNativeTarget *zsharp_settings_native_target(

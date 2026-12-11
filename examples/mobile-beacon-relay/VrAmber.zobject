@@ -1,0 +1,16 @@
+zsharp = type.object
+noticed object VrAmber[] (
+ shape: button:
+ text: "AMBER":
+ width: 150:
+ height: 60:
+ fontSize: 22:
+ color: #884821:
+ hoverColor: #AA6532:
+ scaleX: 0.004:
+ scaleY: 0.004:
+ visible: dead:
+ event(
+  left: "Rules:RelayGame:Amber":
+ )
+)

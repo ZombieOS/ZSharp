@@ -1,0 +1,33 @@
+zsharp = type.scene
+noticed scene Relay[] (
+ scene Relay (
+  title: "Beacon Relay":
+  background: #131B2F:
+  gravityY: 0:
+  cameraX: 0:
+  cameraY: 1.4:
+  cameraZ: 2.3:
+  cameraFov: 55:
+ )
+ objects[JSON] (
+  [
+   {"id":"Cube","name":"Floor","location":{"x":0,"y":-0.15,"z":-1.3},"width":6,"height":0.3,"length":8,"color":"#2C3C58"},
+   {"id":"Cube","name":"BluePlinth","location":{"x":-0.88,"y":0.44,"z":-2.05},"width":0.61,"height":0.88,"length":0.66,"color":"#30538A"},
+   {"id":"Cube","name":"AmberPlinth","location":{"x":0.88,"y":0.44,"z":-2.05},"width":0.61,"height":0.88,"length":0.66,"color":"#975E36"},
+   {"id":"Cube","name":"BlueBeacon","location":{"x":-0.88,"y":1.14,"z":-2.05},"width":0.37,"height":0.37,"length":0.37,"color":"#58ABFF"},
+   {"id":"Cube","name":"AmberBeacon","location":{"x":0.88,"y":1.14,"z":-2.05},"width":0.37,"height":0.37,"length":0.37,"color":"#5A493F"},
+   {"id":"Cube","name":"ProgressOne","location":{"x":-0.64,"y":1.95,"z":-2.2},"width":0.18,"height":0.18,"length":0.18,"color":"#32465B"},
+   {"id":"Cube","name":"ProgressTwo","location":{"x":-0.32,"y":1.95,"z":-2.2},"width":0.18,"height":0.18,"length":0.18,"color":"#32465B"},
+   {"id":"Cube","name":"ProgressThree","location":{"x":0,"y":1.95,"z":-2.2},"width":0.18,"height":0.18,"length":0.18,"color":"#32465B"},
+   {"id":"Cube","name":"ProgressFour","location":{"x":0.32,"y":1.95,"z":-2.2},"width":0.18,"height":0.18,"length":0.18,"color":"#32465B"},
+   {"id":"Cube","name":"ProgressFive","location":{"x":0.64,"y":1.95,"z":-2.2},"width":0.18,"height":0.18,"length":0.18,"color":"#32465B"},
+   {"id":"light","name":"KeyLight","location":{"x":0,"y":3,"z":-0.6},"attributes":{"light_type":"point","intensity":100,"color":"#FFFFFF","castShadows":false,"range":12}},
+   {"id":"light","name":"FillLight","location":{"x":0,"y":0,"z":0},"rotations":{"x":-35,"y":45,"z":0},"attributes":{"light_type":"directional","intensity":44,"color":"#D1E4FF","castShadows":false}},
+   {"id":"Instruction","name":"Instruction","location":{"x":-445,"y":315,"z":0}},
+   {"id":"PhoneBlue","name":"PhoneBlue","location":{"x":-212,"y":-222,"z":0}},
+   {"id":"PhoneAmber","name":"PhoneAmber","location":{"x":212,"y":-222,"z":0}},
+   {"id":"VrBlue","name":"VrBlue","location":{"x":-0.88,"y":0.99,"z":-1.43}},
+   {"id":"VrAmber","name":"VrAmber","location":{"x":0.88,"y":0.99,"z":-1.43}}
+  ]
+ )
+)

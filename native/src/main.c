@@ -3,12 +3,14 @@
 #include "zsharp.h"
 
 #include "bytecode.h"
+#include "compileccpp.h"
 #include "app_icon.h"
 #include "audio_api.h"
 #include "speech_input.h"
 #include "desktop.h"
 #include "desktop_api.h"
 #include "game_runtime.h"
+#include "game_addons.h"
 #include "hub.h"
 #include "package.h"
 #include "project.h"
@@ -19,6 +21,7 @@
 #include "updater.h"
 #include "vm.h"
 #include "window.h"
+#include "zattributes.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -182,11 +185,16 @@ static void print_help(void) {
     puts("Usage:");
     puts("  zsharp --version");
     puts("  zsharp game-info");
-    puts("  zsharp check <file.zsharp|project.zsettings>");
+    puts("  zsharp check <file.zsharp|file.zsmod|project.zsettings>");
     puts("  zsharp check-bytecode <file.zbc>");
-    puts("  zsharp compile <file.zsharp> -o <output.zbc>");
-    puts("  zsharp package <app|game> <project> <filename> [--unbytecode]");
+    puts("  zsharp compile <file.zsharp|file.zsmod> -o <output.zbc>");
+    puts("  zsharp compileccpp <project> \"<source.c>,<source.cpp>,<source.kt>\" [--target SXR]");
+    puts("  zsharp package <app|game> <project> <filename> [--target SXR|Android|universal] [--unbytecode]");
     puts("  zsharp package pack <project> <filename> (source-only dependency)");
+    puts("  zsharp package <mod|dlc> <project> <filename>");
+    puts("  zsharp addon <install|inspect> <file.zmod|file.zdlc>");
+    puts("  zsharp addon list <game-pid>");
+    puts("  zsharp addon remove <game-pid> <mod|dlc> <addon-pid>");
     puts("  zsharp open <file.zapp|file.zgame>");
     puts("  zsharp uninstall <file.zapp|file.zgame>");
     puts("  zsharp associate");
@@ -196,6 +204,7 @@ static void print_help(void) {
     puts("  zsharp publish [repository]");
     puts("  zsharp project <project-directory|project.zsettings>");
     puts("  zsharp run <file.zsharp|file.zapp|file.zgame> [options]...");
+    puts("  zsharp run <file.zsharp> --headless [--provider Project=library]...");
     puts("  zsharp run-bytecode <file.zbc> [--provider Project=library]...");
     puts("  zsharp call <file.zsharp|file.zbc> Room:Function --result-file <json>");
     puts("              [--args-file <json>] [--provider Project=library]...");
@@ -211,6 +220,23 @@ static int is_package_file(const char *path) {
     return extension != NULL &&
            (strcmp(extension, ".zapp") == 0 ||
             strcmp(extension, ".zgame") == 0 || strcmp(extension, ".zpackage") == 0);
+}
+
+static int is_game_addon_file(const char *path) {
+    const char *extension = strrchr(path, '.');
+    char suffix[6];
+    if (!extension || strlen(extension) != sizeof(suffix) - 1) return 0;
+    for (size_t i = 0; i < sizeof(suffix); ++i) {
+        char c = extension[i];
+        suffix[i] = c >= 'A' && c <= 'Z' ? (char)(c + 'a' - 'A') : c;
+    }
+    return !strcmp(suffix, ".zmod") || !strcmp(suffix, ".zdlc");
+}
+
+static int report_game_addon_launch(void) {
+    fputs("package error: install game add-ons with 'zsharp addon install <file.zmod|file.zdlc>'\n",
+          stderr);
+    return 2;
 }
 
 static int is_settings_file(const char *path) {
@@ -232,16 +258,25 @@ static int file_exists(const char *path) {
 static int parse_file(const char *path, ZSharpProgram *program) {
     ZSharpDiagnostic diagnostic;
     char error[256] = {0};
+    const char *extension = strrchr(path, '.');
+    int definition = extension && !strcmp(extension, ZSHARP_MOD_DEFINITION_EXTENSION);
     int ok;
-    if (!has_source_extension(path)) {
+    if (!has_source_extension(path) && !definition) {
         snprintf(command_failure, sizeof(command_failure),
-                 "Z# source files must use the %s extension",
-                 ZSHARP_SOURCE_EXTENSION);
+                 "Z# source files must use %s or %s",
+                 ZSHARP_SOURCE_EXTENSION, ZSHARP_MOD_DEFINITION_EXTENSION);
         fprintf(stderr, "error: %s\n", command_failure);
         return 0;
     }
     ok = zsharp_project_parse_file(path, program, &diagnostic, error,
                                    sizeof(error));
+    if (ok && (definition != (program->script_type == ZSCRIPT_MOD_DEFINITION) ||
+        (definition && !zsharp_mod_definition_valid(program, error, sizeof(error))))) {
+        if (!*error) snprintf(error, sizeof(error), "use type.script:mod with a .zsmod file");
+        memset(&diagnostic, 0, sizeof(diagnostic));
+        zsharp_program_free(program);
+        ok = 0;
+    }
     if (!ok) {
         if (diagnostic.message[0] != '\0') {
             snprintf(command_failure, sizeof(command_failure),
@@ -257,13 +292,15 @@ static int parse_file(const char *path, ZSharpProgram *program) {
     return ok;
 }
 
-static int load_settings_or_report(const char *project_root,
-                                   ZSharpSettings *settings) {
+static int load_project_settings(const char *project_root,
+                                 ZSharpSettings *settings,
+                                 int validate_application_assets) {
     ZSharpDiagnostic diagnostic;
     char error[4096] = {0};
     if (zsharp_settings_load(project_root, settings, &diagnostic, error,
                              sizeof(error))) {
-        if (zsharp_project_validate_settings(settings, project_root, error,
+        if (!validate_application_assets ||
+            zsharp_project_validate_settings(settings, project_root, error,
                                              sizeof(error))) {
             return 1;
         }
@@ -284,6 +321,11 @@ static int load_settings_or_report(const char *project_root,
         fprintf(stderr, "compile error: %s\n", error);
     }
     return 0;
+}
+
+static int load_settings_or_report(const char *project_root,
+                                   ZSharpSettings *settings) {
+    return load_project_settings(project_root, settings, 1);
 }
 
 static char *settings_parent_directory(const char *path) {
@@ -939,7 +981,7 @@ static void register_application_icon(const ZSharpSettings *settings,
 }
 
 static int run_source_command(const char *source_path, int argc, char **argv,
-                              int first_option, int force_game) {
+                              int first_option, int force_game, int headless) {
     ZSharpProgram program = {0};
     ZSharpLoadedProvider *loaded = NULL;
     ZSharpProviderBinding *bindings = NULL;
@@ -956,14 +998,44 @@ static int run_source_command(const char *source_path, int argc, char **argv,
         fprintf(stderr, "runtime error: %s\n", error);
         return 1;
     }
+    if (headless) {
+        const ZSharpDependency *dependency;
+        /* The server entry is independent of the project's window, icon,
+           scene, splash, or native startup files. */
+        if (!load_project_settings(project_root, &settings, 0)) {
+            free(project_root);
+            return 1;
+        }
+        dependency = zsharp_settings_find_dependency(&settings, "zsharpheadless");
+        if (dependency == NULL || dependency->version[0] < 1) {
+            fputs("dependency error: --headless requires zsharpheadless:1.0.0.0 "
+                  "or newer in project.zsettings Dependencies\n", stderr);
+            zsharp_settings_free(&settings);
+            free(project_root);
+            return 1;
+        }
+    }
     if (!prepare_run_dependencies(project_root, argc, argv, first_option, error, sizeof(error))) {
         remember_failure(error);
         fprintf(stderr, "dependency error: %s\n", error);
+        if (headless) zsharp_settings_free(&settings);
         free(project_root); return 1;
     }
-    if (!parse_file(source_path, &program)) { free(project_root); return 1; }
+    if (!parse_file(source_path, &program)) {
+        if (headless) zsharp_settings_free(&settings);
+        free(project_root);
+        return 1;
+    }
     if (force_game) program.script_type = ZSCRIPT_GAME;
-    if (!load_settings_or_report(project_root, &settings)) {
+    if (headless && program.script_type != ZSCRIPT_NORMAL) {
+        fputs("runtime error: --headless requires a normal zsharp = type.script entry\n",
+              stderr);
+        zsharp_settings_free(&settings);
+        free(project_root);
+        zsharp_program_free(&program);
+        return 1;
+    }
+    if (!headless && !load_settings_or_report(project_root, &settings)) {
         free(project_root);
         zsharp_program_free(&program);
         return 1;
@@ -987,7 +1059,7 @@ static int run_source_command(const char *source_path, int argc, char **argv,
         fprintf(stderr, "runtime error: out of memory\n");
         return 1;
     }
-    if (package_launch_depth == 0) {
+    if (!headless && package_launch_depth == 0) {
         char startup_error[512] = {0};
         if (program.script_type == ZSCRIPT_WINDOW ||
             program.script_type == ZSCRIPT_GAME ||
@@ -1007,9 +1079,14 @@ static int run_source_command(const char *source_path, int argc, char **argv,
         fprintf(stderr, "runtime error: %s\n", error);
         return 1;
     }
-    prepare_audio_for_run();
-    ok = zsharp_vm_run_with_providers(&program, project_root, bindings,
-                                      provider_count, error, sizeof(error));
+    if (headless) {
+        ok = zsharp_vm_run_headless_with_providers(&program, project_root,
+            bindings, provider_count, error, sizeof(error));
+    } else {
+        prepare_audio_for_run();
+        ok = zsharp_vm_run_with_providers(&program, project_root, bindings,
+                                         provider_count, error, sizeof(error));
+    }
     finish_audio_for_run();
     unload_providers(loaded, provider_count);
     free(bindings);
@@ -1144,7 +1221,8 @@ static int project_command(const char *project_path) {
 }
 
 static int package_command(const char *kind_text, const char *project_path,
-                           const char *package_name, int include_unbytecoded) {
+                           const char *package_name, unsigned build_target,
+                           int include_unbytecoded) {
     char error[512] = {0};
     unsigned char hash[ZSHARP_SHA256_SIZE];
     char hash_hex[ZSHARP_SHA256_SIZE * 2 + 1];
@@ -1157,15 +1235,32 @@ static int package_command(const char *kind_text, const char *project_path,
         kind = ZSHARP_PACKAGE_GAME;
     else if (strcmp(kind_text, "pack") == 0)
         kind = ZSHARP_PACKAGE_PACK;
+    else if (strcmp(kind_text, "mod") == 0)
+        kind = ZSHARP_PACKAGE_MOD;
+    else if (strcmp(kind_text, "dlc") == 0)
+        kind = ZSHARP_PACKAGE_DLC;
     else {
-        fputs("package error: package type must be 'app', 'game' or 'pack'\n", stderr);
+        fputs("package error: package type must be app, game, pack, mod, or dlc\n", stderr);
+        return 2;
+    }
+    if ((kind == ZSHARP_PACKAGE_MOD || kind == ZSHARP_PACKAGE_DLC) &&
+        (include_unbytecoded || build_target)) {
+        fputs("package error: --unbytecode and --target apply to app or game packages\n", stderr);
         return 2;
     }
     if (kind == ZSHARP_PACKAGE_PACK && include_unbytecoded) {
         fputs("package error: pack is always source-only; --unbytecode is not allowed\n", stderr);
         return 2;
     }
-    if (!zsharp_package_create_named(project_path, kind, package_name,
+    if (kind == ZSHARP_PACKAGE_PACK && build_target != 0) {
+        fputs("package error: --target is only available for apps and games\n", stderr);
+        return 2;
+    }
+    if (build_target == ZSHARP_BUILD_UNIVERSAL && kind != ZSHARP_PACKAGE_GAME) {
+        fputs("package error: --target universal requires a game package\n", stderr);
+        return 2;
+    }
+    if (!zsharp_package_create_named(project_path, kind, package_name, build_target,
                                      &output_path, error, sizeof(error))) {
         fprintf(stderr, "package error: %s\n", error);
         return 1;
@@ -1181,7 +1276,7 @@ static int package_command(const char *kind_text, const char *project_path,
            output_path, hash_hex);
     if (include_unbytecoded) {
         if (!zsharp_package_create_unbytecoded_named(
-                project_path, kind, package_name, &source_output_path,
+                project_path, kind, package_name, build_target, &source_output_path,
                 error, sizeof(error))) {
             fprintf(stderr, "package error: bytecoded package was created, "
                             "but its unbytecoded companion failed: %s\n",
@@ -1393,6 +1488,7 @@ static int open_package_command(const char *package_path, int argc,
     int result;
     time_t play_started;
     command_failure[0] = '\0';
+    if (is_game_addon_file(package_path)) return report_game_addon_launch();
     if (!zsharp_package_read_info(package_path, &preview, error,
                                   sizeof(error))) {
         fprintf(stderr, "package error: %s\n", error);
@@ -1404,6 +1500,10 @@ static int open_package_command(const char *package_path, int argc,
         zsharp_package_info_free(&preview);
         fputs("package error: .zpackage dependencies cannot be launched as applications\n", stderr);
         return 1;
+    }
+    if (package_kind != ZSHARP_PACKAGE_APP && package_kind != ZSHARP_PACKAGE_GAME) {
+        zsharp_package_info_free(&preview);
+        return report_game_addon_launch();
     }
     app_name = zsharp_copy_text(preview.project_name,
                                 strlen(preview.project_name));
@@ -1457,7 +1557,11 @@ static int open_package_command(const char *package_path, int argc,
         return 1;
     }
     if (package_kind == ZSHARP_PACKAGE_GAME) {
-        startup = find_game_startup_path(root, error, sizeof(error));
+        startup_bytecode = join_project_path(root, ZSHARP_PACKAGE_STARTUP_BYTECODE);
+        if (startup_bytecode != NULL && !info.source_package)
+            startup = zsharp_package_startup_source(root, startup_bytecode);
+        if (startup == NULL)
+            startup = find_game_startup_path(root, error, sizeof(error));
     } else if (settings.native_target_count > 0) {
         const ZSharpNativeTarget *target = zsharp_settings_native_target(
             &settings, runtime_platform_id());
@@ -1472,7 +1576,7 @@ static int open_package_command(const char *package_path, int argc,
     } else {
         startup = join_project_path(root, settings.window_startup);
     }
-    if (!native_startup)
+    if (!native_startup && startup_bytecode == NULL)
         startup_bytecode = join_project_path(
             root, ZSHARP_PACKAGE_STARTUP_BYTECODE);
     printf("opening %s '%s' (%s %u.%u.%u.%u)\n",
@@ -1500,7 +1604,7 @@ static int open_package_command(const char *package_path, int argc,
             fprintf(stderr, "Hub warning: %s\n", registry_error);
     }
     if (getenv("ZSHARP_SKIP_DESKTOP_INTEGRATION") == NULL) {
-        char *legacy_icon = !native_startup && settings.icon == NULL
+        char *legacy_icon = !native_startup && package_kind != ZSHARP_PACKAGE_GAME && settings.icon == NULL
             ? startup_window_icon(startup) : NULL;
         register_application_icon(&settings, root, package_path,
                                     ZDESKTOP_APP_PACKAGE, NULL, legacy_icon);
@@ -1539,7 +1643,7 @@ static int open_package_command(const char *package_path, int argc,
     if (native_startup) {
         puts("running native startup");
         result = run_native_startup(startup, argc, argv, first_option);
-    } else if (file_exists(startup_bytecode)) {
+    } else if (!info.source_package && file_exists(startup_bytecode)) {
         puts("running bytecoded startup");
         result = run_bytecode_command(startup_bytecode, argc, argv,
                                       first_option,
@@ -1547,7 +1651,7 @@ static int open_package_command(const char *package_path, int argc,
     } else {
         puts("running unbytecoded source startup");
         result = run_source_command(startup, argc, argv, first_option,
-                                    package_kind == ZSHARP_PACKAGE_GAME);
+                                    package_kind == ZSHARP_PACKAGE_GAME, 0);
     }
     package_launch_depth--;
     finish_audio_for_run();
@@ -1630,6 +1734,11 @@ static int uninstall_package_command(const char *package_path) {
         fprintf(stderr, "uninstall error: %s\n", error);
         return 1;
     }
+    if (info.kind == ZSHARP_PACKAGE_MOD || info.kind == ZSHARP_PACKAGE_DLC) {
+        zsharp_package_info_free(&info);
+        fputs("uninstall error: use 'zsharp addon remove <game-pid> <mod|dlc> <addon-pid>'\n", stderr);
+        return 2;
+    }
     printf("Permanently uninstall %s '%s' (%s %u.%u.%u.%u)?\n",
            info.kind == ZSHARP_PACKAGE_GAME ? "game" : "app",
            info.project_name, info.project_id, info.version[0], info.version[1],
@@ -1665,6 +1774,16 @@ static int uninstall_package_command(const char *package_path) {
     return 0;
 }
 
+static int headless_run_option(int argc, char **argv) {
+    if (argc < 4 || strcmp(argv[1], "run") != 0) return 0;
+    for (int index = 3; index < argc; index++) {
+        if (strcmp(argv[index], "--") == 0) break;
+        if (strcmp(argv[index], "--headless") == 0) return index;
+        if (strcmp(argv[index], "--provider") == 0) index++;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -1692,6 +1811,18 @@ int main(int argc, char **argv) {
         }
     }
 #endif
+    int headless_option = headless_run_option(argc, argv);
+    if (headless_option != 0) {
+        if (!has_source_extension(argv[2])) {
+            fputs("error: use 'zsharp run <file.zsharp> --headless' with a source script\n",
+                  stderr);
+            return 2;
+        }
+        /* Treat the remaining arguments exactly as regular run options. */
+        memmove(&argv[headless_option], &argv[headless_option + 1],
+                (size_t)(argc - headless_option) * sizeof(*argv));
+        return run_source_command(argv[2], argc - 1, argv, 3, 0, 1);
+    }
     if (!(argc > 1 && (strcmp(argv[1], "associate") == 0 ||
                        strcmp(argv[1], "update") == 0 ||
                        strcmp(argv[1], "call") == 0 ||
@@ -1710,16 +1841,20 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (strcmp(argv[1], "--version") == 0) {
+#ifdef ZSHARP_BETA_RELEASE_VERSION
+        puts("Z# " ZSHARP_BETA_RELEASE_VERSION);
+#else
         printf("Z# %d.%d.%d.%d\n", ZSHARP_VERSION_MAJOR,
                ZSHARP_VERSION_MINOR, ZSHARP_VERSION_PATCH,
                ZSHARP_VERSION_REVISION);
+#endif
         return 0;
     }
     if (strcmp(argv[1], "game-info") == 0) {
         printf("Z# game runtime: %s\n",
                zsharp_game_runtime_available() ? "available" : "unavailable");
         printf("Renderer: %s\n", zsharp_game_runtime_backend());
-        printf("Dependency: zsharpgame:1.0.0.1\n");
+        printf("Dependency: zsharpgame:" ZSHARP_GAME_DEPENDENCY_VERSION "\n");
         return zsharp_game_runtime_available() ? 0 : 1;
     }
     if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
@@ -1802,6 +1937,7 @@ int main(int argc, char **argv) {
         puts("Z# now opens .zapp and .zgame files for this user.");
         return 0;
     }
+    if (is_game_addon_file(argv[1])) return report_game_addon_launch();
     if (is_package_file(argv[1])) {
         return open_package_command(argv[1], argc, argv, 2);
     }
@@ -1822,19 +1958,60 @@ int main(int argc, char **argv) {
         }
         return compile_command(argv[2], argv[4]);
     }
-    if (strcmp(argv[1], "package") == 0) {
-        int include_unbytecoded = argc == 6 &&
-                                 strcmp(argv[5], "--unbytecode") == 0;
-        if ((argc != 5 && argc != 6) || (argc == 6 && !include_unbytecoded)) {
-            fputs("error: use 'zsharp package <app|game> <project> <filename> [--unbytecode]'\n",
+    if (strcmp(argv[1], "compileccpp") == 0) {
+        char error[1024] = {0};
+        unsigned target = 0;
+        if (argc == 6 && strcmp(argv[4], "--target") == 0 &&
+            strcmp(argv[5], "SXR") == 0) {
+            target = ZSHARP_BUILD_SXR;
+        } else if (argc != 4) {
+            fputs("error: use 'zsharp compileccpp <project> \"<source-list>\" [--target SXR]\n'\n",
                   stderr);
             return 2;
         }
-        return package_command(argv[2], argv[3], argv[4],
+        if (!zsharp_compile_ccpp(argv[2], argv[3], target, error, sizeof(error))) {
+            fprintf(stderr, "compileccpp error: %s\n", error);
+            return 1;
+        }
+        return 0;
+    }
+    if (strcmp(argv[1], "addon") == 0)
+        return zsharp_addon_command(argc - 2, argv + 2);
+    if (strcmp(argv[1], "package") == 0) {
+        int include_unbytecoded = 0;
+        unsigned build_target = 0;
+        if (argc < 5) {
+            fputs("error: use 'zsharp package <app|game|pack|mod|dlc> <project> <filename>'\n", stderr);
+            return 2;
+        }
+        for (int index = 5; index < argc; index++) {
+            if (!include_unbytecoded && strcmp(argv[index], "--unbytecode") == 0) {
+                include_unbytecoded = 1;
+            } else if (build_target == 0 && strcmp(argv[index], "--target") == 0) {
+                if (index + 1 == argc) {
+                    fputs("package error: --target requires SXR, Android or universal\n", stderr);
+                    return 2;
+                }
+                const char *target_name = argv[++index];
+                if (strcmp(target_name, "SXR") == 0) build_target = ZSHARP_BUILD_SXR;
+                else if (strcmp(target_name, "Android") == 0) build_target = ZSHARP_BUILD_ANDROID;
+                else if (strcmp(target_name, "universal") == 0) build_target = ZSHARP_BUILD_UNIVERSAL;
+                else {
+                    fprintf(stderr, "package error: unsupported target '%s' (supported targets: SXR, Android, universal)\n",
+                            target_name);
+                    return 2;
+                }
+            } else {
+                fprintf(stderr, "package error: invalid or repeated package option '%s'\n", argv[index]);
+                return 2;
+            }
+        }
+        return package_command(argv[2], argv[3], argv[4], build_target,
                                include_unbytecoded);
     }
     if (strcmp(argv[1], "open") == 0 ||
         strcmp(argv[1], "open-desktop") == 0) {
+        if (argc >= 3 && is_game_addon_file(argv[2])) return report_game_addon_launch();
         if (argc < 3 || !is_package_file(argv[2])) {
             fputs("error: use 'zsharp open <file.zapp|file.zgame>'\n", stderr);
             return 2;
@@ -1842,6 +2019,10 @@ int main(int argc, char **argv) {
         return open_package_command(argv[2], argc, argv, 3);
     }
     if (strcmp(argv[1], "uninstall") == 0) {
+        if (argc == 3 && is_game_addon_file(argv[2])) {
+            fputs("uninstall error: use 'zsharp addon remove <game-pid> <mod|dlc> <addon-pid>'\n", stderr);
+            return 2;
+        }
         if (argc != 3 || !is_package_file(argv[2])) {
             fputs("error: use 'zsharp uninstall <file.zapp|file.zgame>'\n",
                   stderr);
@@ -1871,6 +2052,7 @@ int main(int argc, char **argv) {
                   stderr);
             return 2;
         }
+        if (is_game_addon_file(argv[2])) return report_game_addon_launch();
         if (is_package_file(argv[2]))
             return open_package_command(argv[2], argc, argv, 3);
         if (is_settings_file(argv[2])) {
@@ -1880,7 +2062,7 @@ int main(int argc, char **argv) {
                   stderr);
             return 2;
         }
-        return run_source_command(argv[2], argc, argv, 3, 0);
+        return run_source_command(argv[2], argc, argv, 3, 0, 0);
     }
     if (strcmp(argv[1], "run-bytecode") == 0) {
         if (argc < 3) {

@@ -8,6 +8,7 @@
 #include <d3d11.h>
 #include "xr_d3d11.h"
 #include "xr_scene_d3d11.h"
+#include "xr_mirror_d3d11.h"
 #include <dxgi.h>
 #include <d3dcompiler.h>
 #include <openxr/openxr.h>
@@ -36,6 +37,15 @@ struct Eye {
     std::vector<ComPtr<ID3D11RenderTargetView>> targets;
     ComPtr<ID3D11DepthStencilView> depth;
 };
+struct DesktopMirror {
+    HWND window = nullptr;
+    UINT width = 0, height = 0;
+    ComPtr<IDXGISwapChain1> swapchain;
+    ComPtr<ID3D11Texture2D> image;
+    ComPtr<ID3D11ShaderResourceView> view;
+    ComPtr<ID3D11RenderTargetView> target;
+    std::unique_ptr<XRMirrorBlit> blit;
+};
 struct ZSharpGameXR {
     XrInstance instance=XR_NULL_HANDLE;XrSystemId system=XR_NULL_SYSTEM_ID;
     XrSession session=XR_NULL_HANDLE;XrSpace space=XR_NULL_HANDLE,head=XR_NULL_HANDLE,hand[2]{},aim_space[2]{};
@@ -47,6 +57,8 @@ struct ZSharpGameXR {
     bool running=false,begun=false,focused=false,views_valid=false;
     ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> context;
     std::unique_ptr<XRSceneGraphics> graphics;
+    DesktopMirror mirror;
+    bool mirror_supported = false;
     std::vector<ZSharpGameWorldTriangle> world;
     unsigned vibration_seen[2]{};
     size_t hovered_button[2]{};
@@ -119,7 +131,15 @@ static void setup_graphics(ZSharpGameXR *x){
         Eye &e=x->eyes[i];e.width=config[i].recommendedImageRectWidth;e.height=config[i].recommendedImageRectHeight;
         XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};sc.usageFlags=XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
         sc.format=format;e.format=(DXGI_FORMAT)format;sc.sampleCount=1;sc.width=e.width;sc.height=e.height;sc.faceCount=sc.arraySize=sc.mipCount=1;
-        check(xrCreateSwapchain(x->session,&sc,&e.swap),"xrCreateSwapchain");
+        if (i == 0) {
+            sc.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+            XrResult result = xrCreateSwapchain(x->session, &sc, &e.swap);
+            x->mirror_supported = XR_SUCCEEDED(result);
+            if (!x->mirror_supported) {
+                sc.usageFlags &= ~XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+                check(xrCreateSwapchain(x->session, &sc, &e.swap), "xrCreateSwapchain");
+            }
+        } else check(xrCreateSwapchain(x->session,&sc,&e.swap),"xrCreateSwapchain");
         check(xrEnumerateSwapchainImages(e.swap,0,&count,nullptr),"swapchain image count");e.images.resize(count,{XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
         check(xrEnumerateSwapchainImages(e.swap,count,&count,(XrSwapchainImageBaseHeader*)e.images.data()),"swapchain images");
         e.targets.resize(count);
@@ -132,6 +152,78 @@ static void setup_graphics(ZSharpGameXR *x){
     }
     x->graphics=std::make_unique<XRSceneGraphics>(x->device.Get(),x->context.Get());
 }
+extern "C" void zsharp_game_xr_attach_mirror(ZSharpGameXR *x, SDL_Window *window) {
+    try {
+        if (!x->mirror_supported) throw std::runtime_error("the OpenXR runtime does not expose eye-image copies");
+        DesktopMirror &mirror = x->mirror;
+        mirror.window = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+            SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+        if (!mirror.window) throw std::runtime_error("could not access the game window");
+
+        ComPtr<IDXGIDevice> dxgi_device;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        hr(x->device.As(&dxgi_device), "mirror DXGI device");
+        hr(dxgi_device->GetAdapter(&adapter), "mirror adapter");
+        hr(adapter->GetParent(IID_PPV_ARGS(&factory)), "mirror DXGI factory");
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = 2;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        hr(factory->CreateSwapChainForHwnd(x->device.Get(), mirror.window, &desc,
+                                          nullptr, nullptr, &mirror.swapchain), "mirror swapchain");
+        factory->MakeWindowAssociation(mirror.window, DXGI_MWA_NO_ALT_ENTER);
+
+        D3D11_TEXTURE2D_DESC image{};
+        image.Width = x->eyes[0].width;
+        image.Height = x->eyes[0].height;
+        image.MipLevels = image.ArraySize = image.SampleDesc.Count = 1;
+        // Sample the same stored RGB values whether OpenXR's view was sRGB or UNORM.
+        image.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        image.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        hr(x->device->CreateTexture2D(&image, nullptr, &mirror.image), "mirror eye copy");
+        hr(x->device->CreateShaderResourceView(mirror.image.Get(), nullptr, &mirror.view), "mirror eye view");
+        mirror.blit = std::make_unique<XRMirrorBlit>(x->device.Get());
+    } catch (const std::exception &error) {
+        fprintf(stderr, "PCVR mirror unavailable: %s\n", error.what());
+        x->mirror = {};
+    }
+}
+
+static bool mirror_window_size(const DesktopMirror &mirror, UINT &width, UINT &height) {
+    RECT area{};
+    if (!mirror.blit || IsIconic(mirror.window) || !GetClientRect(mirror.window, &area) ||
+        area.right <= area.left || area.bottom <= area.top) return false;
+    width = (UINT)(area.right - area.left);
+    height = (UINT)(area.bottom - area.top);
+    return true;
+}
+
+static void present_mirror(ZSharpGameXR *x, UINT width, UINT height) {
+    DesktopMirror &mirror = x->mirror;
+    try {
+        if (mirror.width != width || mirror.height != height) {
+            mirror.target.Reset();
+            hr(mirror.swapchain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0), "resize PCVR mirror");
+            ComPtr<ID3D11Texture2D> backbuffer;
+            hr(mirror.swapchain->GetBuffer(0, IID_PPV_ARGS(&backbuffer)), "mirror backbuffer");
+            hr(x->device->CreateRenderTargetView(backbuffer.Get(), nullptr, &mirror.target), "mirror render target");
+            mirror.width = width;
+            mirror.height = height;
+        }
+        mirror.blit->draw(x->context.Get(), mirror.target.Get(), mirror.view.Get(),
+                         zsharp_xr_mirror_viewport(width, height, x->eyes[0].width, x->eyes[0].height));
+        HRESULT result = mirror.swapchain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        if (result != DXGI_ERROR_WAS_STILL_DRAWING) hr(result, "present PCVR mirror");
+    } catch (const std::exception &error) {
+        fprintf(stderr, "PCVR mirror stopped: %s\n", error.what());
+        mirror = {};
+    }
+}
+
 extern "C" ZSharpGameXR *zsharp_game_xr_create(char *error,size_t cap){
     ZSharpGameXR *x=new ZSharpGameXR;
     try{
@@ -199,6 +291,10 @@ extern "C" int zsharp_game_xr_begin(ZSharpGameXR *x,ZSharpXRState *s,char *error
         check(xrSyncActions(x->session,&sync),"xrSyncActions");
         for(int h=0;h<2;h++){
             auto &out=s->hands[h];location={XR_TYPE_SPACE_LOCATION};check(xrLocateSpace(x->hand[h],x->space,x->frame.predictedDisplayTime,&location),"controller grip tracking");pose_out(location,out.pose);
+            XrActionStateGetInfo grip_get{XR_TYPE_ACTION_STATE_GET_INFO};grip_get.action=x->pose;grip_get.subactionPath=x->hands[h];
+            XrActionStatePose grip_state{XR_TYPE_ACTION_STATE_POSE};
+            check(xrGetActionStatePose(x->session,&grip_get,&grip_state),"controller grip action");
+            out.pose.tracked=out.pose.tracked&&grip_state.isActive&&x->focused;
             location={XR_TYPE_SPACE_LOCATION};
             check(xrLocateSpace(x->aim_space[h],x->space,x->frame.predictedDisplayTime,&location),"controller aim tracking");
             ZSharpXRPose aim{};pose_out(location,aim);
@@ -254,6 +350,8 @@ extern "C" int zsharp_game_xr_draw(ZSharpGameXR *x,ZSharpGameVulkan *shared,cons
     try{
         XrCompositionLayerProjectionView projections[2]{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
         bool render=x->frame.shouldRender&&x->views_valid;
+        UINT mirror_width = 0, mirror_height = 0;
+        bool mirror = render && mirror_window_size(x->mirror, mirror_width, mirror_height);
         WorldCollector collector{&x->world,{scene_view(x->views[0],*state),scene_view(x->views[1],*state)}};
         if(render) {
             auto lit_frame=*frame;XrVector3f head{state->head.position[0],state->head.position[1],state->head.position[2]};
@@ -290,7 +388,10 @@ extern "C" int zsharp_game_xr_draw(ZSharpGameXR *x,ZSharpGameVulkan *shared,cons
             ID3D11RenderTargetView *targets[]={target};x->context->OMSetRenderTargets(1,targets,e.depth.Get());
             D3D11_VIEWPORT viewport{0,0,(float)e.width,(float)e.height,0,1};x->context->RSSetViewports(1,&viewport);
             x->graphics->draw(x->world,collector.views[i]);
-            x->context->OMSetRenderTargets(0,nullptr,nullptr);x->context->Flush();
+            x->context->OMSetRenderTargets(0,nullptr,nullptr);
+            if (i == 0 && mirror)
+                x->context->CopyResource(x->mirror.image.Get(), e.images[image].texture);
+            x->context->Flush();
             XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};check(xrReleaseSwapchainImage(e.swap,&release),"xrReleaseSwapchainImage");
             acquired=XR_NULL_HANDLE;
             projections[i].pose=x->views[i].pose;projections[i].fov=x->views[i].fov;projections[i].subImage.swapchain=e.swap;projections[i].subImage.imageRect.extent={(int32_t)e.width,(int32_t)e.height};
@@ -298,7 +399,10 @@ extern "C" int zsharp_game_xr_draw(ZSharpGameXR *x,ZSharpGameVulkan *shared,cons
         XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};layer.space=x->space;layer.viewCount=2;layer.views=projections;
         const XrCompositionLayerBaseHeader *layers[]={reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer)};
         XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=x->frame.predictedDisplayTime;end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;end.layerCount=render?1u:0u;end.layers=render?layers:nullptr;
-        check(xrEndFrame(x->session,&end),"xrEndFrame");x->begun=false;return 1;
+        check(xrEndFrame(x->session,&end),"xrEndFrame");
+        x->begun=false;
+        if (mirror) present_mirror(x, mirror_width, mirror_height);
+        return 1;
     }catch(const std::exception &e){
         if(acquired){XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};xrReleaseSwapchainImage(acquired,&release);}
         if(x->begun){XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};end.displayTime=x->frame.predictedDisplayTime;end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;xrEndFrame(x->session,&end);x->begun=false;}

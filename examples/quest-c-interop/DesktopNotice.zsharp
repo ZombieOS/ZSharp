@@ -1,0 +1,7 @@
+zsharp = type.script
+
+noticed room DesktopNotice[] (
+    noticed brain Start[] (
+        Print("Desktop-only startup is active"):
+    )
+)

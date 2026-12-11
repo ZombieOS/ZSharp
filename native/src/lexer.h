@@ -50,6 +50,7 @@ typedef struct ZSharpLexer {
 
 void zsharp_lexer_init(ZSharpLexer *lexer, const char *source);
 ZSharpToken zsharp_lexer_next(ZSharpLexer *lexer);
+int zsharp_token_is_unterminated_comment(const ZSharpToken *token);
 int zsharp_token_equals(const ZSharpToken *token, const char *text);
 
 #endif

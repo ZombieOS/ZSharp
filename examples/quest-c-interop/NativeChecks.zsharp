@@ -1,0 +1,19 @@
+zsharp = type.script
+
+noticed room NativeChecks[] (
+    import c:quest_c_interop_test.C.Probe():
+    import cpp:quest_c_interop_test.Cpp.Math():
+
+    noticed brain Start[] (
+        number direct = Function.call(c:C.Probe:twice [12]):
+        number custom = QuestDouble(21):
+        number triple = Function.call(cpp:Cpp.Math:triple [7]):
+        if[direct == 24 and custom == 42 and triple == 21] (
+            Result.color.set: #55E7A0:
+            Print("PASS: C, C++, and C-backed custom syntax"):
+        ) else (
+            Result.color.set: #F06D72:
+            Print("FAIL: unexpected results from the native modules"):
+        )
+    )
+)

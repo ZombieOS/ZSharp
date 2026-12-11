@@ -1,0 +1,50 @@
+zsharp = type.script
+
+noticed room Main[] (
+    import ZSharp.Crypto():
+    import ZSharp.JSON():
+    import ZSharp.SQL():
+
+    noticed brain Start[] (
+        text Digest = Crypto.sha256("hello"):
+        status DigestMatches = Crypto.equal(Digest, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"):
+        Print("digest matches " + DigestMatches):
+
+        text PasswordHash = Crypto.passwordHash("example password"):
+        status PasswordMatches = Crypto.passwordVerify("example password", PasswordHash):
+        Print("password matches " + PasswordMatches):
+
+        text Database = SQL.open(":memory:"):
+        SQL.execute(Database, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"):
+        status Started = SQL.begin(Database):
+        if[Started == alive] (
+            text Insert = SQL.prepare(Database, "INSERT INTO items VALUES (:id, :label)"):
+            status IdBound = SQL.bind(Insert, ":id", 9223372036854775807):
+            status LabelBound = SQL.bind(Insert, ":label", "first item"):
+            if[IdBound == alive and LabelBound == alive] (
+                JSON Result = JSON.parse(SQL.run(Insert)):
+                if[Result.ok == alive] (
+                    status Committed = SQL.commit(Database):
+                    if[Committed == dead] (
+                        Print(SQL.error()):
+                        SQL.rollback(Database):
+                    ) else (
+                        Print(Result.changes):
+                    )
+                ) else (
+                    Print(JSON.stringify(Result.error)):
+                    SQL.rollback(Database):
+                )
+            ) else (
+                Print(SQL.error()):
+                SQL.rollback(Database):
+            )
+            SQL.finalize(Insert):
+        )
+        JSON Items = JSON.parse(SQL.execute(Database, "SELECT id, label FROM items")):
+        if[Items.ok == alive and Items.rows.Length > 0] (
+            Print("item " + Items.rows[0][0] + " " + Items.rows[0][1]):
+        )
+        SQL.close(Database):
+    )
+)

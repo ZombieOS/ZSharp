@@ -1,0 +1,62 @@
+zsharp = type.scene
+
+noticed scene Relay[] (
+ scene Relay (
+  title: "Multiplayer Relay":
+  background: #151F30:
+  gravityY: 0:
+  cameraX: 0:
+  cameraY: 1.45:
+  cameraZ: 2.3:
+  cameraFov: 55:
+ )
+ objects[JSON] (
+  [
+   {"id":"Cube","name":"Floor","location":{"x":0,"y":-0.18,"z":-1.5},"width":5,"height":0.25,"length":7,"color":"#23364A"},
+   {"id":"Cube","name":"Plinth","location":{"x":0,"y":0.35,"z":-1.92},"width":0.54,"height":0.75,"length":0.54,"color":"#324E61"},
+   {"id":"Cube","name":"Beacon","location":{"x":0,"y":0.9,"z":-1.92},"width":0.43,"height":0.43,"length":0.43,"color":"#58ABFF"},
+   {"id":"light","name":"Key","location":{"x":0,"y":3,"z":0},"attributes":{"light_type":"point","intensity":105,"range":12,"castShadows":false}},
+   {"id":"light","name":"Fill","location":{"x":0,"y":0,"z":0},"rotations":{"x":-35,"y":45,"z":0},"attributes":{"light_type":"directional","intensity":40,"castShadows":false}},
+   {"id":"Status","name":"ScreenStatus","location":{"x":0,"y":277,"z":0}},
+   {"id":"Status","name":"VrStatus","location":{"x":0,"y":2.28,"z":-1.72}},
+   {"id":"Endpoint","name":"ScreenEndpoint","location":{"x":0,"y":217,"z":0}},
+   {"id":"Endpoint","name":"VrEndpoint","location":{"x":0,"y":2.08,"z":-1.72}},
+   {"id":"Host","name":"ScreenHost","location":{"x":-234,"y":151,"z":0}},
+   {"id":"Host","name":"VrHost","location":{"x":-0.8,"y":1.83,"z":-1.72}},
+   {"id":"Join","name":"ScreenJoin","location":{"x":-78,"y":151,"z":0}},
+   {"id":"Join","name":"VrJoin","location":{"x":-0.2667,"y":1.83,"z":-1.72}},
+   {"id":"Flip","name":"ScreenFlip","location":{"x":78,"y":151,"z":0}},
+   {"id":"Flip","name":"VrFlip","location":{"x":0.2667,"y":1.83,"z":-1.72}},
+   {"id":"Leave","name":"ScreenLeave","location":{"x":234,"y":151,"z":0}},
+   {"id":"Leave","name":"VrLeave","location":{"x":0.8,"y":1.83,"z":-1.72}},
+   {"id":"One","name":"ScreenOne","location":{"x":-234,"y":76,"z":0}},
+   {"id":"One","name":"VrOne","location":{"x":-0.8,"y":1.55,"z":-1.72}},
+   {"id":"Two","name":"ScreenTwo","location":{"x":-78,"y":76,"z":0}},
+   {"id":"Two","name":"VrTwo","location":{"x":-0.2667,"y":1.55,"z":-1.72}},
+   {"id":"Three","name":"ScreenThree","location":{"x":78,"y":76,"z":0}},
+   {"id":"Three","name":"VrThree","location":{"x":0.2667,"y":1.55,"z":-1.72}},
+   {"id":"Four","name":"ScreenFour","location":{"x":234,"y":76,"z":0}},
+   {"id":"Four","name":"VrFour","location":{"x":0.8,"y":1.55,"z":-1.72}},
+   {"id":"Five","name":"ScreenFive","location":{"x":-234,"y":8,"z":0}},
+   {"id":"Five","name":"VrFive","location":{"x":-0.8,"y":1.28,"z":-1.72}},
+   {"id":"Six","name":"ScreenSix","location":{"x":-78,"y":8,"z":0}},
+   {"id":"Six","name":"VrSix","location":{"x":-0.2667,"y":1.28,"z":-1.72}},
+   {"id":"Seven","name":"ScreenSeven","location":{"x":78,"y":8,"z":0}},
+   {"id":"Seven","name":"VrSeven","location":{"x":0.2667,"y":1.28,"z":-1.72}},
+   {"id":"Eight","name":"ScreenEight","location":{"x":234,"y":8,"z":0}},
+   {"id":"Eight","name":"VrEight","location":{"x":0.8,"y":1.28,"z":-1.72}},
+   {"id":"Nine","name":"ScreenNine","location":{"x":-234,"y":-60,"z":0}},
+   {"id":"Nine","name":"VrNine","location":{"x":-0.8,"y":1.01,"z":-1.72}},
+   {"id":"Dot","name":"ScreenDot","location":{"x":-78,"y":-60,"z":0}},
+   {"id":"Dot","name":"VrDot","location":{"x":-0.2667,"y":1.01,"z":-1.72}},
+   {"id":"Zero","name":"ScreenZero","location":{"x":78,"y":-60,"z":0}},
+   {"id":"Zero","name":"VrZero","location":{"x":0.2667,"y":1.01,"z":-1.72}},
+   {"id":"Clear","name":"ScreenClear","location":{"x":234,"y":-60,"z":0}},
+   {"id":"Clear","name":"VrClear","location":{"x":0.8,"y":1.01,"z":-1.72}},
+   {"id":"Mode","name":"ScreenMode","location":{"x":-157,"y":-130,"z":0}},
+   {"id":"Mode","name":"VrMode","location":{"x":-0.515,"y":0.74,"z":-1.72}},
+   {"id":"Edit","name":"ScreenEdit","location":{"x":157,"y":-130,"z":0}},
+   {"id":"Edit","name":"VrEdit","location":{"x":0.515,"y":0.74,"z":-1.72}}
+  ]
+ )
+)

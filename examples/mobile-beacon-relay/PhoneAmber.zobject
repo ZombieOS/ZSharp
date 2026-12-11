@@ -1,0 +1,13 @@
+zsharp = type.object
+noticed object PhoneAmber[] (
+ shape: button:
+ text: "AMBER":
+ width: 310:
+ height: 115:
+ fontSize: 31:
+ color: #884821:
+ hoverColor: #AA6532:
+ event(
+  left: "Rules:RelayGame:Amber":
+ )
+)

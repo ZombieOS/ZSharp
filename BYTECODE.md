@@ -1,5 +1,55 @@
 # Z# bytecode identity and integrity
 
+Format `0.34` adds `ZOP_MOD_FEED_GROUPED` (90). Its u32 operand counts the
+preceding literal instructions. These start with a numeric script count and
+text paths. Each group adds a text path, a numeric field count, and pairs of
+text field names and literal values. Readers retain support for positional
+feeds and earlier formats.
+
+Format `0.33` adds the `type.script:mod` script kind (5) and marks
+`room[Mod]` in bit 2 of the room flags. `ZOP_MOD_FEED` (88) stores the
+argument count. `ZOP_MOD_RUN` (89) consumes the add-on ID and source module
+path from the stack. Readers retain earlier format support.
+
+Format `0.32` adds `ZOP_DLC_INSTALLED` (86) and `ZOP_DLC_READ_TEXT` (87).
+Both have no encoded operands. The first consumes a text DLC ID and pushes a
+status. The second consumes a text DLC ID and a relative asset path in source
+order and pushes the asset's text. Readers retain earlier format support.
+
+Format `0.31` adds native API calls (opcode 79), JSON serialization (80),
+and exception regions (81–85). Native API calls store the operation name,
+expression-result flag, and argument count. An exception region stores
+the catch, finally, and end instruction offsets, with zero for an absent
+catch or finally. Catch stores the error binding name. JSON schemas use bit
+7 of the field type for optional fields. Readers retain support for earlier
+supported formats.
+
+Format `0.30` adds game object attachment attributes. Bit 1 of the
+serialized room flags (whose bit 0 indicates a horde room) marks an
+attribute declaration. For marked rooms, after the JSON schemas, the
+room stores a u32 attribute count followed by the declared field-name
+strings. `ZOP_LOAD_ATTR` (78) carries one field-name string and pushes the
+current placement's attribute value. Readers retain support for `0.29`
+and previously supported formats.
+
+Format `0.29` adds the game-only `ZOP_SCENE_WATCH` (76) and
+`ZOP_SCENE_WAIT` (77) instructions. Both have no operands and leave the value
+stack unchanged. Watch records the current scene generation in the function
+frame. Wait suspends the game task until the next scene change; the compiled
+`OnSceneChange` loop jumps back to Wait after each iteration. Readers retain
+support for `0.28` and previously supported formats.
+
+Format `0.28` adds the native `ZOP_MULTIPLAYER` instruction (75). Its payload
+is a u32 operation selector, a u32 argument count, and a u8 result flag.
+It consumes arguments in source order. The result flag is 1 for expressions
+that push the operation's result and 0 for standalone statements. Readers
+retain support for `0.27` and previously supported formats.
+
+Online relay operations use the existing payload. Selector 11 is `hostOnline`
+with three or four arguments, 12 is `joinOnline` with four arguments, and 13 is
+`inviteCode` with none. Runtimes without online relay support reject those
+selectors.
+
 Format `0.27` adds nested object and array types to JSON schema fields.
 An object field (type 5) carries a u32 field count followed by its recursively
 encoded fields. Text arrays (type 3) and number arrays (type 6) carry only the

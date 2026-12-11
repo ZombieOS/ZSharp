@@ -149,7 +149,7 @@ foreach ($target in $targets) {
     $arguments = @(
         "cc",
         "-target", $target.Triple,
-        "-std=gnu17",
+        "-std=gnu23",
         "-O2",
         "-s",
         "-Wall",
@@ -169,12 +169,12 @@ foreach ($target in $targets) {
             $resourceFile = (Join-Path $targetBuild "windows.res").Replace('\', '/')
             $outputFile = $installerPath.Replace('\', '/')
             $guiDefines = @("-DZSHARP_INSTALLER_GUI=1") + $installerDefines
-            & $zigPath cc -target $target.Triple -std=gnu17 -O2 `
+            & $zigPath cc -target $target.Triple -std=gnu23 -O2 `
                 -Wall -Wextra -Wpedantic "-I$includeRoot" `
                 "-I$installerIncludeRoot" @guiDefines `
                 -c $source -o $mainObject
             if ($LASTEXITCODE -ne 0) { throw "Could not compile $($target.Id) setup" }
-            & $zigPath cc -target $target.Triple -std=gnu17 -O2 `
+            & $zigPath cc -target $target.Triple -std=gnu23 -O2 `
                 "-I$includeRoot" -c $hashSource -o $hashObject
             if ($LASTEXITCODE -ne 0) { throw "Could not compile $($target.Id) hash" }
             & $zigPath rc $windowsResource $resourceFile

@@ -81,11 +81,14 @@ static void parser_fail(ModelParser *parser, const ZSharpToken *token,
 static void parser_advance(ModelParser *parser) {
     if (parser->failed) return;
     parser->current = zsharp_lexer_next(&parser->lexer);
-    if (parser->current.type == ZTOKEN_ERROR)
+    if (zsharp_token_is_unterminated_comment(&parser->current)) {
+        parser_fail(parser, &parser->current, "unterminated block comment");
+    } else if (parser->current.type == ZTOKEN_ERROR) {
         parser_fail(parser, &parser->current,
                     parser->current.start[0] == '"'
                         ? "unterminated text value"
                         : "unexpected character in game object");
+    }
 }
 
 static int parser_match_type(ModelParser *parser, ZSharpTokenType type) {
@@ -467,6 +470,39 @@ static int apply_scene_field(ModelParser *parser, ZSharpGameScene *scene,
     return 0;
 }
 
+static const char *const physics_body_names[] = {
+    [ZGAME_BODY_STATIC] = "static",
+    [ZGAME_BODY_DYNAMIC] = "dynamic",
+    [ZGAME_BODY_KINEMATIC] = "kinematic"
+};
+
+static const char *const physics_collider_names[] = {
+    [ZGAME_COLLIDER_NONE] = "none",
+    [ZGAME_COLLIDER_BOX] = "box",
+    [ZGAME_COLLIDER_CIRCLE] = "circle",
+    [ZGAME_COLLIDER_SPHERE] = "sphere",
+    [ZGAME_COLLIDER_CAPSULE] = "capsule",
+    [ZGAME_COLLIDER_MESH] = "mesh"
+};
+
+static int physics_enum(const char *value, const char *const *names, size_t count) {
+    for (size_t index = 0; index < count; index++)
+        if (names[index] != NULL && strcmp(value, names[index]) == 0)
+            return (int)index;
+    return -1;
+}
+
+static int is_3d_collider(ZSharpGameColliderType collider) {
+    return collider == ZGAME_COLLIDER_SPHERE ||
+           collider == ZGAME_COLLIDER_CAPSULE || collider == ZGAME_COLLIDER_MESH;
+}
+
+static int valid_mesh_collider(ZSharpGameColliderType collider,
+    ZSharpGameBodyType body, ZSharpGameShape shape) {
+    return collider != ZGAME_COLLIDER_MESH ||
+           (body == ZGAME_BODY_STATIC && shape == ZGAME_SHAPE_MESH);
+}
+
 static int apply_object_field(ModelParser *parser, ZSharpGameObject *object,
                               const char *field, const ModelValue *value) {
     float number;
@@ -510,42 +546,27 @@ static int apply_object_field(ModelParser *parser, ZSharpGameObject *object,
     }
     if (strcmp(field, "body") == 0) {
         if (value->type != MODEL_IDENTIFIER) goto needs_identifier;
-        if (strcmp(value->text, "static") == 0)
-            object->body = ZGAME_BODY_STATIC;
-        else if (strcmp(value->text, "dynamic") == 0)
-            object->body = ZGAME_BODY_DYNAMIC;
-        else if (strcmp(value->text, "kinematic") == 0)
-            object->body = ZGAME_BODY_KINEMATIC;
-        else {
+        int body = physics_enum(value->text, physics_body_names,
+            sizeof(physics_body_names) / sizeof(physics_body_names[0]));
+        if (body < 0) {
             parser_fail(parser, &parser->current,
                         "body must be static, dynamic, or kinematic");
             return 0;
         }
+        object->body = (ZSharpGameBodyType)body;
         return 1;
     }
     if (strcmp(field, "collider") == 0) {
         if (value->type != MODEL_IDENTIFIER) goto needs_identifier;
-        if (strcmp(value->text, "none") == 0)
-            object->collider = ZGAME_COLLIDER_NONE;
-        else if (strcmp(value->text, "box") == 0)
-            object->collider = ZGAME_COLLIDER_BOX;
-        else if (strcmp(value->text, "circle") == 0)
-            object->collider = ZGAME_COLLIDER_CIRCLE;
-        else if (strcmp(value->text, "sphere") == 0) {
-            object->collider = ZGAME_COLLIDER_SPHERE;
-            parser->model->is_3d = 1;
-        } else if (strcmp(value->text, "capsule") == 0) {
-            object->collider = ZGAME_COLLIDER_CAPSULE;
-            parser->model->is_3d = 1;
-        } else if (strcmp(value->text, "mesh") == 0) {
-            object->collider = ZGAME_COLLIDER_MESH;
-            parser->model->is_3d = 1;
-        }
-        else {
+        int collider = physics_enum(value->text, physics_collider_names,
+            sizeof(physics_collider_names) / sizeof(physics_collider_names[0]));
+        if (collider < 0) {
             parser_fail(parser, &parser->current,
                         "collider must be none, box, circle, sphere, capsule, or mesh");
             return 0;
         }
+        object->collider = (ZSharpGameColliderType)collider;
+        if (is_3d_collider(object->collider)) parser->model->is_3d = 1;
         return 1;
     }
 #define NUMBER_FIELD(name, member)                                             \
@@ -646,6 +667,12 @@ static int apply_object_field(ModelParser *parser, ZSharpGameObject *object,
 #define STATUS_FIELD(name, member)                                             \
     if (strcmp(field, name) == 0)                                              \
         return value_status(parser, value, &object->member)
+    if (strcmp(field, "followPlatformDown") == 0) {
+        int follow;
+        if (!value_status(parser, value, &follow)) return 0;
+        object->fall_from_descending_platform = !follow;
+        return 1;
+    }
     STATUS_FIELD("visible", visible);
     STATUS_FIELD("trigger", trigger);
     STATUS_FIELD("audioLoop", audio_loop);
@@ -761,6 +788,78 @@ static char *json_text(ModelParser *parser, const char *description) {
     return result;
 }
 
+static int json_hex4(const char **cursor, const char *end, unsigned *value);
+
+static char *placement_json_text(ModelParser *parser, const char *description) {
+    ZSharpToken token = parser->current;
+    if (token.type == ZTOKEN_STRING && token.start[0] != '"') {
+        parser_fail(parser, &token, "placement scripts requires double-quoted JSON text");
+        return NULL;
+    }
+    char *value = json_text(parser, description);
+    if (value == NULL) return NULL;
+    const char *read = value;
+    const char *end = value + strlen(value);
+    char *write = value;
+    while (read < end) {
+        unsigned code = (unsigned char)*read++;
+        if (code < 0x20) goto invalid;
+        if (code != '\\') {
+            *write++ = (char)code;
+            continue;
+        }
+        if (read == end) goto invalid;
+        switch (*read++) {
+            case '"': *write++ = '"'; break;
+            case '\\': *write++ = '\\'; break;
+            case '/': *write++ = '/'; break;
+            case 'b': *write++ = '\b'; break;
+            case 'f': *write++ = '\f'; break;
+            case 'n': *write++ = '\n'; break;
+            case 'r': *write++ = '\r'; break;
+            case 't': *write++ = '\t'; break;
+            case 'u': {
+                if (!json_hex4(&read, end, &code) || code == 0) goto invalid;
+                if (code >= 0xd800 && code <= 0xdbff) {
+                    unsigned low;
+                    if (end - read < 6 || read[0] != '\\' || read[1] != 'u')
+                        goto invalid;
+                    read += 2;
+                    if (!json_hex4(&read, end, &low) || low < 0xdc00 || low > 0xdfff)
+                        goto invalid;
+                    code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                } else if (code >= 0xdc00 && code <= 0xdfff) {
+                    goto invalid;
+                }
+                if (code < 0x80) {
+                    *write++ = (char)code;
+                    break;
+                }
+                if (code < 0x800) {
+                    *write++ = (char)(0xc0 | (code >> 6));
+                } else if (code < 0x10000) {
+                    *write++ = (char)(0xe0 | (code >> 12));
+                    *write++ = (char)(0x80 | ((code >> 6) & 63));
+                } else {
+                    *write++ = (char)(0xf0 | (code >> 18));
+                    *write++ = (char)(0x80 | ((code >> 12) & 63));
+                    *write++ = (char)(0x80 | ((code >> 6) & 63));
+                }
+                *write++ = (char)(0x80 | (code & 63));
+                break;
+            }
+            default: goto invalid;
+        }
+    }
+    *write = '\0';
+    return value;
+
+invalid:
+    free(value);
+    parser_fail(parser, &token, "invalid JSON string in placement script");
+    return NULL;
+}
+
 static int json_key(ModelParser *parser, const char *key) {
     char *actual = json_text(parser, "JSON field name");
     int matches = actual != NULL && strcmp(actual, key) == 0;
@@ -832,6 +931,7 @@ static ZSharpGameObject *place_object(ModelParser *parser,
     *object = *definition;
     object->name = object->display_name = object->source_file = NULL;
     object->instance_id = NULL;
+    object->script = NULL;
     object->scene = object->text = object->asset_path = object->audio_path = NULL;
     object->click_left = object->click_right = NULL;
     object->mesh_path = NULL;
@@ -1052,6 +1152,136 @@ static int parse_light_attributes(ModelParser *parser,
     return 1;
 }
 
+static int parse_placement_attrs(ModelParser *parser, ZSharpPlacementScript *attachment) {
+    if (!parser_expect_type(parser, ZTOKEN_LEFT_BRACE, "expected '{' before script attr")) return 0;
+    if (parser_match_type(parser, ZTOKEN_RIGHT_BRACE)) return 1;
+    do {
+        ZSharpToken key = parser->current;
+        char *name = placement_json_text(parser, "script attribute name");
+        if (name == NULL) return 0;
+        if (!zsharp_game_instance_identifier(name)) {
+            free(name);
+            parser_fail(parser, &key, "script attribute names must be identifiers");
+            return 0;
+        }
+        for (size_t index = 0; index < attachment->attr_count; index++) {
+            if (strcmp(attachment->attrs[index].name, name) == 0) {
+                free(name);
+                parser_fail(parser, &key, "duplicate script attribute");
+                return 0;
+            }
+        }
+        if (!parser_expect_type(parser, ZTOKEN_COLON, "expected ':' after script attribute name")) {
+            free(name);
+            return 0;
+        }
+        ZSharpPlacementAttr attr = {.name = name, .type = ZGAME_ATTR_TEXT};
+        if (parser_match_word(parser, "true")) attr.type = ZGAME_ATTR_ALIVE;
+        else if (parser_match_word(parser, "false")) attr.type = ZGAME_ATTR_DEAD;
+        else if (parser->current.type == ZTOKEN_STRING)
+            attr.value = placement_json_text(parser, "script attribute text value");
+        else parser_fail(parser, &parser->current,
+                         "script attribute values must be JSON strings, true, or false");
+        if (attr.type == ZGAME_ATTR_TEXT && attr.value == NULL) {
+            free(name);
+            return 0;
+        }
+        ZSharpPlacementAttr *attrs = realloc(attachment->attrs,
+            (attachment->attr_count + 1) * sizeof(*attrs));
+        if (attrs == NULL) {
+            free(name);
+            free(attr.value);
+            parser_fail(parser, &key, "out of memory");
+            return 0;
+        }
+        attachment->attrs = attrs;
+        attrs[attachment->attr_count++] = attr;
+    } while (parser_match_type(parser, ZTOKEN_COMMA));
+    return parser_expect_type(parser, ZTOKEN_RIGHT_BRACE, "expected '}' after script attr");
+}
+
+static int parse_placement_source(ModelParser *parser, ZSharpPlacementScript *attachment) {
+    ZSharpToken token = parser->current;
+    char *path = placement_json_text(parser, "placement script path");
+    if (path == NULL) return 0;
+    size_t length = strlen(path);
+    size_t extension = sizeof(ZSHARP_SOURCE_EXTENSION) - 1;
+    if (!safe_relative_asset(path) || strchr(path, ':') || length <= extension ||
+        strcmp(path + length - extension, ZSHARP_SOURCE_EXTENSION) != 0) {
+        free(path);
+        parser_fail(parser, &token, "placement script needs a project-relative .zsharp path");
+        return 0;
+    }
+    for (char *cursor = path; *cursor != '\0'; cursor++)
+        if (*cursor == '\\') *cursor = '/';
+    ZSharpPlacementSource *sources = realloc(attachment->sources,
+        (attachment->source_count + 1) * sizeof(*sources));
+    if (sources == NULL) {
+        free(path);
+        parser_fail(parser, &token, "out of memory");
+        return 0;
+    }
+    attachment->sources = sources;
+    sources[attachment->source_count++] = (ZSharpPlacementSource){.script = path};
+    return 1;
+}
+
+static int parse_placement_sources(ModelParser *parser, ZSharpPlacementScript *attachment) {
+    if (!parser_match_type(parser, ZTOKEN_LEFT_BRACKET))
+        return parse_placement_source(parser, attachment);
+    if (parser->current.type == ZTOKEN_RIGHT_BRACKET) {
+        parser_fail(parser, &parser->current, "placement script list must contain at least one path");
+        return 0;
+    }
+    do {
+        if (!parse_placement_source(parser, attachment)) return 0;
+    } while (parser_match_type(parser, ZTOKEN_COMMA));
+    return parser_expect_type(parser, ZTOKEN_RIGHT_BRACKET, "expected ']' after placement script paths");
+}
+
+static int parse_placement_script(ModelParser *parser, ZSharpGameObject *object) {
+    int saw_attr = 0;
+    if (object->script != NULL) {
+        parser_fail(parser, &parser->current, "duplicate scripts field on scene placement");
+        return 0;
+    }
+    if (!parser_expect_type(parser, ZTOKEN_LEFT_BRACE, "expected '{' before placement scripts")) return 0;
+    object->script = calloc(1, sizeof(*object->script));
+    if (object->script == NULL) {
+        parser_fail(parser, &parser->current, "out of memory");
+        return 0;
+    }
+    ZSharpPlacementScript *attachment = object->script;
+    do {
+        ZSharpToken key = parser->current;
+        char *field = placement_json_text(parser, "placement scripts field");
+        if (field == NULL) return 0;
+        int script_field = strcmp(field, "script") == 0;
+        int attr_field = strcmp(field, "attr") == 0;
+        free(field);
+        if (!script_field && !attr_field) {
+            parser_fail(parser, &key, "placement scripts supports only 'script' and 'attr'");
+            return 0;
+        }
+        if ((script_field && attachment->source_count != 0) || (attr_field && saw_attr)) {
+            parser_fail(parser, &key, "duplicate placement scripts field");
+            return 0;
+        }
+        if (!parser_expect_type(parser, ZTOKEN_COLON, "expected ':' after placement scripts field")) return 0;
+        if (script_field) {
+            if (!parse_placement_sources(parser, attachment)) return 0;
+        } else {
+            saw_attr = 1;
+            if (!parse_placement_attrs(parser, attachment)) return 0;
+        }
+    } while (parser_match_type(parser, ZTOKEN_COMMA));
+    if (attachment->source_count == 0) {
+        parser_fail(parser, &parser->current, "placement scripts requires a 'script' field");
+        return 0;
+    }
+    return parser_expect_type(parser, ZTOKEN_RIGHT_BRACE, "expected '}' after placement scripts");
+}
+
 static int parse_scene_object_override(ModelParser *parser,
                                        ZSharpGameObject *object) {
     char *field = json_text(parser, "scene object field name");
@@ -1096,6 +1326,8 @@ static int parse_scene_object_override(ModelParser *parser,
         ok = parse_surface_override(parser, object);
     } else if (strcmp(field, "attributes") == 0) {
         ok = parse_light_attributes(parser, object);
+    } else if (strcmp(field, "scripts") == 0) {
+        ok = parse_placement_script(parser, object);
     } else if (strcmp(field, "rotations") == 0) {
         ok = parser_expect_type(parser, ZTOKEN_LEFT_BRACE,
                                 "expected '{' before rotations") &&
@@ -1113,7 +1345,7 @@ static int parse_scene_object_override(ModelParser *parser,
                                 "expected '}' after rotations");
     } else {
         parser_fail(parser, &parser->current,
-                    "unknown scene object override (expected width, height, length, color, texture, surface, rotations, or light attributes)");
+                    "unknown scene object override (expected width, height, length, color, texture, surface, rotations, light attributes, or scripts)");
     }
     free(field);
     return ok;
@@ -1377,7 +1609,7 @@ static int parse_model_textures(ModelParser *parser, ZSharpGameObject *model) {
 
 /* Spring JSON is deliberately bounded independently of the general model
  * fields: model/bone names are at most 255 UTF-8 bytes after JSON unescaping. */
-static int spring_hex4(const char **cursor, const char *end, unsigned *value) {
+static int json_hex4(const char **cursor, const char *end, unsigned *value) {
     unsigned result = 0;
     size_t index;
     for (index = 0; index < 4; index++) {
@@ -1416,12 +1648,12 @@ static char *spring_json_text(ModelParser *parser) {
             code = (unsigned char)*cursor++;
             if (code == 'u') {
                 unicode_escape = 1;
-                if (!spring_hex4(&cursor, end, &code)) goto invalid;
+                if (!json_hex4(&cursor, end, &code)) goto invalid;
                 if (code >= 0xd800 && code <= 0xdbff) {
                     if (end - cursor < 6 || cursor[0] != '\\' ||
                         cursor[1] != 'u') goto invalid;
                     cursor += 2;
-                    if (!spring_hex4(&cursor, end, &low) ||
+                    if (!json_hex4(&cursor, end, &low) ||
                         low < 0xdc00 || low > 0xdfff) goto invalid;
                     code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
                 } else if (code >= 0xdc00 && code <= 0xdfff) goto invalid;
@@ -1754,6 +1986,10 @@ static int parse_model_declaration(ModelParser *parser, char *name) {
                 parser_fail(parser, &parser->current, "springBonesEnabled requires alive or dead");
             else model->spring_bones_enabled = strcmp(value.text, "alive") == 0;
             spring_blocks |= 4u;
+        } else if (strcmp(field, "xrAvatar") == 0) {
+            if (value_status(parser, &value, &model->xr_avatar) &&
+                model->xr_avatar && model->spring_config != NULL)
+                parser_fail(parser, &parser->current, "xrAvatar cannot use spring bones");
         } else if (strcmp(field, "parent") == 0) {
             if (value.type != MODEL_TEXT || !safe_relative_asset(value.text) ||
                 !replace_text(&model->mesh_path, value.text))
@@ -1771,6 +2007,8 @@ static int parse_model_declaration(ModelParser *parser, char *name) {
     if (model->mesh_path == NULL && !parser->failed)
         parser_fail(parser, &parser->current,
                     "model definitions require parent: \"Model.fbx\":");
+    if (model->xr_avatar && model->spring_config != NULL && !parser->failed)
+        parser_fail(parser, &parser->current, "xrAvatar cannot use spring bones");
     if (model->spring_config != NULL && model->spring_config->chain_count == 0 &&
         !parser->failed)
         parser_fail(parser, &parser->current, "springColliders require springBones chains");
@@ -2442,6 +2680,98 @@ static int project_asset_exists(const char *root, const char *relative) {
     return 1;
 }
 
+static int placement_path_matches(const char *source, const char *requested) {
+    while (*source != '\0' && *requested != '\0') {
+        if ((*source == '\\' ? '/' : *source) != *requested) return 0;
+        source++;
+        requested++;
+    }
+    return *source == *requested;
+}
+
+static int resolve_placement_source(const char *root, const ZSharpSourceList *sources,
+                                    ZSharpPlacementSource *attachment,
+                                    char *error, size_t error_size) {
+    const char *match = NULL;
+    const char *relative_match = NULL;
+    size_t root_length = strlen(root);
+    const char *requested = attachment->script;
+    int use_relative = strchr(requested, '/') != NULL;
+    if (strncmp(requested, "./", 2) == 0) requested += 2;
+    for (size_t index = 0; index < sources->count; index++) {
+        const char *source = sources->items[index];
+        const char *relative = source + root_length;
+        if (*relative == '/' || *relative == '\\') relative++;
+        const char *name = relative;
+        if (!use_relative)
+            for (const char *cursor = relative; *cursor != '\0'; cursor++)
+                if (*cursor == '/' || *cursor == '\\') name = cursor + 1;
+        if (!placement_path_matches(name, requested)) continue;
+        if (match != NULL) {
+            snprintf(error, error_size, "placement script '%s' is ambiguous; use its project-relative path",
+                     attachment->script);
+            return 0;
+        }
+        match = source;
+        relative_match = relative;
+    }
+    if (match == NULL) {
+        snprintf(error, error_size, "could not find placement script '%s' in this project",
+                 attachment->script);
+        return 0;
+    }
+    char *path = zsharp_copy_text(match, strlen(match));
+    attachment->relative_script = zsharp_copy_text(relative_match, strlen(relative_match));
+    if (path == NULL || attachment->relative_script == NULL) {
+        free(path);
+        model_error(error, error_size, "out of memory");
+        return 0;
+    }
+    for (char *cursor = attachment->relative_script; *cursor != '\0'; cursor++)
+        if (*cursor == '\\') *cursor = '/';
+    free(attachment->script);
+    attachment->script = path;
+    return 1;
+}
+
+static int resolve_placement_scripts(ZSharpGameModel *model, const ZSharpSettings *settings,
+                                     char *error, size_t error_size) {
+    ZSharpSourceList sources = {0};
+    int loaded = 0;
+    int ok = 1;
+    for (size_t index = 0; index < model->object_count && ok; index++) {
+        ZSharpPlacementScript *attachment = model->objects[index].script;
+        if (attachment == NULL) continue;
+        if (!loaded) {
+            if (!zsharp_settings_has_placement_scripts(settings)) {
+                model_error(error, error_size, "placement scripts require zsharpgame:" ZSHARP_GAME_DEPENDENCY_VERSION " or newer");
+                return 0;
+            }
+            if (settings->zsharp_version[0] < 1 ||
+                (settings->zsharp_version[0] == 1 && settings->zsharp_version[1] < 5)) {
+                model_error(error, error_size, "placement scripts require ZSharp: [1.5.0.0]: or newer");
+                return 0;
+            }
+            if (!zsharp_project_list_sources(model->project_root, &sources, error, error_size))
+                return 0;
+            loaded = 1;
+        }
+        for (size_t script = 0; script < attachment->source_count && ok; script++) {
+            ZSharpPlacementSource *entry = &attachment->sources[script];
+            ok = resolve_placement_source(model->project_root, &sources, entry, error, error_size);
+            if (!ok) break;
+            for (size_t earlier = 0; earlier < script; earlier++) {
+                if (strcmp(attachment->sources[earlier].script, entry->script) != 0) continue;
+                snprintf(error, error_size, "duplicate placement script '%s'", entry->relative_script);
+                ok = 0;
+                break;
+            }
+        }
+    }
+    zsharp_project_source_list_free(&sources);
+    return ok;
+}
+
 static int validate_definition_springs(const char *project_root,
                                        const ZSharpGameObject *object,
                                        char *error, size_t error_size) {
@@ -2649,6 +2979,7 @@ int zsharp_game_model_load(const char *project_root,
             model_error(error,error_size,"scene instanceId requires ZSharp: [1.2.1.0]: or newer");goto failed;
         }
     }
+    if (!resolve_placement_scripts(model, &settings, error, error_size)) goto failed;
     zsharp_settings_free(&settings);
     if (model->active_scene == NULL) goto out_of_memory;
     /* Unplaced definitions must receive the same bone/FBX validation as instances. */
@@ -2685,9 +3016,7 @@ int zsharp_game_model_load(const char *project_root,
                          object->name);
             goto failed;
         }
-        if (object->collider == ZGAME_COLLIDER_MESH &&
-            (object->shape != ZGAME_SHAPE_MESH ||
-             object->body != ZGAME_BODY_STATIC)) {
+        if (!valid_mesh_collider(object->collider, object->body, object->shape)) {
             if (error != NULL && error_size != 0)
                 snprintf(error, error_size,
                          "mesh collider '%s' requires a static .zmodel object",
@@ -2804,6 +3133,19 @@ static void free_game_object(ZSharpGameObject *object) {
     free(object->name);
     free(object->display_name);
     free(object->instance_id);
+    if (object->script != NULL) {
+        for (index = 0; index < object->script->attr_count; index++) {
+            free(object->script->attrs[index].name);
+            free(object->script->attrs[index].value);
+        }
+        free(object->script->attrs);
+        for (index = 0; index < object->script->source_count; index++) {
+            free(object->script->sources[index].script);
+            free(object->script->sources[index].relative_script);
+        }
+        free(object->script->sources);
+        free(object->script);
+    }
     free(object->source_file);
     free(object->scene);
     free(object->text);
@@ -3482,6 +3824,67 @@ static int mesh_contact(ZSharpGameModel *model,
     return *penetration > 0.0f;
 }
 
+static int unrotated_box(const ZSharpGameObject *object) {
+    return object->collider == ZGAME_COLLIDER_BOX &&
+           object->rotation == 0.0f && object->rotation_x == 0.0f &&
+           object->rotation_y == 0.0f && object->rotation_z == 0.0f;
+}
+
+static int horizontal_overlap(const ZSharpGameObject *a, float ax, float az,
+                              const ZSharpGameObject *b, float bx, float bz) {
+    const float half_x = 0.5f *
+        (fabsf(a->width * a->scale_x) + fabsf(b->width * b->scale_x));
+    const float half_z = 0.5f *
+        (fabsf(a->depth * a->scale_z) + fabsf(b->depth * b->scale_z));
+    return fabsf(ax - bx) < half_x && fabsf(az - bz) < half_z;
+}
+
+static void land_on_platform(ZSharpGameModel *model, ZSharpGameObject *rider) {
+    ZSharpGameObject *landing = NULL;
+    float landing_time = 1.0f;
+    float landing_depth = 0.0f;
+    const float foot_y = rider->y - 0.5f * fabsf(rider->height * rider->scale_y);
+    if (rider->body != ZGAME_BODY_DYNAMIC || rider->trigger ||
+        rider->velocity_y > 0.0f || !unrotated_box(rider) ||
+        !zsharp_game_object_collision_enabled(rider)) return;
+
+    for (size_t index = 0; index < model->object_count; index++) {
+        ZSharpGameObject *support = &model->objects[index];
+        if (support->body == ZGAME_BODY_DYNAMIC || support->trigger ||
+            !same_active_scene(model, support) || !unrotated_box(support) ||
+            !zsharp_game_object_collision_enabled(support)) continue;
+        if (!horizontal_overlap(rider, rider->x, rider->z,
+                                support, support->x, support->z)) continue;
+
+        const float top_y = support->y + 0.5f * fabsf(support->height * support->scale_y);
+        const float end_gap = foot_y - top_y;
+        const float closing = support->motion_y - rider->motion_y;
+        const float start_gap = end_gap + closing;
+        if (end_gap > 0.0f || closing <= 0.0f || start_gap < -0.0001f) continue;
+        const float hit = fmaxf(0.0f, start_gap / closing);
+        if (landing != NULL && hit >= landing_time) continue;
+
+        /* Both boxes can move while the rider is in the air. Check their
+         * horizontal overlap at the relative top-plane crossing. */
+        const float remaining = 1.0f - hit;
+        if (!horizontal_overlap(rider,
+                rider->x - rider->motion_x * remaining,
+                rider->z - rider->motion_z * remaining,
+                support, support->x - support->motion_x * remaining,
+                support->z - support->motion_z * remaining)) continue;
+        landing = support;
+        landing_time = hit;
+        landing_depth = -end_gap;
+    }
+    if (landing != NULL) {
+        const float up[3] = {0.0f, 1.0f, 0.0f};
+        rider->colliding = landing->colliding = 1;
+        resolve_round_collision(rider, landing, up, landing_depth);
+        rider->x -= landing->motion_x * landing_time;
+        rider->z -= landing->motion_z * landing_time;
+    }
+}
+
 void zsharp_game_model_update(ZSharpGameModel *model, double delta_seconds) {
     ZSharpGameScene *scene = find_scene(model, model->active_scene);
     float delta = (float)fmin(delta_seconds, 0.05);
@@ -3525,9 +3928,25 @@ void zsharp_game_model_update(ZSharpGameModel *model, double delta_seconds) {
         const ZSharpGameObject *support=rider->ground_support;
         if(rider->grounded && rider->body==ZGAME_BODY_DYNAMIC && rider->velocity_y<=0 &&
            support && same_active_scene(model,rider) && same_active_scene(model,support) &&
+           zsharp_game_object_collision_enabled(rider) &&
+           zsharp_game_object_collision_enabled(support) &&
            support->body!=ZGAME_BODY_DYNAMIC) {
-            rider->y+=support->pending_motion_y+
-                (support->body==ZGAME_BODY_KINEMATIC?support->velocity_y*delta:0);
+            const int kinematic = support->body == ZGAME_BODY_KINEMATIC;
+            const float carry = support->pending_motion_y +
+                                (kinematic ? support->velocity_y * delta : 0.0f);
+            if (rider->fall_from_descending_platform) {
+                if (carry <= 0.0f || support->trigger || rider->trigger ||
+                    !horizontal_overlap(rider,
+                        rider->x + (rider->velocity_x + scene->gravity_x *
+                                    rider->gravity_scale * delta) * delta,
+                        rider->z + (rider->velocity_z + scene->gravity_z *
+                                    rider->gravity_scale * delta) * delta,
+                        support, support->x + (kinematic ? support->velocity_x * delta : 0.0f),
+                        support->z + (kinematic ? support->velocity_z * delta : 0.0f)))
+                    continue;
+                rider->pending_motion_y += carry;
+            }
+            rider->y += carry;
         }
     }
     for (index = 0; index < model->object_count; index++) {
@@ -3554,20 +3973,28 @@ void zsharp_game_model_update(ZSharpGameModel *model, double delta_seconds) {
             object->z += object->velocity_z * delta;
         }
     }
+    if (model->is_3d) {
+        for (index = 0; index < model->object_count; index++) {
+            ZSharpGameObject *rider = &model->objects[index];
+            if (rider->fall_from_descending_platform && same_active_scene(model, rider))
+                land_on_platform(model, rider);
+        }
+    }
     next_moving = malloc((model->object_count + 1) * sizeof(*next_moving));
     if (next_moving != NULL) {
         next_moving[model->object_count] = model->object_count;
         for (index = model->object_count; index > 0; index--) {
             ZSharpGameObject *candidate = &model->objects[index - 1];
             next_moving[index - 1] = same_active_scene(model, candidate) &&
-                candidate->collider != ZGAME_COLLIDER_NONE && candidate->body != ZGAME_BODY_STATIC
+                zsharp_game_object_collision_enabled(candidate) &&
+                candidate->body != ZGAME_BODY_STATIC
                 ? index - 1 : next_moving[index];
         }
     }
     for (index = 0; index < model->object_count; index++) {
         ZSharpGameObject *a = &model->objects[index];
         if (!same_active_scene(model, a) ||
-            a->collider == ZGAME_COLLIDER_NONE) continue;
+            !zsharp_game_object_collision_enabled(a)) continue;
         for (other_index = a->body == ZGAME_BODY_STATIC && next_moving ? next_moving[index + 1] : index + 1;
              other_index < model->object_count;
              other_index = a->body == ZGAME_BODY_STATIC && next_moving ? next_moving[other_index + 1] : other_index + 1) {
@@ -3577,7 +4004,7 @@ void zsharp_game_model_update(ZSharpGameModel *model, double delta_seconds) {
             int rounded;
             ZSharpGameObject *mesh_body, *round_body;
             if (!same_active_scene(model, b) ||
-                b->collider == ZGAME_COLLIDER_NONE ||
+                !zsharp_game_object_collision_enabled(b) ||
                 (a->body == ZGAME_BODY_STATIC &&
                  b->body == ZGAME_BODY_STATIC)) continue;
             mesh_body = a->collider == ZGAME_COLLIDER_MESH ? a :
@@ -3687,7 +4114,7 @@ static int game_key_from_name(const char *name) {
     return -1;
 }
 
-static int valid_object_field(const char *field) {
+int zsharp_game_model_owns_object_property(const char *field, int writing) {
     static const char *fields[] = {
         "positionX","positionY","positionZ","width","height","depth",
         "rotation","rotationX","rotationY","rotationZ",
@@ -3700,9 +4127,14 @@ static int valid_object_field(const char *field) {
         "toneDuration","layer","color",
         "visible","trigger","grounded","colliding","text","scene",
         "audioLoop","audioAutoplay","audioOnCollision","audioPlay",
-        "navStatus"
+        "navStatus","body","collider","collisionEnabled","followPlatformDown",
+        "avatarGraspLeft","avatarGraspRight"
     };
     size_t index;
+    if (field == NULL) return 0;
+    if (writing && (strcmp(field, "grounded") == 0 ||
+                    strcmp(field, "colliding") == 0 ||
+                    strcmp(field, "navStatus") == 0)) return 0;
     for (index = 0; index < sizeof(fields) / sizeof(fields[0]); index++)
         if (strcmp(field, fields[index]) == 0) return 1;
     return 0;
@@ -3764,9 +4196,9 @@ int zsharp_game_model_owns_property(const ZSharpGameModel *model,
                 if(object || ambiguous)break;
             }
         }
-        if(ambiguous)return valid_object_field(parts[count-1]);
+        if(ambiguous)return zsharp_game_model_owns_object_property(parts[count-1], 0);
     }
-    if (object == NULL || !valid_object_field(parts[count - 1])) return 0;
+    if (object == NULL || !zsharp_game_model_owns_object_property(parts[count - 1], 0)) return 0;
     return count == 2 || strcmp(parts[0], object->scene) == 0;
 }
 
@@ -3784,7 +4216,7 @@ int zsharp_game_model_validate_instance_path(const ZSharpGameModel *model,
     const char *path,char *error,size_t error_size) {
     char storage[512],*parts[3];size_t count;
     int ambiguous=0;
-    if(!split_path(path,storage,sizeof(storage),parts,&count)||!valid_object_field(parts[count-1]))return 1;
+    if(!split_path(path,storage,sizeof(storage),parts,&count)||!zsharp_game_model_owns_object_property(parts[count-1], 0))return 1;
     if((count==2 && !strcmp(parts[0],"Game"))||!strcmp(parts[0],"input"))return 1;
     {
         ZSharpGameObject *object=zsharp_game_instance(model,count==3?parts[0]:NULL,count==2?parts[0]:parts[1],&ambiguous);
@@ -3913,6 +4345,25 @@ int zsharp_game_model_get_property(const ZSharpGameModel *model,
         if(error&&error_size)snprintf(error,error_size,"ambiguous scene instance in '%s': use a unique placement name or instanceId",path);
         return 0;
     }
+    return zsharp_game_model_get_object_property(model,
+        (size_t)(object - model->objects), field, type, text, error, error_size);
+}
+
+int zsharp_game_model_get_object_property(const ZSharpGameModel *model,
+    size_t index, const char *field, ZSharpWindowReadType *type, char **text,
+    char *error, size_t error_size) {
+    if (model == NULL || index >= model->object_count ||
+        !zsharp_game_model_owns_object_property(field, 0)) {
+        model_error(error, error_size, "unknown game object property");
+        return 0;
+    }
+    const ZSharpGameObject *object = &model->objects[index];
+    if (strcmp(field, "body") == 0 || strcmp(field, "collider") == 0) {
+        const char *name = strcmp(field, "body") == 0
+            ? physics_body_names[object->body] : physics_collider_names[object->collider];
+        *type = ZWINDOW_READ_TEXT;
+        return copy_property_text(name, text, error, error_size);
+    }
     if (strcmp(field, "navStatus") == 0) {
         *type = ZWINDOW_READ_TEXT;
         return copy_property_text(object->nav_reachable ?
@@ -3998,6 +4449,10 @@ int zsharp_game_model_get_property(const ZSharpGameModel *model,
     return status_property(
         strcmp(field, "visible") == 0 ? object->visible :
         strcmp(field, "trigger") == 0 ? object->trigger :
+        strcmp(field, "collisionEnabled") == 0 ? zsharp_game_object_collision_enabled(object) :
+        strcmp(field, "followPlatformDown") == 0 ? !object->fall_from_descending_platform :
+        strcmp(field, "avatarGraspLeft") == 0 ? object->avatar_grasp[0] :
+        strcmp(field, "avatarGraspRight") == 0 ? object->avatar_grasp[1] :
         strcmp(field, "grounded") == 0 ? object->grounded :
         strcmp(field, "colliding") == 0 ? object->colliding :
         strcmp(field, "audioLoop") == 0 ? object->audio_loop :
@@ -4029,8 +4484,6 @@ int zsharp_game_model_set_property(ZSharpGameModel *model, const char *path,
     ZSharpGameScene *scene;
     ZSharpGameObject *object;
     float number;
-    int status;
-    (void)value_type;
     if (zsharp_game_animation_has_command(model, path))
         return zsharp_game_animation_command(model, path, value, error,
                                              error_size);
@@ -4048,10 +4501,6 @@ int zsharp_game_model_set_property(ZSharpGameModel *model, const char *path,
         return 0;
     }
     field = parts[count - 1];
-    if (strcmp(field, "navStatus") == 0) {
-        model_error(error, error_size, "AI navStatus is read-only");
-        return 0;
-    }
     if (count == 2 && strcmp(parts[0], "Game") == 0 &&
         strcmp(field, "scene") == 0) {
         size_t index;
@@ -4140,6 +4589,69 @@ int zsharp_game_model_set_property(ZSharpGameModel *model, const char *path,
         if(error&&error_size)snprintf(error,error_size,"ambiguous scene instance in '%s': use a unique placement name or instanceId",path);
         return 0;
     }
+    return zsharp_game_model_set_object_property(model,
+        (size_t)(object - model->objects), field, value_type, value, error, error_size);
+}
+
+static void reset_collision_state(ZSharpGameObject *object) {
+    object->grounded = 0;
+    object->ground_support = NULL;
+    object->colliding = 0;
+    object->was_colliding = 0;
+}
+
+int zsharp_game_model_set_object_property(ZSharpGameModel *model,
+    size_t index, const char *field, ZSharpWindowValueType value_type,
+    const char *value, char *error, size_t error_size) {
+    float number;
+    int status;
+    (void)value_type;
+    if (model == NULL || index >= model->object_count ||
+        !zsharp_game_model_owns_object_property(field, 0)) {
+        model_error(error, error_size, "unknown game object property");
+        return 0;
+    }
+    if (!zsharp_game_model_owns_object_property(field, 1)) {
+        model_error(error, error_size, strcmp(field, "navStatus") == 0
+            ? "AI navStatus is read-only" : "collision state is read-only");
+        return 0;
+    }
+    ZSharpGameObject *object = &model->objects[index];
+    if (strcmp(field, "body") == 0) {
+        int body = physics_enum(value, physics_body_names,
+            sizeof(physics_body_names) / sizeof(physics_body_names[0]));
+        if (body < 0) {
+            model_error(error, error_size, "body must be static, dynamic, or kinematic");
+            return 0;
+        }
+        if (!valid_mesh_collider(object->collider, (ZSharpGameBodyType)body, object->shape)) {
+            model_error(error, error_size, "mesh colliders require a static .zmodel object");
+            return 0;
+        }
+        if (object->body != (ZSharpGameBodyType)body) reset_collision_state(object);
+        object->body = (ZSharpGameBodyType)body;
+        return 1;
+    }
+    if (strcmp(field, "collider") == 0) {
+        int collider = physics_enum(value, physics_collider_names,
+            sizeof(physics_collider_names) / sizeof(physics_collider_names[0]));
+        if (collider < 0) {
+            model_error(error, error_size,
+                        "collider must be none, box, circle, sphere, capsule, or mesh");
+            return 0;
+        }
+        if (!valid_mesh_collider((ZSharpGameColliderType)collider, object->body, object->shape)) {
+            model_error(error, error_size, "mesh colliders require a static .zmodel object");
+            return 0;
+        }
+        if (!model->is_3d && is_3d_collider((ZSharpGameColliderType)collider)) {
+            model_error(error, error_size, "sphere, capsule, and mesh colliders require a 3D game");
+            return 0;
+        }
+        if (object->collider != (ZSharpGameColliderType)collider) reset_collision_state(object);
+        object->collider = (ZSharpGameColliderType)collider;
+        return 1;
+    }
     if (strcmp(field, "text") == 0)
         return replace_text(&object->text, value);
     if (strcmp(field, "texture") == 0) {
@@ -4168,7 +4680,9 @@ int zsharp_game_model_set_property(ZSharpGameModel *model, const char *path,
             model_error(error, error_size, "unknown game scene");
             return 0;
         }
+        int moved = object->scene == NULL || strcmp(object->scene, value) != 0;
         if (!replace_text(&object->scene, value)) return 0;
+        if (moved) object->placement_generation++;
         /* Changing membership also changes the active-scene render ordinals. */
         invalidate_scene_ui(model);
         zsharp_game_springs_reset(model);
@@ -4187,11 +4701,15 @@ int zsharp_game_model_set_property(ZSharpGameModel *model, const char *path,
         return 1;
     }
     if (strcmp(field, "visible") == 0 || strcmp(field, "trigger") == 0 ||
+        strcmp(field, "collisionEnabled") == 0 ||
+        strcmp(field, "followPlatformDown") == 0 ||
         strcmp(field, "audioLoop") == 0 ||
         strcmp(field, "audioAutoplay") == 0 ||
         strcmp(field, "audioOnCollision") == 0 ||
         strcmp(field, "castShadows") == 0 ||
         strcmp(field, "springBonesEnabled") == 0 ||
+        strcmp(field, "avatarGraspLeft") == 0 ||
+        strcmp(field, "avatarGraspRight") == 0 ||
         strcmp(field, "audioPlay") == 0) {
         if (strcmp(value, "alive") == 0) status = 1;
         else if (strcmp(value, "dead") == 0) status = 0;
@@ -4201,6 +4719,21 @@ int zsharp_game_model_set_property(ZSharpGameModel *model, const char *path,
         }
         if (strcmp(field, "visible") == 0) object->visible = status;
         else if (strcmp(field, "trigger") == 0) object->trigger = status;
+        else if (strcmp(field, "collisionEnabled") == 0) {
+            int disabled = !status;
+            if (object->collision_disabled != disabled) reset_collision_state(object);
+            object->collision_disabled = disabled;
+        }
+        else if (strcmp(field, "followPlatformDown") == 0)
+            object->fall_from_descending_platform = !status;
+        else if (strcmp(field, "avatarGraspLeft") == 0 ||
+                 strcmp(field, "avatarGraspRight") == 0) {
+            if (!object->xr_avatar) {
+                model_error(error, error_size, "avatar grasp requires an xrAvatar model");
+                return 0;
+            }
+            object->avatar_grasp[strcmp(field, "avatarGraspRight") == 0] = status;
+        }
         else if (strcmp(field, "audioLoop") == 0) object->audio_loop = status;
         else if (strcmp(field, "audioAutoplay") == 0)
             object->audio_autoplay = status;
@@ -4222,10 +4755,6 @@ int zsharp_game_model_set_property(ZSharpGameModel *model, const char *path,
         }
         else object->audio_started = status;
         return 1;
-    }
-    if (strcmp(field, "grounded") == 0 || strcmp(field, "colliding") == 0) {
-        model_error(error, error_size, "collision state is read-only");
-        return 0;
     }
     if (!parse_runtime_number(value, &number)) {
         model_error(error, error_size, "game property requires a number");
@@ -4410,6 +4939,8 @@ void zsharp_game_model_frame(const ZSharpGameModel *model,
         target->light_angle = source->light_angle;
         target->cast_shadows = source->cast_shadows;
         target->visible = source->visible;
+        target->xr_avatar = source->xr_avatar;
+        memcpy(target->avatar_grasp, source->avatar_grasp, sizeof(target->avatar_grasp));
         target->layer = source->layer;
         target->text = source->text;
         target->asset_path = source->asset_path;

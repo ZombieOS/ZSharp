@@ -1,0 +1,16 @@
+zsharp = type.scene
+
+noticed scene Preview[] (
+    scene Preview (
+        background: #161D31:
+        cameraY: 1.5:
+        cameraZ: 0:
+    )
+    objects[JSON] (
+        [
+            {"id":"Result","name":"Result","location":{"x":0,"y":1.5,"z":-2}},
+            {"id":"light","name":"KeyLight","location":{"x":0,"y":2.6,"z":-0.6},
+             "attributes":{"light_type":"point","intensity":120,"range":8}}
+        ]
+    )
+)

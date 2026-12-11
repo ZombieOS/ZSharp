@@ -885,6 +885,11 @@ static HRESULT speech_sapi_voice(ISpVoice *speaker, const char *name) {
 static int speech_native(ZSharpSpeechService *service, const SpeechJob *job,
                           const char *wave_path, const char *text_path,
                           char *error, size_t size) {
+    /* Some Windows toolchains do not export SPDFID_WaveFormatEx. */
+    static const GUID wave_format_guid = {
+        0xc31adbae, 0x527f, 0x4ff5,
+        {0xa2, 0x30, 0xf6, 0x2b, 0xb6, 0x1f, 0xf7, 0x0c}
+    };
     ISpVoice *speaker = NULL;
     ISpStream *stream = NULL;
     WAVEFORMATEX format;
@@ -900,7 +905,7 @@ static int speech_native(ZSharpSpeechService *service, const SpeechJob *job,
     result = CoCreateInstance(&CLSID_SpVoice, NULL, CLSCTX_INPROC_SERVER, &IID_ISpVoice, (void **)&speaker);
     if (SUCCEEDED(result)) result = speech_sapi_voice(speaker, job->voice.voice);
     if (SUCCEEDED(result)) result = CoCreateInstance(&CLSID_SpStream, NULL, CLSCTX_INPROC_SERVER, &IID_ISpStream, (void **)&stream);
-    if (SUCCEEDED(result)) result = ISpStream_BindToFile(stream, path, SPFM_CREATE_ALWAYS, &SPDFID_WaveFormatEx, &format, 0);
+    if (SUCCEEDED(result)) result = ISpStream_BindToFile(stream, path, SPFM_CREATE_ALWAYS, &wave_format_guid, &format, 0);
     if (SUCCEEDED(result)) result = ISpVoice_SetOutput(speaker, (IUnknown *)stream, TRUE);
     rate = (int)lround(log(job->voice.speed / 100.0) / log(2.0) * 5);
     if (rate < -10) rate = -10;

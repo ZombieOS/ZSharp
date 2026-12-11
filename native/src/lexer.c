@@ -41,7 +41,7 @@ static ZSharpToken make_token(ZSharpTokenType type, const char *start,
     return token;
 }
 
-static void skip_whitespace_and_comments(ZSharpLexer *lexer) {
+static int skip_whitespace_and_comments(ZSharpLexer *lexer, ZSharpToken *error) {
     for (;;) {
         char character = peek(lexer);
         if (character == ' ' || character == '\r' || character == '\t' ||
@@ -51,8 +51,25 @@ static void skip_whitespace_and_comments(ZSharpLexer *lexer) {
             while (peek(lexer) != '\n' && !is_at_end(lexer)) {
                 advance(lexer);
             }
+        } else if (character == '/' && peek_next(lexer) == '*') {
+            const char *start = lexer->current;
+            unsigned line = lexer->line;
+            unsigned column = lexer->column;
+
+            advance(lexer);
+            advance(lexer);
+            while (!is_at_end(lexer) &&
+                   !(peek(lexer) == '*' && peek_next(lexer) == '/')) {
+                advance(lexer);
+            }
+            if (is_at_end(lexer)) {
+                *error = make_token(ZTOKEN_ERROR, start, lexer, line, column);
+                return 0;
+            }
+            advance(lexer);
+            advance(lexer);
         } else {
-            return;
+            return 1;
         }
     }
 }
@@ -65,12 +82,13 @@ void zsharp_lexer_init(ZSharpLexer *lexer, const char *source) {
 }
 
 ZSharpToken zsharp_lexer_next(ZSharpLexer *lexer) {
+    ZSharpToken error;
     const char *start;
     unsigned line;
     unsigned column;
     char character;
 
-    skip_whitespace_and_comments(lexer);
+    if (!skip_whitespace_and_comments(lexer, &error)) return error;
     start = lexer->current;
     line = lexer->line;
     column = lexer->column;
@@ -171,6 +189,11 @@ ZSharpToken zsharp_lexer_next(ZSharpLexer *lexer) {
             return make_token(ZTOKEN_LESS, start, lexer, line, column);
         default: return make_token(ZTOKEN_ERROR, start, lexer, line, column);
     }
+}
+
+int zsharp_token_is_unterminated_comment(const ZSharpToken *token) {
+    return token->type == ZTOKEN_ERROR && token->length >= 2 &&
+           token->start[0] == '/' && token->start[1] == '*';
 }
 
 int zsharp_token_equals(const ZSharpToken *token, const char *text) {

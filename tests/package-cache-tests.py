@@ -209,6 +209,7 @@ else: raise RuntimeError("Landlock did not restrict outside writes")
         with zipfile.ZipFile(source) as archive:
             assert archive.testzip() is None
             entries = {item.filename: archive.read(item) for item in archive.infolist()}
+            assert not any(".ztemp" in name.split("/") for name in entries)
             for relative, data in entries.items():
                 item = archive.getinfo(relative)
                 assert item.compress_type == zipfile.ZIP_STORED
@@ -361,13 +362,35 @@ else: raise RuntimeError("Landlock did not restrict outside writes")
                 archive.writestr(name, marker_bytes)
             open_invalid(reserved, "reserved")
 
-        # The untouched compiled-package path still validates every entry SHA.
+        # A compiled launch preserves verified cached files and repairs invalid ones.
         open_valid(compiled)
+        compiled_cache = cache_for(compiled)
+        compiled_paths = [compiled_cache / relative for relative in entries]
+        compiled_paths += [
+            compiled_cache / MARKER,
+            compiled_cache / ".zsharp-bytecode/startup.zbc",
+            compiled_cache / ".zsharp-bytecode/modules/Main.zsharp.zbc",
+        ]
+        freeze(compiled_paths)
+        before = snapshot(compiled_paths)
+        open_valid(compiled)
+        assert snapshot(compiled_paths) == before, "A warm launch rewrote valid compiled files"
+        compiled_target = compiled_cache / COLLISION
+        compiled_target.write_bytes(b"damaged")
+        open_valid(compiled)
+        assert_entries(compiled_cache)
+        remaining_paths = [path for path in compiled_paths if path != compiled_target]
+        assert snapshot(remaining_paths) == {path: before[path] for path in remaining_paths}
         compiled_bad = project / "Packages/Corrupt-compiled.zapp"
         damaged = bytearray(compiled.read_bytes())
         offset = compiled_payload_offset(damaged, COLLISION)
         damaged[offset] ^= 0x20
         compiled_bad.write_bytes(damaged)
+        open_invalid(compiled_bad, "SHA-256")
+        corrupt_compiled_cache = cache_for(compiled_bad)
+        if corrupt_compiled_cache.exists():
+            shutil.rmtree(corrupt_compiled_cache)
+        shutil.copytree(compiled_cache, corrupt_compiled_cache)
         open_invalid(compiled_bad, "SHA-256")
     print(f"Package cache/integrity regressions passed: {checks} public CLI/ZIP checks")
     return 0

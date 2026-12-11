@@ -45,10 +45,10 @@ for(const expr of ['Time.getYear(1)','Time.since()','Time.getHour().nope','Time.
  assert.equal(call('bzvm_load',`zsharp=type.script noticed room Main[] (noticed brain Start[] (Print(${expr}):))`),0,expr);
 }
 const fixture=new URL('./fixtures/Time/Main.zsharp',import.meta.url);
-const native=spawnSync(fileURLToPath(new URL('../build/Release/zsharp.exe',import.meta.url)),['run',fileURLToPath(fixture)],{encoding:'utf8'});
+const nativePath=process.env.ZSHARP_NATIVE||fileURLToPath(new URL('../build/Release/zsharp.exe',import.meta.url));
+const native=spawnSync(nativePath,['run',fileURLToPath(fixture)],{encoding:'utf8'});
 assert.equal(native.status,0,native.stderr);
 assert.equal(native.stdout.replace(/\r\n/g,'\n').trim(),'0\n1767225600\n1767205800\n-1\nyear OK\nmonth OK\nhour OK\nweekday OK\nformatted OK\nms OK\nrelative OK');
-const nativePath=fileURLToPath(new URL('../build/Release/zsharp.exe',import.meta.url));
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),'zsharp-time-'));
 const settings=fs.readFileSync(new URL('./fixtures/Time/project.zsettings',import.meta.url),'utf8');
 fs.writeFileSync(path.join(temp,'project.zsettings'),settings);

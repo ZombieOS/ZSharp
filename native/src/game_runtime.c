@@ -4,6 +4,7 @@
 #include "app_icon.h"
 
 #include "achievement.h"
+#include "game_avatar.h"
 #include "game_model.h"
 #include "game_input_edges.h"
 #include "gamepad_input.h"
@@ -12,6 +13,9 @@
 #include "settings.h"
 #include "terminal.h"
 #include "xr_input.h"
+#ifdef ZSHARP_PLAYER_ONLY
+#include "player_runtime.h"
+#endif
 #ifdef ZSHARP_HAS_OPENXR
 #include "game_xr.h"
 #include "xr_ui.h"
@@ -42,6 +46,8 @@ typedef struct ZSharpGameState {
     Uint16 test_gamepad_rumble_strength;
     ZSharpGameModel model;
     SDL_Mutex *model_mutex;
+    SDL_Condition *scene_changed;
+    uint64_t scene_generation;
     const ZSharpSettings *settings;
     char achievement_title[256];
     char achievement_description[512];
@@ -52,11 +58,12 @@ typedef struct ZSharpGameState {
     char *window_icon_path;
     char *window_icon_source;
     int mouse_capture_dirty;
-    int cancelled;
+    SDL_AtomicInt cancelled;
     ZSharpMouseEdges mouse_edges;
     ZSharpXRState xr;
 #ifdef ZSHARP_HAS_OPENXR
     ZSharpGameXR *xr_backend;
+    ZSharpGameAvatarMotion avatar_motion;
     ZSharpXRUIActivation xr_ui_activation[2];
     uint64_t xr_ui_generation;
     uint64_t xr_ui_trace_pressed[2];
@@ -65,15 +72,9 @@ typedef struct ZSharpGameState {
 #endif
 } ZSharpGameState;
 
-#ifdef _MSC_VER
-static __declspec(thread) ZSharpMouseCursor mouse_cursor;
-static __declspec(thread) ZSharpXRCursor xr_cursor;
-static __declspec(thread) ZSharpGamepadCursor gamepad_cursor;
-#else
-static _Thread_local ZSharpMouseCursor mouse_cursor;
-static _Thread_local ZSharpXRCursor xr_cursor;
-static _Thread_local ZSharpGamepadCursor gamepad_cursor;
-#endif
+static thread_local ZSharpMouseCursor mouse_cursor;
+static thread_local ZSharpXRCursor xr_cursor;
+static thread_local ZSharpGamepadCursor gamepad_cursor;
 
 static void game_begin_task(void *state) {
     ZSharpGameState *game = (ZSharpGameState *)state;
@@ -84,9 +85,17 @@ static void game_begin_task(void *state) {
     SDL_UnlockMutex(game->model_mutex);
 }
 
-static void game_request_close(void *data) {
-    ZSharpGameState *game = (ZSharpGameState *)data;
-    if (game != NULL) game->cancelled = 1;
+static int game_cancelled(void *state) {
+    ZSharpGameState *game = (ZSharpGameState *)state;
+    return SDL_GetAtomicInt(&game->cancelled) != 0;
+}
+
+static void game_request_close(void *state) {
+    ZSharpGameState *game = (ZSharpGameState *)state;
+    SDL_LockMutex(game->model_mutex);
+    SDL_SetAtomicInt(&game->cancelled, 1);
+    if (game->scene_changed != NULL) SDL_BroadcastCondition(game->scene_changed);
+    SDL_UnlockMutex(game->model_mutex);
 }
 
 static void game_error(char *error, size_t error_size, const char *message);
@@ -214,6 +223,14 @@ static int test_xr_buttons(ZSharpGameState *game,const ZSharpGameRenderFrame *fr
 
 static int set_game_icon(ZSharpGameState *game, const char *relative,
                          char *error, size_t error_size) {
+#ifdef __ANDROID__
+    /* Android uses the installed application's icon instead of window icons. */
+    (void)game;
+    (void)relative;
+    (void)error;
+    (void)error_size;
+    return 1;
+#else
     char *path;
     char *source;
     const char *requested = relative == NULL ? "" : relative;
@@ -254,6 +271,7 @@ static int set_game_icon(ZSharpGameState *game, const char *relative,
     game->window_icon_path = path;
     game->window_icon_source = source;
     return 1;
+#endif
 }
 
 static void play_achievement_sound(ZSharpGameState *game) {
@@ -303,7 +321,7 @@ static int show_splashes(ZSharpGameState *game, const ZSharpSettings *settings,
         Uint64 started = SDL_GetTicks();
         Uint64 duration = (Uint64)(settings->splashes[index].duration_seconds *
                                    1000.0);
-        while (!game->cancelled && SDL_GetTicks() - started < duration) {
+        while (!game_cancelled(game) && SDL_GetTicks() - started < duration) {
             SDL_Event event;
             int width = 1280;
             int height = 720;
@@ -311,7 +329,7 @@ static int show_splashes(ZSharpGameState *game, const ZSharpSettings *settings,
             ZSharpGameRenderObject object;
             ZSharpGameRenderFrame frame;
             while (SDL_PollEvent(&event)) {
-                if (event.type == SDL_EVENT_QUIT) game->cancelled = 1;
+                if (event.type == SDL_EVENT_QUIT) game_request_close(game);
                 if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) resized = 1;
             }
             SDL_GetWindowSizeInPixels(game->window, &width, &height);
@@ -415,6 +433,7 @@ static int game_set_property(void *state, const char *path,
                              char *error, size_t error_size) {
     ZSharpGameState *game = (ZSharpGameState *)state;
     int ok;
+    int changing_scene;
     (void)unit;
     if (path && !strncmp(path, "Gamepad.", 8)) {
         SDL_LockMutex(game->model_mutex);
@@ -451,11 +470,126 @@ static int game_set_property(void *state, const char *path,
         return ok;
     }
     SDL_LockMutex(game->model_mutex);
+    uint64_t previous_membership = game->model.scene_generation;
+    changing_scene = path != NULL && value != NULL &&
+                     strcmp(path, "Game.scene") == 0 &&
+                     (game->model.active_scene == NULL ||
+                      strcmp(game->model.active_scene, value) != 0);
     ok = zsharp_game_model_set_property(&game->model, path, value_type, value,
                                         error, error_size);
+    if (ok && changing_scene) ++game->scene_generation;
+    if (game->model.scene_generation != previous_membership) SDL_BroadcastCondition(game->scene_changed);
     if (ok && path != NULL &&
         strcmp(path, "input.mouse.captured") == 0)
         game->mouse_capture_dirty = 1;
+    SDL_UnlockMutex(game->model_mutex);
+    return ok;
+}
+
+static int game_scene_generation(void *state, uint64_t *generation) {
+    ZSharpGameState *game = (ZSharpGameState *)state;
+    SDL_LockMutex(game->model_mutex);
+    *generation = game->scene_generation;
+    SDL_UnlockMutex(game->model_mutex);
+    return 1;
+}
+
+static int game_placement_active_locked(const ZSharpGameState *game,
+                                        const ZSharpActivePlacement *placement) {
+    const ZSharpGameObject *object;
+    if (game->scene_generation != placement->scene_generation ||
+        placement->object_index >= game->model.object_count) return 0;
+    object = &game->model.objects[placement->object_index];
+    return object->script == placement->script &&
+           object->placement_generation == placement->placement_generation && object->scene != NULL &&
+           strcmp(object->scene, game->model.active_scene) == 0;
+}
+
+static int game_wait_scene_change(void *state, uint64_t after, const ZSharpActivePlacement *placement,
+                                  char *error, size_t error_size) {
+    ZSharpGameState *game = (ZSharpGameState *)state;
+    int cancelled;
+    SDL_LockMutex(game->model_mutex);
+    while (!(cancelled = game_cancelled(game) ||
+                         (placement != NULL && !game_placement_active_locked(game, placement))) &&
+           game->scene_generation == after)
+        SDL_WaitCondition(game->scene_changed, game->model_mutex);
+    SDL_UnlockMutex(game->model_mutex);
+    if (cancelled) game_error(error, error_size, "window task stopped");
+    return !cancelled;
+}
+
+static int game_active_placements(void *state, ZSharpActivePlacement **items,
+                                  size_t *count, char *error, size_t error_size) {
+    ZSharpGameState *game = state;
+    size_t index, capacity = 0;
+    ZSharpActivePlacement *active = NULL;
+    *items = NULL;
+    *count = 0;
+    SDL_LockMutex(game->model_mutex);
+    for (index = 0; index < game->model.object_count; index++) {
+        const ZSharpGameObject *object = &game->model.objects[index];
+        if (object->script != NULL && object->scene != NULL &&
+            strcmp(object->scene, game->model.active_scene) == 0) capacity++;
+    }
+    if (capacity != 0) {
+        active = calloc(capacity, sizeof(*active));
+        if (active == NULL) {
+            SDL_UnlockMutex(game->model_mutex);
+            game_error(error, error_size, "could not allocate scene script placements");
+            return 0;
+        }
+        for (index = 0; index < game->model.object_count; index++) {
+            const ZSharpGameObject *object = &game->model.objects[index];
+            if (object->script != NULL && object->scene != NULL &&
+                strcmp(object->scene, game->model.active_scene) == 0)
+                active[(*count)++] = (ZSharpActivePlacement){
+                    object->script, index, game->scene_generation, object->placement_generation
+                };
+        }
+    }
+    SDL_UnlockMutex(game->model_mutex);
+    *items = active;
+    return 1;
+}
+
+static int game_placement_active(void *state, const ZSharpActivePlacement *placement) {
+    ZSharpGameState *game = state;
+    int active = 0;
+    SDL_LockMutex(game->model_mutex);
+    active = !game_cancelled(game) && game_placement_active_locked(game, placement);
+    SDL_UnlockMutex(game->model_mutex);
+    return active;
+}
+
+static int game_get_placement_property(void *state, const ZSharpActivePlacement *placement,
+                                       const char *field, ZSharpWindowReadType *type, char **text,
+                                       char *error, size_t error_size) {
+    ZSharpGameState *game = state;
+    int ok = 0;
+    SDL_LockMutex(game->model_mutex);
+    if (game_cancelled(game) || !game_placement_active_locked(game, placement))
+        game_error(error, error_size, "placement task stopped");
+    else ok = zsharp_game_model_get_object_property(&game->model, placement->object_index,
+                                                    field, type, text, error, error_size);
+    SDL_UnlockMutex(game->model_mutex);
+    return ok;
+}
+
+static int game_set_placement_property(void *state, const ZSharpActivePlacement *placement,
+                                       const char *field, ZSharpWindowValueType type, const char *value,
+                                       char *error, size_t error_size) {
+    ZSharpGameState *game = state;
+    int ok = 0;
+    SDL_LockMutex(game->model_mutex);
+    if (game_cancelled(game) || !game_placement_active_locked(game, placement))
+        game_error(error, error_size, "placement task stopped");
+    else {
+        uint64_t membership = game->model.scene_generation;
+        ok = zsharp_game_model_set_object_property(&game->model, placement->object_index,
+                                                   field, type, value, error, error_size);
+        if (game->model.scene_generation != membership) SDL_BroadcastCondition(game->scene_changed);
+    }
     SDL_UnlockMutex(game->model_mutex);
     return ok;
 }
@@ -476,16 +610,12 @@ static int game_wait(void *state, const char *milliseconds_text,
     }
     milliseconds = (unsigned long long)(parsed + 0.999);
     remaining = milliseconds;
-    while (!game->cancelled && remaining != 0) {
+    while (!game_cancelled(game) && remaining != 0) {
         Uint32 slice = remaining > 10u ? 10u : (Uint32)remaining;
         SDL_Delay(slice);
         remaining -= slice;
     }
     return 1;
-}
-
-static int game_cancelled(void *state) {
-    return ((ZSharpGameState *)state)->cancelled;
 }
 
 static unsigned long long auto_close_after(void) {
@@ -1117,8 +1247,11 @@ int zsharp_game_run(const char *title, const char *project_root,
     int profile = getenv("ZSHARP_GAME_PROFILE") != NULL;
     unsigned long long close_after = auto_close_after();
     int tasks_started = 0;
+    int has_placement_scripts = 0;
+    uint64_t placement_update = UINT64_MAX;
     int resized = 0;
     int ok = 0;
+    int draw_window = 1;
     double accumulator = 0.0;
     char window_title[512];
     ZSharpSettings settings;
@@ -1162,6 +1295,22 @@ int zsharp_game_run(const char *title, const char *project_root,
         return 0;
     }
     {
+#if defined(ZSHARP_ANDROID_OPENXR)
+        if (!settings.xr_allowed) {
+            game_error(error, error_size, "This game must enable XR in AllowedDevices for standalone VR");
+            goto done;
+        }
+        game.xr_backend = zsharp_game_xr_create(error, error_size);
+        if (!game.xr_backend) goto done;
+        game.xr.available = game.xr.active = 1;
+        draw_window = 0;
+#elif defined(__ANDROID__)
+        if (!zsharp_settings_host_allowed(&settings, error, error_size)) goto done;
+        if (settings.xr_required) {
+            game_error(error, error_size, "This game requires the standalone VR player");
+            goto done;
+        }
+#else
 #ifdef _WIN32
         const unsigned device=1;
 #elif defined(__APPLE__)
@@ -1203,13 +1352,20 @@ int zsharp_game_run(const char *title, const char *project_root,
                 }
             }
         }
+#endif
     }
     if (!zsharp_game_model_load(project_root, &game.model, error,error_size)) goto done;
+    for (size_t index = 0; index < game.model.object_count; index++)
+        if (game.model.objects[index].script != NULL) {
+            has_placement_scripts = 1;
+            break;
+        }
     if (getenv("ZSHARP_GAME_MODEL_UI_TEST") != NULL &&
         !zsharp_game_model_ui_regression(error, error_size)) goto done;
     game.settings = &settings;
     game.model_mutex = SDL_CreateMutex();
-    if (game.model_mutex == NULL) {
+    game.scene_changed = SDL_CreateCondition();
+    if (game.model_mutex == NULL || game.scene_changed == NULL) {
         game_error(error, error_size, SDL_GetError());
         goto done;
     }
@@ -1227,15 +1383,35 @@ int zsharp_game_run(const char *title, const char *project_root,
         game_error(error, error_size, SDL_GetError());
         goto done;
     }
-    {
+    if (draw_window) {
         const char *scene_icon = zsharp_game_model_scene_icon(&game.model);
         const char *icon = scene_icon != NULL ? scene_icon : settings.icon;
         if (!set_game_icon(&game, icon, error, error_size)) goto done;
     }
-    game.renderer = zsharp_game_vulkan_create(game.window, error, error_size);
-    if (game.renderer == NULL ||
-        !show_splashes(&game, &settings, error, error_size)) goto done;
-    if (game.cancelled) {
+#if defined(ZSHARP_HAS_OPENXR) && !defined(ZSHARP_ANDROID_OPENXR)
+    if (game.xr_backend) {
+        if (settings.splash_count) {
+            game.renderer = zsharp_game_vulkan_create(game.window, error, error_size);
+            if (game.renderer == NULL || !show_splashes(&game, &settings, error, error_size)) goto done;
+            zsharp_game_vulkan_destroy(game.renderer);
+            game.renderer = NULL;
+        }
+        if (!game_cancelled(&game)) zsharp_game_xr_attach_mirror(game.xr_backend, game.window);
+        draw_window = 0;
+    }
+#endif
+    if (draw_window) {
+        game.renderer = zsharp_game_vulkan_create(game.window, error, error_size);
+        if (game.renderer == NULL ||
+            !show_splashes(&game, &settings, error, error_size)) goto done;
+    }
+#ifdef ZSHARP_HAS_OPENXR
+    else {
+        game.renderer = zsharp_game_vulkan_create_world(error, error_size);
+        if (!game.renderer) goto done;
+    }
+#endif
+    if (game_cancelled(&game)) {
         ok = 1;
         goto done;
     }
@@ -1252,25 +1428,50 @@ int zsharp_game_run(const char *title, const char *project_root,
     runtime.is_cancelled = game_cancelled;
     runtime.request_close = game_request_close;
     runtime.begin_task = game_begin_task;
+    runtime.scene_generation = game_scene_generation;
+    runtime.wait_scene_change = game_wait_scene_change;
+    runtime.active_placements = game_active_placements;
+    runtime.placement_active = game_placement_active;
+    runtime.get_placement_property = game_get_placement_property;
+    runtime.set_placement_property = game_set_placement_property;
+    tasks_started = callback != NULL;
+    if (has_placement_scripts && callback != NULL) {
+        placement_update = game.model.scene_generation;
+        if (!callback(user_data, ZSHARP_WINDOW_PLACEMENT_STARTS, &runtime, error, error_size)) goto done;
+    }
     if (callback != NULL && !callback(user_data, ZSHARP_WINDOW_PROJECT_STARTS,
                                       &runtime, error, error_size)) goto done;
-    tasks_started = callback != NULL;
     started = SDL_GetTicks();
     previous = SDL_GetTicksNS();
-    while (!game.cancelled) {
+    while (!game_cancelled(&game)) {
         Uint64 now;
         double delta;
         ZSharpGameRenderFrame frame;
         ZSharpGameRenderObject *objects = NULL;
+        if (has_placement_scripts && callback != NULL) {
+            uint64_t generation;
+            SDL_LockMutex(game.model_mutex);
+            generation = game.model.scene_generation;
+            SDL_UnlockMutex(game.model_mutex);
+            if (placement_update != generation) {
+                if (!callback(user_data, ZSHARP_WINDOW_PLACEMENT_STARTS,
+                              &runtime, error, error_size)) goto done;
+                placement_update = generation;
+            }
+        }
 #ifdef ZSHARP_HAS_OPENXR
         ZSharpXRState xr_snapshot;
+        ZSharpGameAvatarFrame avatar_frame;
         uint64_t xr_scene_generation = 0;
         if(game.xr_backend){
             int result;
             SDL_LockMutex(game.model_mutex);xr_snapshot=game.xr;SDL_UnlockMutex(game.model_mutex);
             result=zsharp_game_xr_begin(game.xr_backend,&xr_snapshot,error,error_size);
             if(!result)goto done;
-            if(result==2){game.cancelled=1;break;}
+            if (result == 2) {
+                game_request_close(&game);
+                break;
+            }
             SDL_LockMutex(game.model_mutex);
             game.xr.available=xr_snapshot.available;game.xr.active=xr_snapshot.active;game.xr.focused=xr_snapshot.focused;
             game.xr.hand_tracking_available=xr_snapshot.hand_tracking_available;
@@ -1292,7 +1493,7 @@ int zsharp_game_run(const char *title, const char *project_root,
             if (gamepad_event(&game, &event)) continue;
             if (event.type == SDL_EVENT_QUIT ||
                 event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
-                game.cancelled = 1;
+                game_request_close(&game);
             else if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
                      event.type == SDL_EVENT_WINDOW_RESIZED)
                 resized = 1;
@@ -1412,8 +1613,8 @@ int zsharp_game_run(const char *title, const char *project_root,
         delta = (double)(now - previous) / 1000000000.0;
         previous = now;
         if (close_after != 0 && now / 1000000 - started >= close_after)
-            game.cancelled = 1;
-        if (game.cancelled) break;
+            game_request_close(&game);
+        if (game_cancelled(&game)) break;
         SDL_LockMutex(game.model_mutex);
         game.model.render_delta = delta;
         sample_gamepad(&game, 0);
@@ -1453,6 +1654,15 @@ int zsharp_game_run(const char *title, const char *project_root,
             game_error(error, error_size, "out of memory");
             goto done;
         }
+#ifdef ZSHARP_HAS_OPENXR
+        if (game.xr_backend) {
+            zsharp_game_avatar_frame(&avatar_frame, &game.avatar_motion, &xr_snapshot, delta);
+            frame.avatar_frame = &avatar_frame;
+        }
+#endif
+        for (size_t object_index = 0; object_index < frame.object_count; object_index++)
+            if (objects[object_index].xr_avatar)
+                zsharp_game_avatar_place(&objects[object_index], frame.avatar_frame);
         if (game.achievement_until > SDL_GetTicks()) {
             ZSharpGameRenderObject *expanded = (ZSharpGameRenderObject *)realloc(
                 objects, (frame.object_count + 3) * sizeof(*expanded));
@@ -1502,11 +1712,14 @@ int zsharp_game_run(const char *title, const char *project_root,
             free(objects);goto done;
         }
 #endif
-        if (!zsharp_game_vulkan_draw(game.renderer, resized, &frame,
+        if (draw_window && !zsharp_game_vulkan_draw(game.renderer, resized, &frame,
                                      error, error_size)) {
             free(objects);
             goto done;
         }
+#ifdef ZSHARP_PLAYER_ONLY
+        if (draw_window) zsharp_player_report_ready();
+#endif
         free(objects);
         if (profile) fprintf(stderr,
             "[Z# frame] objects=%zu interval=%.3fms physics/input=%.3fms snapshot=%.3fms render/present=%.3fms\n",
@@ -1519,8 +1732,7 @@ int zsharp_game_run(const char *title, const char *project_root,
     }
     ok = 1;
 done:
-    zsharp_settings_free(&settings);
-    game.cancelled = 1;
+    game_request_close(&game);
     stop_gamepad_rumble(&game);
     if (tasks_started && callback != NULL) {
         char stop_error[512] = {0};
@@ -1534,6 +1746,7 @@ done:
             ok = 0;
         }
     }
+    zsharp_settings_free(&settings);
     unload_audio(&game);
     if (game.achievement_audio != NULL)
         SDL_DestroyAudioStream(game.achievement_audio);
@@ -1549,6 +1762,7 @@ done:
 #endif
     zsharp_game_vulkan_destroy(game.renderer);
     if (game.window != NULL) SDL_DestroyWindow(game.window);
+    if (game.scene_changed != NULL) SDL_DestroyCondition(game.scene_changed);
     if (game.model_mutex != NULL) SDL_DestroyMutex(game.model_mutex);
     zsharp_game_model_free(&game.model);
     SDL_Quit();

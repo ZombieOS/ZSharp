@@ -1,0 +1,21 @@
+zsharp = type.settings
+
+Project: "Multiplayer Relay":
+PID: "multiplayer_relay":
+Version: [1.0.0.2]:
+Authors: ["ZombieOS"]:
+Description: "Flip one shared beacon from desktop, Android or standalone VR over LAN or an online relay.":
+ZSharp: [1.5.0.0]:
+AllowedDevices (
+ Windows: true:
+ Linux: true:
+ MacOS: true:
+ Android: true:
+ XR: true:
+):
+Dependencies (
+ zsharpgame:1.0.0.1
+):
+Window (
+ StartScene: "Relay.zscene":
+):

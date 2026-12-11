@@ -1,111 +1,183 @@
 param(
-    [string]$SdkRoot = 'E:\Android\Sdk',
-    [string]$BuildRoot = 'E:\Android\build\zsharp-port-test'
+    [string]$SdkRoot = $env:ANDROID_HOME,
+    [string]$BuildRoot,
+    [string]$JavaHome = $env:JAVA_HOME,
+    [string]$NdkVersion = '30.0.16248370',
+    [string]$CmakeVersion = '3.31.6',
+    [switch]$StandaloneVr,
+    [switch]$Store,
+    [switch]$Gen2Preview,
+    [ValidateRange(1, 2100000000)] [int]$VersionCode = 2,
+    [ValidatePattern('^[0-9]+(?:\.[0-9]+){1,3}$')] [string]$VersionName = '0.2',
+    [ValidateRange(1, 64)] [int]$Jobs = 4
 )
 
 $ErrorActionPreference = 'Stop'
-$sourceRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$toolchain = Join-Path $SdkRoot 'ndk\27.0.12077973\build\cmake\android.toolchain.cmake'
-$cmake = Join-Path $SdkRoot 'cmake\3.22.1\bin\cmake.exe'
-$runtimeCmake = 'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-$ninja = Join-Path $SdkRoot 'cmake\3.22.1\bin\ninja.exe'
-$aapt2 = Join-Path $SdkRoot 'build-tools\35.0.0\aapt2.exe'
-$d8 = Join-Path $SdkRoot 'build-tools\35.0.0\d8.bat'
-$zipalign = Join-Path $SdkRoot 'build-tools\35.0.0\zipalign.exe'
-$apksigner = Join-Path $SdkRoot 'build-tools\35.0.0\apksigner.bat'
-$androidJar = Join-Path $SdkRoot 'platforms\android-35\android.jar'
-$jdkBin = 'C:\Program Files\Java\jdk-21\bin'
-$javac = Join-Path $jdkBin 'javac.exe'
-$jar = Join-Path $jdkBin 'jar.exe'
-$keytool = Join-Path $jdkBin 'keytool.exe'
-$keystore = Join-Path $BuildRoot 'port-test-debug.keystore'
-$nativeBuild = Join-Path $BuildRoot 'native'
-$runtimeBuild = Join-Path $BuildRoot 'runtime'
-$classes = Join-Path $BuildRoot 'classes'
-$dex = Join-Path $BuildRoot 'dex'
-$staging = Join-Path $BuildRoot 'staging'
-$baseApk = Join-Path $BuildRoot 'base.apk'
-$alignedApk = Join-Path $BuildRoot 'aligned.apk'
-$outputApk = Join-Path $BuildRoot 'ZSharp-Android-Port-Test.apk'
+$repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+if (-not $SdkRoot) { $SdkRoot = $env:ANDROID_SDK_ROOT }
+if (-not $SdkRoot) { $SdkRoot = Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
+if (-not (Test-Path -LiteralPath $SdkRoot -PathType Container)) {
+    throw "Android SDK not found at $SdkRoot. Set ANDROID_HOME or pass -SdkRoot."
+}
+$SdkRoot = (Resolve-Path -LiteralPath $SdkRoot).Path
 
-foreach ($tool in @($toolchain, $cmake, $runtimeCmake, $ninja, $aapt2, $d8,
-                    $zipalign, $apksigner, $androidJar, $javac, $jar, $keytool)) {
-    if (-not (Test-Path -LiteralPath $tool)) { throw "Missing build tool: $tool" }
+$variant = if ($StandaloneVr) { 'vr-player' } else { 'player' }
+$apkName = if ($StandaloneVr) { 'ZSharp-Standalone-VR-Player.apk' } else { 'ZSharp-Android-Player.apk' }
+if ($Store) {
+    $variant += '-store'
+    $apkName = $apkName.Replace('.apk', '-Store-Test.apk')
+}
+$buildVariant = $variant
+if ($Gen2Preview) {
+    if (-not $PSBoundParameters.ContainsKey('VersionCode')) { $VersionCode = 4 }
+    if (-not $PSBoundParameters.ContainsKey('VersionName')) { $VersionName = '2.0.0.0' }
+    $buildVariant += '-gen2-preview'
+    $apkName = $apkName.Replace('.apk', '-Gen2-Preview.apk')
+}
+$manifestTemplate = if ($StandaloneVr) {
+    Join-Path $PSScriptRoot '..\standalone-vr\AndroidManifest.xml'
+} else {
+    Join-Path $PSScriptRoot 'AndroidManifest.xml'
+}
+if (-not $BuildRoot) { $BuildRoot = Join-Path $repositoryRoot "build-android-$variant" }
+$BuildRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildRoot)
+
+function Resolve-Tool([string]$InstalledPath, [string]$CommandName) {
+    if ($InstalledPath -and (Test-Path -LiteralPath $InstalledPath -PathType Leaf)) {
+        return (Resolve-Path -LiteralPath $InstalledPath).Path
+    }
+    if ($CommandName) {
+        $tool = Get-Command $CommandName -CommandType Application -ErrorAction SilentlyContinue
+        if ($tool) { return $tool[0].Source }
+    }
+    throw "Missing build tool: $InstalledPath $CommandName"
 }
 
-$env:ANDROID_HOME = $SdkRoot
-$env:ANDROID_SDK_ROOT = $SdkRoot
-$env:ANDROID_USER_HOME = Join-Path $BuildRoot 'android-user'
-$env:JAVA_TOOL_OPTIONS = "-Djava.io.tmpdir=$(Join-Path $BuildRoot 'temp')"
-$env:TEMP = Join-Path $BuildRoot 'temp'
-$env:TMP = $env:TEMP
-foreach ($dir in @($BuildRoot, $classes, $dex, $staging,
-                   $env:ANDROID_USER_HOME, (Join-Path $BuildRoot 'temp'),
-                   (Join-Path $staging 'lib\arm64-v8a'))) {
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+function Invoke-BuildTool([string]$Tool, [string[]]$Arguments) {
+    & $Tool @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "Build tool failed ($LASTEXITCODE): $Tool" }
 }
 
-& $cmake -S (Join-Path $sourceRoot 'native') -B $nativeBuild -G Ninja `
-    "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_TOOLCHAIN_FILE=$toolchain" `
-    '-DANDROID_ABI=arm64-v8a' '-DANDROID_PLATFORM=android-26'
-if ($LASTEXITCODE -ne 0) { throw 'Native configure failed' }
-& $cmake --build $nativeBuild --parallel 4
-if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
+$ndk = Join-Path $SdkRoot "ndk\$NdkVersion"
+$toolchain = Resolve-Tool (Join-Path $ndk 'build\cmake\android.toolchain.cmake')
+$llvmTools = Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin'
+$strip = Resolve-Tool (Join-Path $llvmTools 'llvm-strip.exe')
+$nm = Resolve-Tool (Join-Path $llvmTools 'llvm-nm.exe')
+$cmake = Resolve-Tool (Join-Path $SdkRoot "cmake\$CmakeVersion\bin\cmake.exe") 'cmake.exe'
+$ninja = Resolve-Tool (Join-Path $SdkRoot "cmake\$CmakeVersion\bin\ninja.exe") 'ninja.exe'
+$compileSdk = if ($Store -and -not $StandaloneVr) { '36' } else { '35' }
+$buildTools = Join-Path $SdkRoot "build-tools\$compileSdk.0.0"
+$aapt2 = Resolve-Tool (Join-Path $buildTools 'aapt2.exe')
+$d8 = Resolve-Tool (Join-Path $buildTools 'd8.bat')
+$zipalign = Resolve-Tool (Join-Path $buildTools 'zipalign.exe')
+$apksigner = Resolve-Tool (Join-Path $buildTools 'apksigner.bat')
+$androidJar = Resolve-Tool (Join-Path $SdkRoot "platforms\android-$compileSdk\android.jar")
 
-$repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $sourceRoot '..\..')).Path
-& $runtimeCmake -S $repositoryRoot -B $runtimeBuild -G Ninja `
-    "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_TOOLCHAIN_FILE=$toolchain" `
-    '-DANDROID_ABI=arm64-v8a' '-DANDROID_PLATFORM=android-26' `
-    '-DZSHARP_BUILD_GAME_RUNTIME=ON' '-DBUILD_TESTING=OFF'
-if ($LASTEXITCODE -ne 0) { throw 'Android VM configure failed' }
-& $runtimeCmake --build $runtimeBuild --target zsharp_android_vm --parallel 2
-if ($LASTEXITCODE -ne 0) { throw 'Android VM build failed' }
+if ($JavaHome) {
+    $env:JAVA_HOME = (Resolve-Path -LiteralPath $JavaHome).Path
+    $javac = Resolve-Tool (Join-Path $env:JAVA_HOME 'bin\javac.exe')
+    $jar = Resolve-Tool (Join-Path $env:JAVA_HOME 'bin\jar.exe')
+    $keytool = Resolve-Tool (Join-Path $env:JAVA_HOME 'bin\keytool.exe')
+} else {
+    $javac = Resolve-Tool '' 'javac.exe'
+    $jar = Resolve-Tool '' 'jar.exe'
+    $keytool = Resolve-Tool '' 'keytool.exe'
+}
 
-$javaSources = @(Get-ChildItem -LiteralPath (Join-Path $sourceRoot 'src') -Recurse -Filter '*.java' |
+$runtimeBuild = Join-Path $BuildRoot "$buildVariant-native"
+$apkBuild = Join-Path $BuildRoot "$buildVariant-apk"
+$classes = Join-Path $apkBuild 'classes'
+$dex = Join-Path $apkBuild 'dex'
+$staging = Join-Path $apkBuild 'staging'
+$apkLibraries = Join-Path $staging 'lib\arm64-v8a'
+$licenses = Join-Path $staging 'assets\licenses'
+$baseApk = Join-Path $apkBuild 'base.apk'
+$manifest = Join-Path $apkBuild 'AndroidManifest.xml'
+$resources = Join-Path $apkBuild 'resources.zip'
+$alignedApk = Join-Path $apkBuild 'aligned.apk'
+$outputApk = Join-Path $BuildRoot $apkName
+$keystore = Join-Path $BuildRoot "$variant-debug.keystore"
+New-Item -ItemType Directory -Force -Path $BuildRoot,$classes,$dex,$apkLibraries,$licenses | Out-Null
+& (Join-Path $PSScriptRoot 'configure-manifest.ps1') -Source $manifestTemplate -Destination $manifest `
+    -VersionCode $VersionCode -VersionName $VersionName -Store:$Store
+
+$openXr = if ($StandaloneVr) { 'ON' } else { 'OFF' }
+$gen2 = if ($Gen2Preview) { 'ON' } else { 'OFF' }
+Invoke-BuildTool $cmake @(
+    '-S', $repositoryRoot, '-B', $runtimeBuild, '-G', 'Ninja',
+    "-DCMAKE_MAKE_PROGRAM=$ninja", "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
+    '-DCMAKE_BUILD_TYPE=Release', '-DANDROID_ABI=arm64-v8a',
+    '-DANDROID_PLATFORM=android-26', '-DANDROID_STL=c++_static',
+    '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON',
+    '-DZSHARP_BUILD_GAME_RUNTIME=ON', "-DZSHARP_ANDROID_OPENXR=$openXr",
+    "-DZSHARP_GEN2_PREVIEW=$gen2", '-DBUILD_TESTING=OFF'
+)
+Invoke-BuildTool $cmake @('--build', $runtimeBuild, '--target', 'zsharp_android_vm', '--parallel', "$Jobs")
+
+$sdl = Join-Path $runtimeBuild '_deps\sdl3-src'
+$sdlJava = Join-Path $sdl 'android-project\app\src\main\java\org\libsdl\app'
+$javaSources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Recurse -Filter '*.java' |
     ForEach-Object FullName)
-$sdlJava = Join-Path $runtimeBuild '_deps\sdl3-src\android-project\app\src\main\java\org\libsdl\app'
-if (-not (Test-Path -LiteralPath $sdlJava)) { throw 'SDL Android Java sources not found' }
-$javaSources += @(Get-ChildItem -LiteralPath $sdlJava -Filter '*.java' |
+$channel = if ($Store) { 'store-src' } else { 'sideload-src' }
+$javaSources += @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot $channel) -Recurse -Filter '*.java' |
     ForEach-Object FullName)
-& $javac --release 8 -classpath $androidJar -d $classes @javaSources
-if ($LASTEXITCODE -ne 0) { throw 'Java compile failed' }
+$javaSources += @(Get-ChildItem -LiteralPath $sdlJava -Filter '*.java' | ForEach-Object FullName)
+Invoke-BuildTool $javac (@('--release', '8', '-classpath', $androidJar, '-d', $classes) + $javaSources)
 $classFiles = @(Get-ChildItem -LiteralPath $classes -Recurse -Filter '*.class' | ForEach-Object FullName)
-& $d8 --min-api 26 --lib $androidJar --output $dex @classFiles
-if ($LASTEXITCODE -ne 0) { throw 'DEX conversion failed' }
+$minimumSdk = if ($Store -and $StandaloneVr) { '29' } else { '26' }
+Invoke-BuildTool $d8 (@('--min-api', $minimumSdk, '--lib', $androidJar, '--output', $dex) + $classFiles)
+Invoke-BuildTool $aapt2 @('compile', '--dir', (Join-Path $PSScriptRoot 'res'), '-o', $resources)
+Invoke-BuildTool $aapt2 @(
+    'link', '-o', $baseApk, '--manifest', $manifest, '-I', $androidJar, $resources
+)
 
-& $aapt2 link -o $baseApk --manifest (Join-Path $sourceRoot 'AndroidManifest.xml') `
-    -I $androidJar --min-sdk-version 26 --target-sdk-version 35
-if ($LASTEXITCODE -ne 0) { throw 'APK resource linking failed' }
-$nativeLibrary = Join-Path $nativeBuild 'libzsharp_port_test.so'
-if (-not (Test-Path -LiteralPath $nativeLibrary)) { throw 'Native library not found' }
-Copy-Item -LiteralPath $nativeLibrary -Destination (Join-Path $staging 'lib\arm64-v8a\libzsharp_port_test.so') -Force
 $vmLibrary = Join-Path $runtimeBuild 'libzsharp_android_vm.so'
-if (-not (Test-Path -LiteralPath $vmLibrary)) { throw 'Android VM library not found' }
-Copy-Item -LiteralPath $vmLibrary -Destination (Join-Path $staging 'lib\arm64-v8a\libzsharp_android_vm.so') -Force
-$sdlLibrary = Join-Path $runtimeBuild '_deps\sdl3-build\libSDL3.so'
-if (-not (Test-Path -LiteralPath $sdlLibrary)) { throw 'SDL Android library not found' }
-Copy-Item -LiteralPath $sdlLibrary -Destination (Join-Path $staging 'lib\arm64-v8a\libSDL3.so') -Force
-Push-Location $staging
-try {
-    & $jar uf $baseApk -C $dex 'classes.dex' `
-        'lib/arm64-v8a/libzsharp_port_test.so' 'lib/arm64-v8a/libzsharp_android_vm.so' `
-        'lib/arm64-v8a/libSDL3.so'
-    if ($LASTEXITCODE -ne 0) { throw 'APK assembly failed' }
-} finally {
-    Pop-Location
+$symbols = & $nm --defined-only $vmLibrary
+if ($LASTEXITCODE -ne 0) { throw 'Could not inspect player symbols' }
+if ($symbols -match ' (zsharp_project_parse_file|zsharp_package_create)$') {
+    throw 'Compiler code was linked into the player.'
+}
+$exports = & $nm --dynamic --defined-only $vmLibrary
+if ($LASTEXITCODE -ne 0 -or -not ($exports -match ' SDL_main$')) {
+    throw 'The SDL entry point is missing from the player.'
+}
+# Mod feeds use the parser internally to validate data-only submissions.
+if ($exports -match ' (zsharp_parse_source|zsharp_parse_source_with_syntax|zsharp_parse_source_with_function_cache)$') {
+    throw 'The player exports compiler entry points.'
+}
+foreach ($library in @($vmLibrary, (Join-Path $runtimeBuild '_deps\sdl3-build\libSDL3.so'))) {
+    $stagedLibrary = Join-Path $apkLibraries (Split-Path -Leaf $library)
+    Copy-Item -LiteralPath $library -Destination $stagedLibrary -Force
+    Invoke-BuildTool $strip @('--strip-unneeded', $stagedLibrary)
+}
+Copy-Item -LiteralPath (Join-Path $repositoryRoot 'LICENSE') -Destination (Join-Path $licenses 'ZSharp.txt') -Force
+Copy-Item -LiteralPath (Join-Path $sdl 'LICENSE.txt') -Destination (Join-Path $licenses 'SDL.txt') -Force
+Copy-Item -LiteralPath (Join-Path $runtimeBuild '_deps\quickjs-src\LICENSE') -Destination (Join-Path $licenses 'QuickJS.txt') -Force
+Copy-Item -LiteralPath (Join-Path $runtimeBuild 'licenses\MbedTLS.txt') -Destination (Join-Path $licenses 'MbedTLS.txt') -Force
+Copy-Item -LiteralPath (Join-Path $runtimeBuild '_deps\lua-src\doc\readme.html') -Destination (Join-Path $licenses 'Lua.html') -Force
+Copy-Item -LiteralPath (Join-Path $runtimeBuild '_deps\ufbx-src\LICENSE') -Destination (Join-Path $licenses 'ufbx.txt') -Force
+Copy-Item -LiteralPath (Join-Path $ndk 'NOTICE.toolchain') -Destination (Join-Path $licenses 'AndroidToolchain.txt') -Force
+if ($StandaloneVr) {
+    Copy-Item -LiteralPath (Join-Path $runtimeBuild '_deps\openxrsdk-src\LICENSE') -Destination (Join-Path $licenses 'OpenXR.txt') -Force
 }
 
-& $zipalign -f 4 $baseApk $alignedApk
-if ($LASTEXITCODE -ne 0) { throw 'APK alignment failed' }
+# Store and align native libraries for direct mapping on 4 KB and 16 KB devices.
+Invoke-BuildTool $jar @(
+    '--update', '--file', $baseApk, '--no-compress',
+    '-C', $dex, 'classes.dex', '-C', $staging, 'lib', '-C', $staging, 'assets'
+)
+Invoke-BuildTool $zipalign @('-P', '16', '-f', '4', $baseApk, $alignedApk)
 if (-not (Test-Path -LiteralPath $keystore)) {
-    & $keytool -genkeypair -keystore $keystore -alias androiddebugkey `
-        -storepass android -keypass android -keyalg RSA -keysize 2048 `
-        -validity 10000 -dname 'CN=ZSharp Android Port Test,O=ZombieOS,C=US'
-    if ($LASTEXITCODE -ne 0) { throw 'Test signing key creation failed' }
+    Invoke-BuildTool $keytool @(
+        '-genkeypair', '-keystore', $keystore, '-alias', 'androiddebugkey',
+        '-storepass', 'android', '-keypass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
+        '-validity', '10000', '-dname', 'CN=ZSharp Android Development,O=ZombieOS,C=US'
+    )
 }
-& $apksigner sign --ks $keystore --ks-key-alias androiddebugkey `
-    --ks-pass pass:android --key-pass pass:android --out $outputApk $alignedApk
-if ($LASTEXITCODE -ne 0) { throw 'APK signing failed' }
-& $apksigner verify --verbose $outputApk
-if ($LASTEXITCODE -ne 0) { throw 'APK signature verification failed' }
-Write-Output "Built test APK: $outputApk"
+Invoke-BuildTool $apksigner @(
+    'sign', '--ks', $keystore, '--ks-key-alias', 'androiddebugkey',
+    '--ks-pass', 'pass:android', '--key-pass', 'pass:android', '--out', $outputApk, $alignedApk
+)
+Invoke-BuildTool $apksigner @('verify', '--verbose', $outputApk)
+Invoke-BuildTool $zipalign @('-P', '16', '-c', '4', $outputApk)
+Write-Output "Built development APK: $outputApk"

@@ -1,0 +1,21 @@
+zsharp = type.script
+noticed room Angles[] (
+ noticed brain Start[] (
+  number Pitch = Math.degrees(Math.asin(-0.5)):
+  number Separation = Math.degrees(Math.acos(0.5)):
+  number Slope = Math.degrees(Math.atan(1)):
+  if[Pitch > -30.001 and Pitch < -29.999 and Separation > 59.999 and Separation < 60.001 and Slope > 44.999 and Slope < 45.001] (
+   Print("inverse trig angles alive"):
+  )
+  number First = Math.degrees(Math.atan2(1, 2)):
+  number Second = Math.degrees(Math.atan2(1, -1)):
+  number Third = Math.degrees(Math.atan2(-1, -1)):
+  number Fourth = Math.degrees(Math.atan2(-1, 1)):
+  if[First > 26.56 and First < 26.57 and Second > 134.999 and Second < 135.001 and Third > -135.001 and Third < -134.999 and Fourth > -45.001 and Fourth < -44.999] (
+   Print("inverse trig quadrants alive"):
+  )
+  if[Math.atan2(0, 0) == 0 and Math.asin(0) == 0 and Math.acos(1) == 0] (
+   Print("inverse trig zero alive"):
+  )
+ )
+)

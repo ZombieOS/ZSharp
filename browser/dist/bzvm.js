@@ -178,47 +178,85 @@
       if(stopped)throw new Error('Page has stopped');
       if(operation==='HTTP.request') {
         const options=Object.fromEntries(Array.from({length:args.length/2},(_,i)=>[args[i*2],args[i*2+1]]));
-        const name=options.name??'Request'+(++requestSerial),url=new URL(textArgument(options.url,'URL'),location.href);
-        textArgument(name,'Request name');
-        if(!['http:','https:'].includes(url.protocol))throw new Error('HTTP URL must use http:// or https://');
-        if(url.username||url.password)throw new Error('Credentials in URLs are not supported');
-        if(requests.get(name)?.active)throw new Error('HTTP request name is already active: '+name);
-        if([...requests.values()].filter(r=>r.active).length>=32)throw new Error('At most 32 active HTTP requests');
-        const method=(options.method||'GET').toUpperCase(),timeout=options.timeout??30000;
-        if(!['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'].includes(method))throw new Error('Unsupported HTTP method');
-        if(!Number.isFinite(timeout)||timeout<1||timeout>300000)throw new Error('HTTP timeout must be 1..300000 ms');
-        const headers=typeof options.headers==='string'?JSON.parse(options.headers):options.headers||{};
-        if(!headers || Array.isArray(headers)||typeof headers!=='object'||Object.values(headers).some(v=>typeof v!=='string'))
-          throw new Error('HTTP headers must be a JSON object of text values');
-        const body=options.body;
-        if(body!==undefined && typeof body!=='string')throw new Error('HTTP body must be text');
-        if(body && encoder.encode(body).length>1048576)throw new Error('HTTP body exceeds 1 MiB');
-        if(body && (method==='GET'||method==='HEAD'))throw new Error('GET/HEAD requests cannot have a body');
-        const controller=new AbortController(),request={active:true,controller,headers:'{}',reason:null};
-        requests.set(name,request);
-        const timer=setTimeout(()=>{request.reason='Request timed out';controller.abort();},timeout);
-        fetch(url.href,{method,headers,body:body||undefined,signal:controller.signal,credentials:'omit'}).then(async response=>{
-          const size=Number(response.headers.get('content-length'));
-          if(size>1048576)throw new Error('HTTP response exceeds 1 MiB');
-          let result='';
-          if(response.body?.getReader) {
-            const reader=response.body.getReader(),chunks=[];let total=0;
-            try {for(;;){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;
-              if(total>1048576){await reader.cancel();throw new Error('HTTP response exceeds 1 MiB');}chunks.push(value);}}
-            finally{reader.releaseLock();}
-            const all=new Uint8Array(total);let offset=0;for(const chunk of chunks){all.set(chunk,offset);offset+=chunk.byteLength;}
-            result=decoder.decode(all);
-          } else {result=await response.text();if(encoder.encode(result).length>1048576)throw new Error('HTTP response exceeds 1 MiB');}
-          if(!request.active)return;
-          request.headers=JSON.stringify(Object.fromEntries(response.headers.entries()));
-          request.active=false;clearTimeout(timer);dispatch(options.onResponse,[response.status,result]);
-        }).catch(error=>{
-          if(!request.active)return;request.active=false;clearTimeout(timer);
-          dispatch(options.onError,[request.reason||String(error.message||error)]);
-        });
-        request.timer=timer;request.error=options.onError;
-        while(requests.size>128){const old=[...requests].find(([,r])=>!r.active);if(!old)break;requests.delete(old[0]);}
-        return null;
+        try {
+          const name=options.name??'Request'+(++requestSerial),url=new URL(textArgument(options.url,'URL'),location.href);
+          textArgument(name,'Request name');
+          if(!name.length || name.length>256)throw new Error('HTTP request name must be 1 to 256 characters of text');
+          if(!['http:','https:'].includes(url.protocol))throw new Error('HTTP URL must use http:// or https://');
+          if(url.username||url.password)throw new Error('Credentials in URLs are not supported');
+          if(url.hash)throw new Error('Network URLs cannot contain fragments');
+          if(requests.get(name)?.active)throw new Error('HTTP request name is already active: '+name);
+          if([...requests.values()].filter(r=>r.active).length>=32)throw new Error('At most 32 active HTTP requests');
+          const method=(options.method||'GET').toUpperCase(),timeout=options.timeout??30000;
+          if(!['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'].includes(method))throw new Error('Unsupported HTTP method');
+          if(!Number.isFinite(timeout)||timeout<1||timeout>300000)throw new Error('HTTP timeout must be 1..300000 ms');
+          const headers=typeof options.headers==='string'?JSON.parse(options.headers):options.headers||{};
+          if(!headers || Array.isArray(headers)||typeof headers!=='object'||Object.values(headers).some(v=>typeof v!=='string'))
+            throw new Error('HTTP headers must be a JSON object of text values');
+          const credentials=options.credentials??'omit',redirect=options.redirect??'none';
+          const responseEncoding=options.responseEncoding??'text';
+          if(!['omit','same-origin'].includes(credentials))throw new Error('HTTP credentials must be "omit" or "same-origin"');
+          if(!['none','same-origin'].includes(redirect))throw new Error('HTTP redirect must be "none" or "same-origin"');
+          if(!['text','hex'].includes(responseEncoding))throw new Error('HTTP responseEncoding must be "text" or "hex"');
+          const sameOrigin=credentials==='same-origin'||redirect==='same-origin';
+          if(sameOrigin && url.origin!==new URL(location.href).origin)
+            throw new Error('HTTP credentials and redirects are restricted to the page origin');
+          let body=options.body;
+          if(body!==undefined && typeof body!=='string')throw new Error('HTTP body must be text');
+          if(options.bodyHex!==undefined) {
+            if(body!==undefined)throw new Error('HTTP request accepts either body or bodyHex');
+            const hex=options.bodyHex;
+            if(typeof hex!=='string' || hex.length%2 || hex.length>2097152 || /[^0-9a-fA-F]/.test(hex))
+              throw new Error('HTTP bodyHex requires hexadecimal pairs for up to 1 MiB of bytes');
+            body=new Uint8Array(hex.length/2);
+            for(let index=0;index<body.length;index++)body[index]=parseInt(hex.slice(2*index,2*index+2),16);
+          }
+          if(typeof body==='string' && encoder.encode(body).length>1048576)throw new Error('HTTP body exceeds 1 MiB');
+          if(body?.length && (method==='GET'||method==='HEAD'))throw new Error('GET/HEAD requests cannot have a body');
+          const controller=new AbortController(),request={active:true,controller,headers:'{}',reason:null};
+          requests.set(name,request);
+          const timer=setTimeout(()=>{request.reason='Request timed out';controller.abort();},timeout);
+          Promise.resolve().then(()=>fetch(url.href,{method,headers,body:body?.length?body:undefined,signal:controller.signal,
+            credentials,mode:sameOrigin?'same-origin':'cors',redirect:redirect==='none'?'error':'follow'})).then(async response=>{
+            const size=Number(response.headers.get('content-length'));
+            if(response.body && size>1048576) {
+              await response.body.cancel();
+              throw new Error('HTTP response exceeds 1 MiB');
+            }
+            let bytes;
+            if(response.body?.getReader) {
+              const reader=response.body.getReader(),chunks=[];let total=0;
+              try {for(;;){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;
+                if(total>1048576){await reader.cancel();throw new Error('HTTP response exceeds 1 MiB');}chunks.push(value);}}
+              finally{reader.releaseLock();}
+              bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
+            } else {
+              bytes=new Uint8Array(await response.arrayBuffer());
+              if(bytes.length>1048576)throw new Error('HTTP response exceeds 1 MiB');
+            }
+            let result;
+            if(responseEncoding==='hex') {
+              const digits='0123456789abcdef';
+              result='';
+              for(const byte of bytes)result+=digits[byte>>4]+digits[byte&15];
+            } else {
+              if(bytes.includes(0))throw new Error('HTTP body contains NUL bytes; use responseEncoding: "hex"');
+              result=decoder.decode(bytes);
+            }
+            if(!request.active)return;
+            request.headers=JSON.stringify(Object.fromEntries(response.headers.entries()));
+            request.active=false;clearTimeout(timer);dispatch(options.onResponse,[response.status,result]);
+          }).catch(error=>{
+            if(!request.active)return;request.active=false;clearTimeout(timer);
+            dispatch(options.onError,[request.reason||String(error.message||error)]);
+          });
+          request.timer=timer;request.error=options.onError;
+          while(requests.size>128){const old=[...requests].find(([,r])=>!r.active);if(!old)break;requests.delete(old[0]);}
+          return null;
+        } catch(error) {
+          Promise.resolve().then(()=>dispatch(options.onError,[String(error.message||error)]));
+          return null;
+        }
       }
       if(operation==='HTTP.requestCancel') {
         const request=requests.get(textArgument(args[0],'Request name'));
@@ -478,6 +516,7 @@
       for (let i = 0; i < instance.exports.bzvm_import_count(moduleIndex); i++) {
         const path = read(instance.exports.bzvm_import(moduleIndex,i));
         if (path === 'ZSharp.Application') throw new Error('ZSharp.Application requires a desktop app/game and is not supported in bZVM.');
+        if (path === 'ZSharp.Multiplayer') throw new Error('ZSharp.Multiplayer requires a native ZVM and is not supported in bZVM.');
         if (['ZSharp.Speech','ZSharp.Microphone','ZSharp.Speaker','ZSharp.Desktop'].includes(path))
           throw new Error(`${path} is a desktop-only API and is not supported in bZVM.`);
         if (['ZSharp.Browser','ZSharp.HTTP','ZSharp.Websocket','ZSharp.JSON'].includes(path)) continue;

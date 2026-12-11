@@ -706,10 +706,14 @@ static int interop_local_set(ZSharpRoom *room, RuntimeObject *current, LocalValu
     free(storage); return ok ? 1 : -1;
 }
 static int interop_qualified_call(const ZSharpInstruction *instruction, const RuntimeValue *args,
-    const char *root, RuntimeValue *result, char *error, size_t size) {
+    const char *root, const char *packaged_library, RuntimeValue *result, char *error, size_t size) {
     const char *language = instruction->operand + 1;
     const char *suffix, *module_name = instruction->call_file;
+    const char *operation = instruction->call_room && !strcmp(instruction->call_room, "$new") ? "new" : "call";
     char relative[2048], module[4096]; size_t index, pid_length;
+    if (packaged_library != NULL)
+        return interop_request(language, packaged_library, operation, instruction->call_function,
+            "", "", args, instruction->argument_count, result, error, size);
     if (!strcmp(language, "py") && !strcmp(module_name, "@zsharp-network")) return -1;
     if (!strcmp(language, "java")) suffix = ".zjava.jar";
     else if (!strcmp(language, "cs")) suffix = ".zcs.dll";
@@ -744,7 +748,7 @@ static int interop_qualified_call(const ZSharpInstruction *instruction, const Ru
         ".so"
 #endif
         : "");
-    return interop_request(language, module, instruction->call_room && !strcmp(instruction->call_room, "$new") ? "new" : "call",
+    return interop_request(language, module, operation,
         instruction->call_function, "", "", args, instruction->argument_count, result, error, size);
 }
 static int interop_host_dispatch(void *context, const char *operation, const char *target,

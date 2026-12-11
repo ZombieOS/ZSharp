@@ -1,0 +1,13 @@
+zsharp = type.object
+noticed object LaneButton[] (
+ shape: button:
+ text: "LEFT":
+ width: 240:
+ height: 100:
+ fontSize: 26:
+ color: #21528A:
+ hoverColor: #307ABD:
+ event(
+  left: "Rules:OrbitGame:Left":
+ )
+)

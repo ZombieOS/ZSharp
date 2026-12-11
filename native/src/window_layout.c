@@ -3,12 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#ifdef _MSC_VER
-#define ZSS_THREAD_LOCAL __declspec(thread)
-#else
-#define ZSS_THREAD_LOCAL _Thread_local
-#endif
-static ZSS_THREAD_LOCAL double viewport_width, viewport_height;
+
+static thread_local double viewport_width, viewport_height;
 
 static const char *value(const ZSharpUIElement *element, const char *name) {
     size_t i;

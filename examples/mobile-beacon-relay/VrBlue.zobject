@@ -1,0 +1,16 @@
+zsharp = type.object
+noticed object VrBlue[] (
+ shape: button:
+ text: "BLUE":
+ width: 150:
+ height: 60:
+ fontSize: 22:
+ color: #20528A:
+ hoverColor: #397CB4:
+ scaleX: 0.004:
+ scaleY: 0.004:
+ visible: dead:
+ event(
+  left: "Rules:RelayGame:Blue":
+ )
+)

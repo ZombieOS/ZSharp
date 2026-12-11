@@ -4,6 +4,7 @@
 #include "lexer.h"
 #include "time_api.h"
 #include "system_ops.h"
+#include "web_ops.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -26,10 +27,17 @@ typedef struct Parser {
     ZSharpDiagnostic *diagnostic;
     LoopContext loops[64];
     size_t loop_depth;
+    size_t try_depth;
+    int watching_scene;
     size_t named_outcome_depth;
     const ZSharpCustomSyntaxRule *syntax_rules;
     size_t syntax_rule_count;
+    const ZSharpFunctionCache *function_cache;
     ZSharpRoom *member_room;
+    ZSharpLexer room_body_lexer;
+    ZSharpToken first_room_token;
+    int room_attribute_kind;
+    int mod_definition;
     const char *source_name;
 } Parser;
 
@@ -68,7 +76,9 @@ static void advance_token(Parser *parser) {
     if (parser->failed) return;
     parser->current = zsharp_lexer_next(&parser->lexer);
     if (parser->current.type == ZTOKEN_ERROR) {
-        if (parser->current.length > 0 && parser->current.start[0] == '"') {
+        if (zsharp_token_is_unterminated_comment(&parser->current)) {
+            fail_at(parser, &parser->current, "unterminated block comment");
+        } else if (parser->current.length > 0 && parser->current.start[0] == '"') {
             fail_at(parser, &parser->current, "unterminated text value");
         } else {
             fail_at(parser, &parser->current, "unexpected character '%.*s'",
@@ -307,8 +317,59 @@ static int parse_qualified_call(Parser *parser, ZSharpFunction *function,
                                 int produces_value);
 static int parse_foreign_constructor(Parser *parser, ZSharpFunction *function);
 static int parse_network(Parser *parser,ZSharpFunction *function,int value);
+static int parse_web(Parser *parser, ZSharpFunction *function, int expression);
+
+static int is_dlc_call(const Parser *parser) {
+    ZSharpLexer look = parser->lexer;
+    if (!zsharp_token_equals(&parser->current, "DLC") ||
+        zsharp_lexer_next(&look).type != ZTOKEN_DOT) return 0;
+    ZSharpToken method = zsharp_lexer_next(&look);
+    return (zsharp_token_equals(&method, "installed") || zsharp_token_equals(&method, "readText")) &&
+           zsharp_lexer_next(&look).type == ZTOKEN_LEFT_PAREN;
+}
+
+static int parse_dlc(Parser *parser, ZSharpFunction *function) {
+    ZSharpOpCode op;
+    advance_token(parser);
+    advance_token(parser);
+    op = match_word(parser, "installed") ? ZOP_DLC_INSTALLED : ZOP_DLC_READ_TEXT;
+    if (op == ZOP_DLC_READ_TEXT) advance_token(parser);
+    if (!consume_type(parser, ZTOKEN_LEFT_PAREN, "'(' after the DLC operation") ||
+        !parse_expression(parser, function)) return 0;
+    if (op == ZOP_DLC_READ_TEXT &&
+        (!consume_type(parser, ZTOKEN_COMMA, "',' after the DLC ID") ||
+         !parse_expression(parser, function))) return 0;
+    return consume_type(parser, ZTOKEN_RIGHT_PAREN, "')' after the DLC arguments") &&
+           emit(parser, function, op) != NULL;
+}
+
+static int is_web_call(Parser *parser) {
+    static const char *const families[] = {"ENV", "Crypto", "SQL", "Server", "Session", "Log", "Numeric"};
+    for (size_t i = 0; i < sizeof(families) / sizeof(*families); ++i) {
+        if (zsharp_token_equals(&parser->current, families[i])) {
+            ZSharpLexer look = parser->lexer;
+            const char *import = zsharp_web_import(families[i]);
+            if (zsharp_lexer_next(&look).type != ZTOKEN_DOT) return 0;
+            if (parser->member_room)
+                for (size_t j = 0; j < parser->member_room->import_count; ++j)
+                    if (!strcmp(parser->member_room->imports[j].path, import)) return 1;
+            return 0;
+        }
+    }
+    return 0;
+}
 static int parse_system(Parser *parser, ZSharpFunction *function,
                         const char *family, int expression);
+static int parse_multiplayer(Parser *parser, ZSharpFunction *function,
+                             int produces_value);
+
+static int is_multiplayer_call(const Parser *parser) {
+    ZSharpLexer lookahead = parser->lexer;
+    return zsharp_token_equals(&parser->current, "Multiplayer") &&
+           zsharp_lexer_next(&lookahead).type == ZTOKEN_DOT &&
+           zsharp_lexer_next(&lookahead).type == ZTOKEN_IDENTIFIER &&
+           zsharp_lexer_next(&lookahead).type == ZTOKEN_LEFT_PAREN;
+}
 
 /* Browser selectors count ID matches, not numeric indexing into a value. */
 static int browser_part(Parser *parser, char **part, int selector) {
@@ -362,12 +423,42 @@ static int parse_value_postfix(Parser *parser, ZSharpFunction *function) {
     }
 }
 
+static int has_room_attribute_declaration(Parser *parser) {
+    size_t depth = 0;
+    ZSharpLexer lexer = parser->room_body_lexer;
+    ZSharpToken token = parser->first_room_token;
+    if (parser->room_attribute_kind != 0) return parser->room_attribute_kind > 0;
+    for (; token.type != ZTOKEN_EOF && token.type != ZTOKEN_ERROR;
+         token = zsharp_lexer_next(&lexer)) {
+        if (token.type == ZTOKEN_LEFT_PAREN) depth++;
+        if (token.type == ZTOKEN_RIGHT_PAREN) {
+            if (depth == 0) break;
+            depth--;
+        }
+        if (depth == 0 && zsharp_token_equals(&token, "noticed")) {
+            ZSharpLexer next = lexer;
+            ZSharpToken name = zsharp_lexer_next(&next);
+            if (zsharp_token_equals(&name, "Attr") &&
+                zsharp_lexer_next(&next).type == ZTOKEN_LEFT_BRACKET) {
+                parser->room_attribute_kind = 1;
+                return 1;
+            }
+        }
+    }
+    parser->room_attribute_kind = -1;
+    return 0;
+}
+
 static int parse_primary(Parser *parser, ZSharpFunction *function) {
     ZSharpToken token = parser->current;
     ZSharpInstruction *instruction;
     size_t syntax_index;
+    if (is_dlc_call(parser)) return parse_dlc(parser, function);
+    if (is_web_call(parser)) return parse_web(parser, function, 1);
     if(zsharp_token_equals(&parser->current,"Websocket") || zsharp_token_equals(&parser->current,"HTTP"))
         return parse_network(parser,function,1);
+    if (is_multiplayer_call(parser))
+        return parse_multiplayer(parser, function, 1);
     for (syntax_index = 0; syntax_index < parser->syntax_rule_count; syntax_index++) {
         const ZSharpCustomSyntaxRule *rule = &parser->syntax_rules[syntax_index];
         if (rule->is_expression && custom_expression_matches(parser, rule->pattern))
@@ -416,6 +507,19 @@ static int parse_primary(Parser *parser, ZSharpFunction *function) {
         int qualified = zsharp_token_equals(&token, "number") ||
                         zsharp_token_equals(&token, "var");
         advance_token(parser);
+        if (zsharp_token_equals(&token, "Attr") && parser->member_room != NULL &&
+            parser->current.type == ZTOKEN_LEFT_BRACKET && has_room_attribute_declaration(parser)) {
+            advance_token(parser);
+            name = consume_name(parser, "an attribute field name");
+            if (name == NULL) return 0;
+            if (!consume_type(parser, ZTOKEN_RIGHT_BRACKET, "']' after the attribute field") ||
+                (instruction = emit(parser, function, ZOP_LOAD_ATTR)) == NULL) {
+                free(name);
+                return 0;
+            }
+            instruction->operand = name;
+            return parse_value_postfix(parser, function);
+        }
         if (zsharp_token_equals(&token, "Speech") ||
             zsharp_token_equals(&token, "Microphone") ||
             zsharp_token_equals(&token, "Speaker") ||
@@ -427,25 +531,51 @@ static int parse_primary(Parser *parser, ZSharpFunction *function) {
         }
         if (zsharp_token_equals(&token, "JSON") &&
             match_type(parser, ZTOKEN_DOT)) {
-            char *schema_name;
+            char *schema_name = NULL;
             ZSharpOpCode operation;
+            int flexible = 0;
+            ZSharpLexer lookahead;
             if (match_word(parser, "load")) operation = ZOP_JSON_LOAD;
             else if (match_word(parser, "parse")) operation = ZOP_JSON_PARSE;
+            else if (match_word(parser, "parseFlexible")) {
+                operation = ZOP_JSON_PARSE;
+                flexible = 1;
+            } else if (match_word(parser, "stringify")) operation = ZOP_JSON_STRINGIFY;
             else {
-                fail_at(parser, &parser->current, "expected 'load' or 'parse' after JSON.");
+                fail_at(parser, &parser->current,
+                        "expected JSON.load, JSON.parse, JSON.parseFlexible, or JSON.stringify");
                 return 0;
             }
             if (!consume_type(parser, ZTOKEN_LEFT_PAREN,
-                    operation == ZOP_JSON_LOAD ? "'(' after JSON.load"
-                                               : "'(' after JSON.parse")) return 0;
-            schema_name = consume_name(parser, "a JSON schema name");
-            if (schema_name == NULL ||
-                !consume_type(parser, ZTOKEN_COMMA,
-                              "',' after the JSON schema") ||
-                !parse_expression(parser, function) ||
-                !consume_type(parser, ZTOKEN_RIGHT_PAREN,
-                    operation == ZOP_JSON_LOAD ? "')' after the JSON path"
-                                               : "')' after the JSON text")) {
+                              "'(' after the JSON operation")) return 0;
+            lookahead = parser->lexer;
+            if (flexible || (operation != ZOP_JSON_STRINGIFY &&
+                parser->current.type == ZTOKEN_IDENTIFIER &&
+                zsharp_lexer_next(&lookahead).type == ZTOKEN_COMMA)) {
+                schema_name = consume_name(parser, "a JSON schema name");
+                if (schema_name == NULL ||
+                    !consume_type(parser, ZTOKEN_COMMA, "',' after the JSON schema")) {
+                    free(schema_name);
+                    return 0;
+                }
+            } else if (operation != ZOP_JSON_STRINGIFY) {
+                schema_name = zsharp_copy_text("", 0);
+                if (schema_name == NULL) return 0;
+            }
+            if (flexible) {
+                size_t length = strlen(schema_name);
+                char *name = malloc(length + 2);
+                if (name == NULL) {
+                    free(schema_name);
+                    return 0;
+                }
+                name[0] = '?';
+                memcpy(name + 1, schema_name, length + 1);
+                free(schema_name);
+                schema_name = name;
+            }
+            if (!parse_expression(parser, function) ||
+                !consume_type(parser, ZTOKEN_RIGHT_PAREN, "')' after the JSON argument")) {
                 free(schema_name);
                 return 0;
             }
@@ -569,12 +699,18 @@ static int parse_primary(Parser *parser, ZSharpFunction *function) {
                        method != NULL && strcmp(method, "max") == 0 ? 7 :
                        method != NULL && strcmp(method, "radians") == 0 ? 8 :
                        method != NULL && strcmp(method, "degrees") == 0 ? 9 :
-                       method != NULL && strcmp(method, "pow") == 0 ? 10 : 0;
-            uint32_t arguments = kind == 6 || kind == 7 || kind == 10 ? 2u : 1u;
+                       method != NULL && strcmp(method, "pow") == 0 ? 10 :
+                       method != NULL && strcmp(method, "asin") == 0 ? ZMATH_ASIN :
+                       method != NULL && strcmp(method, "acos") == 0 ? ZMATH_ACOS :
+                       method != NULL && strcmp(method, "atan") == 0 ? ZMATH_ATAN :
+                       method != NULL && strcmp(method, "atan2") == 0 ? ZMATH_ATAN2 : 0;
+            uint32_t arguments = kind == 6 || kind == 7 || kind == 10 ||
+                                 kind == ZMATH_ATAN2 ? 2u : 1u;
             free(method);
             if (kind == 0) {
                 fail_at(parser, &token,
-                        "Math supports sin, cos, tan, sqrt, abs, min, max, radians, degrees, or pow");
+                        "Math supports sin, cos, tan, sqrt, abs, min, max, radians, degrees, "
+                        "pow, asin, acos, atan, or atan2");
                 return 0;
             }
             if (!consume_type(parser, ZTOKEN_LEFT_PAREN,
@@ -824,11 +960,17 @@ static int parse_expression(Parser *parser, ZSharpFunction *function) {
 static int parse_print(Parser *parser, ZSharpFunction *function) {
     int update = 0;
     if (!consume_type(parser, ZTOKEN_LEFT_PAREN, "'(' after 'Print'") ||
-        !parse_expression(parser, function) ||
-        !consume_type(parser, ZTOKEN_RIGHT_PAREN,
-                      "')' after the Print value")) {
+        !parse_expression(parser, function)) {
         return 0;
     }
+    if (parser->mod_definition && parser->member_room != NULL &&
+        parser->member_room->is_mod && match_type(parser, ZTOKEN_COMMA)) {
+        return consume_word(parser, "error") &&
+               consume_type(parser, ZTOKEN_RIGHT_PAREN, "')' after the error mode") &&
+               consume_type(parser, ZTOKEN_COLON, "':' after the Print statement") &&
+               emit(parser, function, ZOP_THROW) != NULL;
+    }
+    if (!consume_type(parser, ZTOKEN_RIGHT_PAREN, "')' after the Print value")) return 0;
     if (match_type(parser, ZTOKEN_DOT)) {
         if (!consume_word(parser, "update")) return 0;
         update = 1;
@@ -2062,7 +2204,7 @@ static int parse_if(Parser *parser, ZSharpFunction *function) {
     return 1;
 }
 
-static int parse_loop(Parser *parser, ZSharpFunction *function) {
+static int parse_loop(Parser *parser, ZSharpFunction *function, int watching_scene) {
     LoopContext *context;
     ZSharpInstruction *jump;
     size_t loop_end;
@@ -2072,10 +2214,18 @@ static int parse_loop(Parser *parser, ZSharpFunction *function) {
         fail_at(parser, &parser->current, "loops are nested too deeply");
         return 0;
     }
+    if (watching_scene && parser->watching_scene) {
+        fail_at(parser, &parser->current, "OnSceneChange blocks cannot be nested");
+        return 0;
+    }
+    if (watching_scene && !emit(parser, function, ZOP_SCENE_WATCH)) return 0;
     context = &parser->loops[parser->loop_depth++];
     memset(context, 0, sizeof(*context));
     context->start_index = function->instruction_count;
-    parsed = parse_statement_block(parser, function);
+    if (watching_scene) parser->watching_scene = 1;
+    parsed = (!watching_scene || emit(parser, function, ZOP_SCENE_WAIT)) &&
+             parse_statement_block(parser, function);
+    if (watching_scene) parser->watching_scene = 0;
     if (!parsed) {
         free(context->destroy_jumps);
         parser->loop_depth--;
@@ -2533,10 +2683,11 @@ static int parse_network(Parser *parser,ZSharpFunction *function,int produces_va
         if(produces_value){free(method);fail_at(parser,&token,"HTTP.request is a statement");return 0;}
         while(parser->current.type!=ZTOKEN_RIGHT_PAREN && !parser->failed) {
             char *field=consume_name(parser,"an HTTP request field");
-            const char *known[]={"name","method","url","body","timeout","headers","onResponse","onError"};
+            const char *known[]={"name","method","url","body","timeout","headers","onResponse","onError",
+                                 "bodyHex","responseEncoding","redirect","credentials"};
             int k=-1;
             if(!field){free(method);return 0;}
-            for(i=0;i<8;i++)if(!strcmp(field,known[i]))k=(int)i;
+            for(i=0;i<sizeof(known)/sizeof(known[0]);i++)if(!strcmp(field,known[i]))k=(int)i;
             if(k<0 || (fields&(1u<<k))){free(field);free(method);fail_at(parser,&token,"unknown or duplicate HTTP field");return 0;}
             fields|=1u<<k;
             if(!net_push(parser,function,field)){free(field);free(method);return 0;}
@@ -2570,6 +2721,9 @@ static int parse_network(Parser *parser,ZSharpFunction *function,int produces_va
         }
         if(!(fields&(1u<<2)) || !(fields&(1u<<6)) || !(fields&(1u<<7))) {
             free(method);fail_at(parser,&token,"HTTP.request requires url, onResponse and onError");return 0;
+        }
+        if ((fields & (1u << 3)) && (fields & (1u << 8))) {
+            free(method);fail_at(parser,&token,"HTTP.request accepts either body or bodyHex");return 0;
         }
     } else {
         int callback=!http && (!strcmp(method,"callback") || !strcmp(method,"connected") || !strcmp(method,"error") || !strcmp(method,"closed"));
@@ -2671,7 +2825,345 @@ static int parse_system(Parser *parser, ZSharpFunction *function,
     return instruction->operand != NULL;
 }
 
+static int parse_multiplayer(Parser *parser, ZSharpFunction *function,
+                             int produces_value) {
+    const ZSharpRoom *room = parser->member_room;
+    const ZSharpMultiplayerMethod *method = NULL;
+    ZSharpInstruction *instruction;
+    ZSharpToken operation_token;
+    int32_t operation;
+    size_t import_index = 0;
+    uint32_t count = 0;
+
+    if (room != NULL) {
+        while (import_index < room->import_count &&
+               strcmp(room->imports[import_index].path, "ZSharp.Multiplayer") != 0)
+            import_index++;
+    }
+    if (room == NULL || import_index == room->import_count) {
+        fail_at(parser, &parser->current,
+                "Multiplayer requires import ZSharp.Multiplayer()");
+        return 0;
+    }
+
+    advance_token(parser);
+    if (!consume_type(parser, ZTOKEN_DOT, "'.' after Multiplayer")) return 0;
+    operation_token = parser->current;
+    for (operation = ZMULTIPLAYER_HOST;
+         (method = zsharp_multiplayer_method(operation)) != NULL;
+         operation++) {
+        if (zsharp_token_equals(&operation_token, method->name)) break;
+    }
+    if (method == NULL) {
+        fail_at(parser, &operation_token, "unknown Multiplayer operation '%.*s'",
+                (int)operation_token.length, operation_token.start);
+        return 0;
+    }
+    advance_token(parser);
+    if (!consume_type(parser, ZTOKEN_LEFT_PAREN,
+                      "'(' after the Multiplayer operation")) return 0;
+    if (parser->current.type != ZTOKEN_RIGHT_PAREN) {
+        do {
+            if (count == method->maximum_arguments) {
+                fail_at(parser, &operation_token, "too many arguments for Multiplayer.%s",
+                        method->name);
+                return 0;
+            }
+            if (!parse_expression(parser, function)) return 0;
+            count++;
+        } while (match_type(parser, ZTOKEN_COMMA));
+    }
+    if (count < method->minimum_arguments) {
+        fail_at(parser, &operation_token, "too few arguments for Multiplayer.%s",
+                method->name);
+        return 0;
+    }
+    if (!consume_type(parser, ZTOKEN_RIGHT_PAREN,
+                      "')' after the Multiplayer arguments") ||
+        (!produces_value && !consume_type(parser, ZTOKEN_COLON,
+                      "':' after the Multiplayer statement"))) return 0;
+    instruction = emit(parser, function, ZOP_MULTIPLAYER);
+    if (instruction == NULL) return 0;
+    instruction->number_operand = operation;
+    instruction->argument_count = count;
+    instruction->index_operand = (uint32_t)produces_value;
+    return 1;
+}
+
+static int parse_web(Parser *parser, ZSharpFunction *function, int expression) {
+    ZSharpToken token = parser->current;
+    char name[64], *method;
+    const ZSharpWebOperation *operation;
+    size_t count = 0;
+    ZSharpInstruction *instruction;
+    advance_token(parser);
+    if (!consume_type(parser, ZTOKEN_DOT, "'.' after the API name")) return 0;
+    method = consume_name(parser, "an API method");
+    if (!method) return 0;
+    snprintf(name, sizeof(name), "%.*s.%s", (int)token.length, token.start, method);
+    free(method);
+    operation = zsharp_web_operation(name);
+    if (!operation || (operation->result == WEB_VOID && expression)) {
+        fail_at(parser, &token, "invalid API method in this context: %s", name);
+        return 0;
+    }
+    if (!consume_type(parser, ZTOKEN_LEFT_PAREN, "'(' after the API method")) return 0;
+    if (parser->current.type != ZTOKEN_RIGHT_PAREN) {
+        do {
+            if (count == operation->maximum) {
+                fail_at(parser, &token, "too many arguments for %s", name);
+                return 0;
+            }
+            if ((!strcmp(name, "Server.route") && count == 2) ||
+                (!strcmp(name, "Server.middleware") && count == 0)) {
+                if (!net_callback(parser, function)) return 0;
+            } else if (!parse_expression(parser, function)) return 0;
+            ++count;
+        } while (match_type(parser, ZTOKEN_COMMA));
+    }
+    if (count < operation->minimum) {
+        fail_at(parser, &token, "too few arguments for %s", name);
+        return 0;
+    }
+    if (!consume_type(parser, ZTOKEN_RIGHT_PAREN, "')' after API arguments") ||
+        (!expression && !consume_type(parser, ZTOKEN_COLON, "':' after the API call"))) return 0;
+    instruction = emit(parser, function, ZOP_WEB);
+    if (!instruction) return 0;
+    instruction->operand = zsharp_copy_text(name, strlen(name));
+    instruction->argument_count = (uint32_t)count;
+    instruction->number_operand = expression;
+    return instruction->operand != NULL;
+}
+
+static int parse_try(Parser *parser, ZSharpFunction *function) {
+    size_t begin = function->instruction_count;
+    size_t catch_at = 0, finally_at = 0;
+    ZSharpInstruction *instruction;
+    if (!emit(parser, function, ZOP_TRY) || !parse_statement_block(parser, function)) return 0;
+    if (match_word(parser, "catch")) {
+        char *name;
+        if (!consume_type(parser, ZTOKEN_LEFT_BRACKET, "'[' after catch")) return 0;
+        name = consume_name(parser, "a catch error name");
+        if (!name) return 0;
+        catch_at = function->instruction_count;
+        instruction = emit(parser, function, ZOP_TRY_CATCH);
+        if (!instruction) { free(name); return 0; }
+        instruction->operand = name;
+        if (!consume_type(parser, ZTOKEN_RIGHT_BRACKET, "']' after catch name") ||
+            !parse_statement_block(parser, function)) return 0;
+    }
+    if (match_word(parser, "finally")) {
+        finally_at = function->instruction_count;
+        if (!emit(parser, function, ZOP_TRY_FINALLY) || !parse_statement_block(parser, function)) return 0;
+    }
+    if (!catch_at && !finally_at) {
+        fail_at(parser, &parser->current, "try requires catch or finally");
+        return 0;
+    }
+    if (function->instruction_count >= INT32_MAX || !emit(parser, function, ZOP_TRY_END)) return 0;
+    instruction = &function->instructions[begin];
+    instruction->index_operand = (uint32_t)catch_at;
+    instruction->argument_count = (uint32_t)finally_at;
+    instruction->number_operand = (int32_t)(function->instruction_count - 1);
+    return 1;
+}
+
+static int is_mod_call(const Parser *parser, const char *name) {
+    ZSharpLexer lookahead = parser->lexer;
+    if (!zsharp_token_equals(&parser->current, "Mod") ||
+        zsharp_lexer_next(&lookahead).type != ZTOKEN_DOT) return 0;
+    ZSharpToken method = zsharp_lexer_next(&lookahead);
+    return zsharp_token_equals(&method, name) &&
+           zsharp_lexer_next(&lookahead).type == ZTOKEN_LEFT_PAREN;
+}
+
+static int parse_mod_run(Parser *parser, ZSharpFunction *function) {
+    const ZSharpRoom *room = parser->member_room;
+    ZSharpInstruction *instruction;
+    size_t index = 0;
+    while (room != NULL && index < room->import_count &&
+           strcmp(room->imports[index].path, "ZSharp.Mod") != 0) ++index;
+    if (room == NULL || index == room->import_count) {
+        fail_at(parser, &parser->current, "Mod.run requires import ZSharp.Mod()");
+        return 0;
+    }
+    advance_token(parser);
+    advance_token(parser);
+    advance_token(parser);
+    if (!consume_type(parser, ZTOKEN_LEFT_PAREN, "'(' after Mod.run") ||
+        !parse_expression(parser, function) ||
+        !consume_type(parser, ZTOKEN_COMMA, "',' after the mod ID") ||
+        !parse_expression(parser, function) ||
+        !consume_type(parser, ZTOKEN_RIGHT_PAREN, "')' after Mod.run arguments") ||
+        !consume_type(parser, ZTOKEN_COLON, "':' after Mod.run")) return 0;
+    instruction = emit(parser, function, ZOP_MOD_RUN);
+    if (!instruction) return 0;
+    instruction->argument_count = 2;
+    return 1;
+}
+
+static int parse_mod_feed_text(Parser *parser, ZSharpFunction *function,
+                               const char *description) {
+    ZSharpToken token = parser->current;
+    ZSharpInstruction *instruction;
+    if (!consume_type(parser, ZTOKEN_STRING, description)) return 0;
+    instruction = emit(parser, function, ZOP_PUSH_TEXT);
+    if (instruction == NULL) return 0;
+    instruction->operand = decode_text(parser, &token);
+    return instruction->operand != NULL;
+}
+
+static int parse_mod_feed_field_value(Parser *parser, ZSharpFunction *function) {
+    ZSharpToken token = parser->current;
+    if (token.type == ZTOKEN_STRING)
+        return parse_mod_feed_text(parser, function, "quoted text");
+    if (token.type == ZTOKEN_NUMBER || token.type == ZTOKEN_MINUS) {
+        char *number;
+        ZSharpInstruction *instruction;
+        if (!consume_signed_number_text(parser, &number)) return 0;
+        instruction = emit(parser, function, ZOP_PUSH_NUMBER);
+        if (instruction == NULL) {
+            free(number);
+            return 0;
+        }
+        instruction->operand = number;
+        return 1;
+    }
+    if (zsharp_token_equals(&token, "alive") || zsharp_token_equals(&token, "dead")) {
+        ZSharpInstruction *instruction = emit(parser, function, ZOP_PUSH_STATUS);
+        if (instruction == NULL) return 0;
+        instruction->number_operand = zsharp_token_equals(&token, "alive");
+        advance_token(parser);
+        return 1;
+    }
+    if (match_word(parser, "null")) return emit(parser, function, ZOP_PUSH_NULL) != NULL;
+    fail_at(parser, &token, "expected a literal Mod.feed field value");
+    return 0;
+}
+
+static int set_mod_feed_count(Parser *parser, ZSharpFunction *function,
+                              size_t instruction_index, unsigned count) {
+    char text[16];
+    ZSharpInstruction *instruction = &function->instructions[instruction_index];
+    (void)snprintf(text, sizeof(text), "%u", count);
+    instruction->operand = zsharp_copy_text(text, strlen(text));
+    if (instruction->operand != NULL) return 1;
+    fail_at(parser, &parser->current, "out of memory");
+    return 0;
+}
+
+static int parse_mod_feed_groups(Parser *parser, ZSharpFunction *function) {
+    size_t paths_index = function->instruction_count;
+    unsigned paths = 0;
+    unsigned groups = 0;
+    unsigned fields = 0;
+    if (!emit(parser, function, ZOP_PUSH_NUMBER)) return 0;
+    do {
+        if (paths == ZSHARP_MOD_FEED_LIMIT) {
+            fail_at(parser, &parser->current, "Mod.feed accepts at most %u script paths",
+                    ZSHARP_MOD_FEED_LIMIT);
+            return 0;
+        }
+        if (!parse_mod_feed_text(parser, function, "a quoted Mod.feed script path"))
+            return 0;
+        ++paths;
+    } while (match_type(parser, ZTOKEN_COMMA));
+    if (!consume_type(parser, ZTOKEN_RIGHT_BRACKET, "']' after Mod.feed script paths") ||
+        !set_mod_feed_count(parser, function, paths_index, paths)) return 0;
+    while (match_type(parser, ZTOKEN_COMMA)) {
+        size_t fields_index;
+        unsigned group_fields = 0;
+        if (groups == ZSHARP_MOD_FEED_LIMIT) {
+            fail_at(parser, &parser->current, "Mod.feed accepts at most %u script groups",
+                    ZSHARP_MOD_FEED_LIMIT);
+            return 0;
+        }
+        ++groups;
+        if (!consume_type(parser, ZTOKEN_LEFT_BRACKET, "'[' at the start of a Mod.feed script group") ||
+            !parse_mod_feed_text(parser, function, "a quoted Mod.feed script path")) return 0;
+        fields_index = function->instruction_count;
+        if (!emit(parser, function, ZOP_PUSH_NUMBER)) return 0;
+        while (match_type(parser, ZTOKEN_COMMA)) {
+            if (fields == ZSHARP_MOD_FEED_LIMIT) {
+                fail_at(parser, &parser->current, "Mod.feed accepts at most %u fields",
+                        ZSHARP_MOD_FEED_LIMIT);
+                return 0;
+            }
+            if (!parse_mod_feed_text(parser, function, "a quoted Mod.feed field name") ||
+                !consume_type(parser, ZTOKEN_COLON, "':' after the Mod.feed field name") ||
+                !parse_mod_feed_field_value(parser, function)) return 0;
+            ++group_fields;
+            ++fields;
+        }
+        if (!consume_type(parser, ZTOKEN_RIGHT_BRACKET, "']' after Mod.feed script fields") ||
+            !set_mod_feed_count(parser, function, fields_index, group_fields)) return 0;
+    }
+    return 1;
+}
+
+static int parse_mod_feed(Parser *parser, ZSharpFunction *function) {
+    ZSharpInstruction *instruction;
+    ZSharpOpCode op = ZOP_MOD_FEED;
+    uint32_t count = 0;
+    if (parser->member_room == NULL || !parser->member_room->is_mod) {
+        fail_at(parser, &parser->current, "Mod.feed requires a room[Mod]");
+        return 0;
+    }
+    advance_token(parser);
+    advance_token(parser);
+    advance_token(parser);
+    if (!consume_type(parser, ZTOKEN_LEFT_PAREN, "'(' after Mod.feed")) return 0;
+    if (match_type(parser, ZTOKEN_LEFT_BRACKET)) {
+        size_t first = function->instruction_count;
+        if (!parse_mod_feed_groups(parser, function)) return 0;
+        count = (uint32_t)(function->instruction_count - first);
+        op = ZOP_MOD_FEED_GROUPED;
+    } else if (parser->current.type != ZTOKEN_RIGHT_PAREN) {
+        do {
+            if (count >= ZSHARP_MOD_FEED_LIMIT) {
+                fail_at(parser, &parser->current, "Mod.feed accepts at most %u arguments",
+                        ZSHARP_MOD_FEED_LIMIT);
+                return 0;
+            }
+            if (!parse_expression(parser, function)) return 0;
+            ++count;
+        } while (match_type(parser, ZTOKEN_COMMA));
+    }
+    if (!consume_type(parser, ZTOKEN_RIGHT_PAREN, "')' after Mod.feed arguments") ||
+        !consume_type(parser, ZTOKEN_COLON, "':' after Mod.feed")) return 0;
+    instruction = emit(parser, function, op);
+    if (!instruction) return 0;
+    instruction->argument_count = count;
+    return 1;
+}
+
 static int parse_statement(Parser *parser, ZSharpFunction *function) {
+    if (is_mod_call(parser, "feed")) return parse_mod_feed(parser, function);
+    if (is_mod_call(parser, "run")) return parse_mod_run(parser, function);
+    ZSharpLexer look = parser->lexer;
+    int block = zsharp_lexer_next(&look).type == ZTOKEN_LEFT_PAREN;
+    if (block && match_word(parser, "try")) {
+        int ok;
+        if (parser->try_depth >= 64) {
+            fail_at(parser, &parser->current, "exception blocks are nested too deeply");
+            return 0;
+        }
+        ++parser->try_depth;
+        ok = parse_try(parser, function);
+        --parser->try_depth;
+        return ok;
+    }
+    if (block && match_word(parser, "throw")) {
+        return consume_type(parser, ZTOKEN_LEFT_PAREN, "'(' after throw") &&
+               parse_expression(parser, function) &&
+               consume_type(parser, ZTOKEN_RIGHT_PAREN, "')' after the error") &&
+               consume_type(parser, ZTOKEN_COLON, "':' after throw") &&
+               emit(parser, function, ZOP_THROW) != NULL;
+    }
+    if (is_web_call(parser)) return parse_web(parser, function, 0);
+    if (match_word(parser, "OnSceneChange")) return parse_loop(parser, function, 1);
+    if (is_multiplayer_call(parser))
+        return parse_multiplayer(parser, function, 0);
     if (zsharp_token_equals(&parser->current, "Speech") ||
         zsharp_token_equals(&parser->current, "Microphone") ||
         zsharp_token_equals(&parser->current, "Speaker") ||
@@ -2824,7 +3316,7 @@ static int parse_statement(Parser *parser, ZSharpFunction *function) {
             return consume_word(parser, "end") &&
                    parse_loop_end(parser, function);
         }
-        return parse_loop(parser, function);
+        return parse_loop(parser, function, 0);
     }
     if (match_word(parser, "continue")) return parse_continue(parser, function);
     if (match_word(parser, "wait") || match_word(parser, "delay"))
@@ -2886,6 +3378,77 @@ static int parse_parameters(Parser *parser, ZSharpFunction *function,
                         "']' after the parameters");
 }
 
+static void cache_hash_text(ZSharpSha256 *hash, const char *value) {
+    const unsigned char present = value != NULL;
+    zsharp_sha256_update(hash, &present, sizeof(present));
+    if (value != NULL) zsharp_sha256_update(hash, value, strlen(value) + 1);
+}
+
+static void cache_hash_count(ZSharpSha256 *hash, size_t value) {
+    unsigned char encoded[8];
+    uint64_t number = value;
+    for (size_t i = 0; i < sizeof(encoded); i++)
+        encoded[i] = (unsigned char)(number >> (i * 8));
+    zsharp_sha256_update(hash, encoded, sizeof(encoded));
+}
+
+static int function_cache_key(const Parser *parser, const ZSharpRoom *room,
+                              const ZSharpFunction *function, ZSharpLexer *end,
+                              char key[ZSHARP_SHA256_SIZE * 2 + 1]) {
+    enum { minimum_cached_body = 1024 };
+    ZSharpSha256 hash;
+    unsigned char digest[ZSHARP_SHA256_SIZE];
+    const char *start = parser->current.start;
+    size_t depth = 1;
+
+    if (parser->current.type != ZTOKEN_LEFT_PAREN) return 0;
+    *end = parser->lexer;
+    while (depth != 0) {
+        ZSharpToken next = zsharp_lexer_next(end);
+        if (next.type == ZTOKEN_LEFT_PAREN) depth++;
+        if (next.type == ZTOKEN_RIGHT_PAREN) depth--;
+        if (next.type == ZTOKEN_ERROR || next.type == ZTOKEN_EOF ||
+            zsharp_token_equals(&next, "Attr") ||
+            zsharp_token_equals(&next, "Browser") ||
+            zsharp_token_equals(&next, "JavaScript") ||
+            zsharp_token_equals(&next, "CSS")) return 0;
+    }
+    /* Cache I/O costs more than lowering a short function. */
+    if ((size_t)(end->current - start) < minimum_cached_body) return 0;
+    zsharp_sha256_init(&hash);
+    cache_hash_text(&hash, "zsharp-function-body-v1");
+    cache_hash_text(&hash, parser->source_name);
+    cache_hash_text(&hash, room->qualified_name);
+    cache_hash_count(&hash, room->visibility);
+    cache_hash_count(&hash, room->is_horde);
+    cache_hash_count(&hash, room->is_mod);
+    cache_hash_count(&hash, parser->mod_definition);
+    cache_hash_text(&hash, function->name);
+    cache_hash_count(&hash, function->is_public);
+    cache_hash_count(&hash, function->disable_auto_run);
+    cache_hash_count(&hash, function->return_type);
+    cache_hash_count(&hash, function->parameter_count);
+    for (size_t i = 0; i < function->parameter_count; i++) {
+        const ZSharpParameter *parameter = &function->parameters[i];
+        cache_hash_count(&hash, parameter->type);
+        cache_hash_text(&hash, parameter->name);
+        cache_hash_text(&hash, parameter->object_type);
+    }
+    /* Lowering checks imports and whether an earlier room variable is a known
+       callback alias. Later members and cross-file semantics are validated on
+       the complete program by the package builder. */
+    cache_hash_count(&hash, room->import_count);
+    for (size_t i = 0; i < room->import_count; i++)
+        cache_hash_text(&hash, room->imports[i].path);
+    cache_hash_count(&hash, room->variable_count);
+    for (size_t i = 0; i < room->variable_count; i++)
+        cache_hash_text(&hash, room->variables[i].name);
+    zsharp_sha256_update(&hash, start, (size_t)(end->current - start));
+    zsharp_sha256_final(&hash, digest);
+    zsharp_hash_hex(digest, key);
+    return 1;
+}
+
 static int parse_function_after_name(Parser *parser, ZSharpRoom *room,
                                      int is_public, char *name,
                                      ZSharpReturnType return_type,
@@ -2902,8 +3465,28 @@ static int parse_function_after_name(Parser *parser, ZSharpRoom *room,
     if (strncmp(name, "__zsharp_c_init_", 16) == 0) {
         fail_at(parser, &parser->current, "function names beginning __zsharp_c_init_ are reserved"); return 0;
     }
-    return parse_parameters(parser, function, allow_dr) &&
-           parse_statement_block(parser, function);
+    if (!parse_parameters(parser, function, allow_dr)) return 0;
+    if (parser->function_cache != NULL && !parser->failed) {
+        const ZSharpFunctionCache *cache = parser->function_cache;
+        ZSharpLexer end;
+        char key[ZSHARP_SHA256_SIZE * 2 + 1];
+        if (function_cache_key(parser, room, function, &end, key)) {
+            if (cache->load(cache->data, key, function)) {
+                parser->lexer = end;
+                advance_token(parser);
+                return !parser->failed;
+            }
+            if (!parse_statement_block(parser, function)) return 0;
+            if (!parser->failed && cache->store != NULL) {
+                ZSharpToken next = zsharp_lexer_next(&end);
+                if (next.start == parser->current.start &&
+                    next.type == parser->current.type)
+                    cache->store(cache->data, key, function);
+            }
+            return !parser->failed;
+        }
+    }
+    return parse_statement_block(parser, function);
 }
 
 static int parse_number_array_member(Parser *parser, ZSharpRoom *room,
@@ -3391,6 +3974,7 @@ static int parse_json_schema_fields(Parser *parser, ZSharpJsonField **fields,
         ZSharpJsonField *field;
         ZSharpValueType type;
         size_t index;
+        int optional;
         if (name == NULL ||
             !consume_type(parser, ZTOKEN_COLON,
                           "':' after the JSON field name")) {
@@ -3405,14 +3989,18 @@ static int parse_json_schema_fields(Parser *parser, ZSharpJsonField **fields,
                 return 0;
             }
         }
+        optional = match_word(parser, "optional");
         if (match_word(parser, "text")) type = ZVALUE_TEXT;
         else if (match_word(parser, "number")) type = ZVALUE_NUMBER;
-        else if (match_word(parser, "status")) type = ZVALUE_STATUS;
+        else if (match_word(parser, "status") || match_word(parser, "boolean")) type = ZVALUE_STATUS;
+        else if (match_word(parser, "null")) type = ZVALUE_NULL;
+        else if (match_word(parser, "any")) type = ZVALUE_JSON_ANY;
+        else if (match_word(parser, "array")) type = ZVALUE_JSON_ARRAY;
         else if (match_type(parser, ZTOKEN_LEFT_BRACKET)) type = ZVALUE_OBJECT;
         else {
             fail_at(parser, &parser->current,
-                    "JSON fields must use text, number, status, text(), "
-                    "number(), or a bracketed object");
+                    "expected a JSON field type: text, number, status, null, "
+                    "any, array, text(), number(), or a bracketed object");
             free(name);
             return 0;
         }
@@ -3440,6 +4028,7 @@ static int parse_json_schema_fields(Parser *parser, ZSharpJsonField **fields,
         }
         field->name = name;
         field->type = type;
+        field->optional = optional;
         if (type == ZVALUE_OBJECT &&
             !parse_json_schema_fields(parser, &field->fields,
                                       &field->field_count, depth + 1)) return 0;
@@ -3728,10 +4317,41 @@ static int parse_declaration(Parser *parser, ZSharpRoom *room, int is_public,
     return 1;
 }
 
+static int parse_attribute_fields(Parser *parser, ZSharpRoom *room) {
+    if (room->attribute_field_count != 0) {
+        fail_at(parser, &parser->current, "a room can declare Attr only once");
+        return 0;
+    }
+    if (!consume_type(parser, ZTOKEN_LEFT_BRACKET, "'[' after Attr")) return 0;
+    do {
+        ZSharpToken key_token = parser->current;
+        char **fields;
+        char *key = consume_name(parser, "an attribute field name");
+        if (key == NULL) return 0;
+        if (room->attribute_field_count >= ZSHARP_ATTR_MAX_FIELDS ||
+            zsharp_room_has_attribute(room, key)) {
+            fail_at(parser, &key_token, "too many or duplicate Attr fields: '%s'", key);
+            free(key);
+            return 0;
+        }
+        fields = realloc(room->attribute_fields, (room->attribute_field_count + 1) * sizeof(*fields));
+        if (fields == NULL) {
+            fail_at(parser, &key_token, "out of memory");
+            free(key);
+            return 0;
+        }
+        room->attribute_fields = fields;
+        room->attribute_fields[room->attribute_field_count++] = key;
+    } while (match_type(parser, ZTOKEN_COMMA));
+    return consume_type(parser, ZTOKEN_RIGHT_BRACKET, "']' after Attr fields") &&
+           consume_type(parser, ZTOKEN_COLON, "':' after the Attr declaration");
+}
+
 static int parse_member(Parser *parser, ZSharpRoom *room) {
     /* File-only access is enforced on the containing room. Members in that
      * room may be shared with other rooms in the same file by default. */
     int is_public = room->visibility != ZVISIBILITY_SILENT;
+    int noticed = zsharp_token_equals(&parser->current, "noticed");
     int is_horde;
     int parsed = 0;
     size_t variable_count;
@@ -3751,6 +4371,14 @@ static int parse_member(Parser *parser, ZSharpRoom *room) {
         if (!parse_visibility(parser, &is_public)) return 0;
     }
     parser->member_room = room;
+    if (noticed && zsharp_token_equals(&parser->current, "Attr")) {
+        ZSharpLexer next = parser->lexer;
+        if (zsharp_lexer_next(&next).type == ZTOKEN_LEFT_BRACKET) {
+            advance_token(parser);
+            parser->room_attribute_kind = 1;
+            return parse_attribute_fields(parser, room);
+        }
+    }
     is_horde = match_word(parser, "horde");
     if (room->is_horde && !is_horde) {
         fail_at(parser, &parser->current,
@@ -4835,12 +5463,16 @@ static int parse_room(Parser *parser, ZSharpProgram *program,
                       const char *parent_qualified_name) {
     ZSharpVisibility visibility = ZVISIBILITY_FILE;
     int is_horde;
+    int is_mod = 0;
     char *parent_copy = NULL;
     char *room_name;
     char *qualified_name;
     size_t qualified_length;
     size_t room_index;
     ZSharpRoom *room;
+    ZSharpLexer room_body_lexer;
+    ZSharpToken first_room_token;
+    int attribute_kind = 0;
     if (parent_qualified_name != NULL) {
         parent_copy = zsharp_copy_text(parent_qualified_name,
                                        strlen(parent_qualified_name));
@@ -4859,6 +5491,14 @@ static int parse_room(Parser *parser, ZSharpProgram *program,
         free(parent_copy);
         return 0;
     }
+    if (match_type(parser, ZTOKEN_LEFT_BRACKET)) {
+        if (!consume_word(parser, "Mod") ||
+            !consume_type(parser, ZTOKEN_RIGHT_BRACKET, "']' after the room type")) {
+            free(parent_copy);
+            return 0;
+        }
+        is_mod = 1;
+    }
     room = zsharp_program_add_room(program);
     if (room == NULL) {
         free(parent_copy);
@@ -4868,6 +5508,7 @@ static int parse_room(Parser *parser, ZSharpProgram *program,
     room_index = program->room_count - 1;
     room->visibility = visibility;
     room->is_horde = is_horde;
+    room->is_mod = is_mod;
     room->parent_name = parent_copy;
     room_name = consume_name(parser, "a room name");
     room = &program->rooms[room_index];
@@ -4895,6 +5536,8 @@ static int parse_room(Parser *parser, ZSharpProgram *program,
                       "'(' before the room body")) {
         return 0;
     }
+    room_body_lexer = parser->lexer;
+    first_room_token = parser->current;
     while (!parser->failed && parser->current.type != ZTOKEN_RIGHT_PAREN &&
            parser->current.type != ZTOKEN_EOF) {
         room = &program->rooms[room_index];
@@ -4909,28 +5552,47 @@ static int parse_room(Parser *parser, ZSharpProgram *program,
                    zsharp_token_equals(&parser->current, "loop") ||
                    zsharp_token_equals(&parser->current, "continue") ||
                    zsharp_token_equals(&parser->current, "wait") ||
-                   zsharp_token_equals(&parser->current, "delay")) {
+                   zsharp_token_equals(&parser->current, "delay") ||
+                   is_mod_call(parser, "feed") || is_mod_call(parser, "run")) {
             fail_at(parser, &parser->current,
                     "executable statements must be inside a brain function; "
                     "for startup code, declare 'noticed brain Start[]'");
             return 0;
-        } else if (!parse_member(parser, room)) {
-            return 0;
+        } else {
+            parser->room_body_lexer = room_body_lexer;
+            parser->first_room_token = first_room_token;
+            parser->room_attribute_kind = attribute_kind;
+            if (!parse_member(parser, room)) return 0;
+            attribute_kind = parser->room_attribute_kind;
+        }
+    }
+    room = &program->rooms[room_index];
+    for (size_t i = 0; room->attribute_field_count != 0 && i < room->function_count; i++) {
+        ZSharpFunction *function = &room->functions[i];
+        for (size_t j = 0; j < function->instruction_count; j++) {
+            ZSharpInstruction *instruction = &function->instructions[j];
+            if (instruction->op == ZOP_LOAD_ATTR &&
+                !zsharp_room_has_attribute(room, instruction->operand)) {
+                fail_at(parser, &parser->current, "Attr field '%s' is not declared in room '%s'",
+                        instruction->operand, room->name);
+                return 0;
+            }
         }
     }
     return consume_type(parser, ZTOKEN_RIGHT_PAREN, "')' after the room body");
 }
 
-int zsharp_parse_source_with_syntax(
+static int parse_source(
     const char *source, const char *source_name, ZSharpProgram *program,
     ZSharpDiagnostic *diagnostic, const ZSharpCustomSyntaxRule *rules,
-    size_t rule_count) {
+    size_t rule_count, const ZSharpFunctionCache *cache) {
     Parser parser;
     memset(&parser, 0, sizeof(parser));
     memset(diagnostic, 0, sizeof(*diagnostic));
     parser.diagnostic = diagnostic;
     parser.syntax_rules = rules;
     parser.syntax_rule_count = rule_count;
+    parser.function_cache = cache != NULL && cache->load != NULL ? cache : NULL;
     parser.source_name = source_name;
     zsharp_program_init(program);
     program->source_name = zsharp_copy_text(source_name, strlen(source_name));
@@ -4953,9 +5615,12 @@ int zsharp_parse_source_with_syntax(
             program->script_type = ZSCRIPT_WINDOW;
         } else if (match_word(&parser, "achievement")) {
             program->script_type = ZSCRIPT_ACHIEVEMENT;
+        } else if (match_word(&parser, "mod")) {
+            program->script_type = ZSCRIPT_MOD_DEFINITION;
+            parser.mod_definition = 1;
         } else {
             fail_at(&parser, &parser.current,
-                    "expected 'window' or 'achievement' after the script ':'");
+                    "expected 'window', 'achievement', or 'mod' after the script ':'");
         }
     }
     if (!parser.failed && program->script_type == ZSCRIPT_ACHIEVEMENT) {
@@ -4983,6 +5648,20 @@ int zsharp_parse_source_with_syntax(
         return 0;
     }
     return 1;
+}
+
+int zsharp_parse_source_with_syntax(
+    const char *source, const char *source_name, ZSharpProgram *program,
+    ZSharpDiagnostic *diagnostic, const ZSharpCustomSyntaxRule *rules,
+    size_t rule_count) {
+    return parse_source(source, source_name, program, diagnostic, rules,
+                        rule_count, NULL);
+}
+
+int zsharp_parse_source_with_function_cache(
+    const char *source, const char *source_name, ZSharpProgram *program,
+    ZSharpDiagnostic *diagnostic, const ZSharpFunctionCache *cache) {
+    return parse_source(source, source_name, program, diagnostic, NULL, 0, cache);
 }
 
 int zsharp_parse_source(const char *source, const char *source_name,

@@ -1,0 +1,87 @@
+zsharp = type.script:window
+
+noticed Window Startup[] (
+ import ZSharp.Window.*():
+ import pocket_counter.Actions():
+
+ noticed design Design[] (
+  title: "Pocket Counter":
+  width: 360px:
+  height: 520px:
+  background: #122237:
+ )
+
+ noticed text[header] Heading[] (
+  content: "Pocket Counter":
+  color: #B0CDDC:
+  width: 300px:
+  height: 44px:
+  locationX: 0px:
+  locationY: 175px:
+ )
+
+ noticed text[header] Count[] (
+  content: "Count 0":
+  color: #FFFFFF:
+  width: 300px:
+  height: 48px:
+  locationX: 0px:
+  locationY: 98px:
+ )
+
+ noticed button Add[] (
+  text: "+ 1":
+  buttonColor: #187B70:
+  textColor: #FFFFFF:
+  width: 140px:
+  height: 86px:
+  locationX: -76px:
+  locationY: 14px:
+  Click[
+   left: [Actions:Counter:Add]:
+   right: []:
+  ]:
+ )
+
+ noticed button Remove[] (
+  text: "- 1":
+  buttonColor: #285376:
+  textColor: #FFFFFF:
+  width: 140px:
+  height: 86px:
+  locationX: 76px:
+  locationY: 14px:
+  Click[
+   left: [Actions:Counter:Remove]:
+   right: []:
+  ]:
+ )
+
+ noticed button Clear[] (
+  text: "Reset":
+  buttonColor: #344461:
+  textColor: #FFFFFF:
+  width: 292px:
+  height: 56px:
+  locationX: 0px:
+  locationY: -76px:
+  Click[
+   left: [Actions:Counter:Clear]:
+   right: []:
+  ]:
+ )
+
+ noticed button Close[] (
+  text: "Close app":
+  buttonColor: #344461:
+  textColor: #FFFFFF:
+  width: 292px:
+  height: 56px:
+  locationX: 0px:
+  locationY: -150px:
+  Click[
+   left: [Actions:Counter:Close]:
+   right: []:
+  ]:
+ )
+)

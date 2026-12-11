@@ -2,7 +2,9 @@
 
 Z# is a programming language for scripts, desktop apps, and games. Its compiler turns `.zsharp` files into bytecode for the Z# Virtual Machine (ZVM).
 
-**Latest version is:** 1.5.0.0
+**Generation 2 Beta 1 · 2.111.0.0**
+
+On Windows and Linux x86-64, enable **Beta updates** in Z# Hub and select **Check for updates**. The [beta release notes](https://downloads.zsharp.zombieos.com/betas/2.111.0.0-beta.1/RELEASE-NOTES.md) cover the changes and player downloads.
 
 ## Try Z#
 
@@ -39,7 +41,7 @@ Run `zsharp run hello.zsharp` in that folder. You should see `Hello, world!`.
 
 ## Build from source
 
-You'll need CMake 3.20 or newer and a C17 compiler.
+You'll need CMake 3.21 or newer and a compiler that supports the final C23 language mode, such as Clang 18 or GCC 15. For Visual Studio, configure with the LLVM toolset by adding `-T ClangCL`.
 
 ```sh
 cmake -S . -B build
@@ -48,6 +50,15 @@ ctest --test-dir build --output-on-failure
 ```
 
 For Visual Studio and other multi-config generators, add `--config Debug` to the build command and `-C Debug` to CTest.
+
+To build the Gen 2 beta, use this configuration. Keep Gen 2 projects at `ZSharp: [2.0.0.0]:`.
+
+```sh
+cmake -S . -B build-beta -DZSHARP_GEN2_PREVIEW=ON -DZSHARP_BETA_RELEASE_VERSION=2.111.0.0 -DZSHARP_UPDATE_VERSION=1.99.0.1
+cmake --build build-beta
+```
+
+Package builds cache compiled scripts in the project's `.ztemp` directory. Z# checks source contents on each build, reuses unchanged bytecode, and validates the package against the current project. The directory can be deleted between builds.
 
 ## Docs and examples
 

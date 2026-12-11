@@ -384,6 +384,10 @@ int zsharp_registry_remember_package(const char *package_path,
     int read_result = 0;
     int ok = 0;
     size_t path_length;
+    if (info && info->kind != ZSHARP_PACKAGE_APP && info->kind != ZSHARP_PACKAGE_GAME) {
+        registry_error(error, error_size, "only apps and games can be registered with the Hub", NULL);
+        return 0;
+    }
     if (info == NULL || !text_is_registry_safe(info->project_id) ||
         !text_is_registry_safe(info->project_name) ||
         !text_is_registry_safe(package_path)) {

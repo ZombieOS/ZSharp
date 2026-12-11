@@ -1,83 +1,51 @@
-# Android player port (not yet release-ready)
+# Z# Android players
 
-The Android Z# app is a player, not a replacement for the desktop editor. It
-must launch `.zapp` and `.zgame` packages without requiring an Android SDK,
-compiler, Python installation, or terminal on the user's device. The first
-test distribution may be a sideloaded APK; a Play release uses an AAB. Neither
-artifact is ready until the checks below pass on a physical Android device.
+Use the current Generation 2 desktop CLI to package a Z# app or game. Rebuild older packages with this CLI to include bytecode for every script module.
 
-## Runtime boundary
+```powershell
+zsharp package app path/to/project MyApp
+zsharp package game path/to/project MyGame
+```
 
-The current `zsharp` target in `CMakeLists.txt` is a desktop executable. The
-Android app needs a JNI/SDL Android entry point and a native library packaged
-inside its APK. Do not add `android` to the desktop build matrix and rename an
-executable artifact to `.apk`.
+On your phone or headset, open the player and choose **Open package**. The player checks each file's SHA-256 digest and runs the bytecode for an app or game through ZVM. On a device without a system document picker, copy the package to the local folder shown by the player, then open the picker again.
 
-- Move the reusable compiler, bytecode VM, package reader, and game model into
-  a library target shared by desktop and Android.
-  The first portion, `zsharp_language_core`, now contains the bytecode,
-  decimal, hash, lexer, and parser sources and is still used by the desktop
-  executable. CI can cross-compile it for Android with `ZSHARP_CORE_ONLY=ON`.
-  The Android port-test APK also bundles an `arm64-v8a` shared library built
-  from the current VM, QuickJS, Lua, package reader, and project sources; a
-  fixed Z# script is called through JNI as a smoke test. This is a temporary
-  duplicated source list, not the final shared desktop/Android runtime target.
-  The current test APK includes the SDL game backend and a three-second
-  renderer smoke-test activity. It does not yet connect a selected package to
-  `zsharp_game_run`; native app windows are also not supported.
-- Keep desktop CLI, installer, updater, shell integration, and native window
-  implementations out of the Android library. Android is `__linux__` at the
-  compiler level, so Linux/GTK branches must not be selected accidentally.
-- Give the Android app its own lifecycle, touch input, file picker, internal
-  package storage, crash-report directory, and SDL rendering surface.
-- The app's bundled native libraries and interpreter versions are updated by
-  installing a new APK (or through Play after publication), not by downloading
-  executable replacement libraries from a ZIP.
+Use the same picker to install compiled `.zdlc` and `.zmod` files. The player verifies the archive and saves it privately for its target game. Open that game separately. Its `DLC.installed()`, `DLC.readText()`, and `Mod.run()` calls use the saved archives.
 
-## Language parity
+The phone player uses SDL and touch input for apps and games, with Vulkan for games. The headset player uses OpenXR. Apps appear on a floating panel for controller input. Use the trigger to select a control, and B/Y or Back to exit. Enable `Android: true:` for phone packages and `XR: true:` for headset packages in an explicit `AllowedDevices` block.
 
-- Z# bytecode, JavaScript (QuickJS), and Lua are already in the C runtime, but
-  still need Android builds and end-to-end launch tests.
-- Python currently starts a separate interpreter process via `vm.c`. Android
-  needs an embedded Python runtime and a bridge that does not depend on
-  spawning the desktop Python executable.
-- Desktop C++ and Rust modules load project-specific native libraries with
-  `dlopen`/`LoadLibrary`. Android-downloadable game modules must instead use a
-  VM-executed format, with a stable bridge for text, number, status, null,
-  errors, and memory ownership. Keep existing desktop native modules working.
-  Source portability is not guaranteed when a module uses desktop OS APIs.
-- The packager must report unsupported Android modules before publication and
-  mark Android compatibility explicitly. The player must refuse unsupported
-  packages with a useful error rather than crash or silently omit features.
+The player saves a copy of successfully opened packages in **Library**. When the launcher supports pinning, Android asks whether to add a package shortcut to the home screen. You can also choose **Pin to home screen** from the Library entry. On launchers without pinning, open saved packages directly from Library.
 
-## Required release checks
+Source ZIP packages, desktop executables, foreign-language calls, and desktop system APIs are unavailable. Package files are extracted into temporary app storage for the session, including any files written inside that directory.
 
-1. CI builds an installable `arm64-v8a` APK and Android App Bundle with all
-   native dependencies inside the app; the sideloaded APK is release-signed.
-2. A physical Android device launches Z#-only, Python, JavaScript, Lua, C++,
-   and Rust package fixtures, including one mixed-language project.
-3. Both a 2D app window and a 3D game render, accept touch input, and close
-   cleanly. Test background/foreground, rotation, and low-memory recovery.
-4. Invalid, outdated, truncated, and maliciously formed packages fail safely.
-   Crash reports go to app-private storage without collecting unrelated files.
-5. The APK package name and signing key are fixed before sharing a build meant
-   to update seamlessly from a later Play installation. Test-only debug APKs
-   are not presented as public releases.
+## Build the development APKs
 
-Until these checks pass, Android is a port in progress, not a supported target
-in `SupportedDevices` or the public download list.
+Use Windows with a JDK, Android SDK platform 35 and build-tools 35.0.0, NDK r30 (30.0.16248370), and CMake 3.31.6 with Ninja. Set `ANDROID_HOME` or pass `-SdkRoot` to the build script. A JDK on PATH works, or set `JAVA_HOME` or pass `-JavaHome`.
 
-The current installable test is built with `android/port-test/build.ps1` and
-placed at `E:\Android\build\zsharp-port-test\ZSharp-Android-Port-Test.apk`.
-It verifies bytecoded package headers and all entry SHA-256 hashes, but does
-not install or launch packages. Its ID/signing key are test-only. The native VM
-compiles and links for Android; no Android device launch has been verified yet.
+```powershell
+.\android\port-test\build.ps1
+.\android\port-test\build.ps1 -StandaloneVr
+```
 
-The last verified VM-only APK is preserved as
-`E:\Android\build\zsharp-port-test\ZSharp-Android-VM-Test.apk`. The newer
-`ZSharp-Android-Port-Test.apk` builds and verifies with the SDL display-test
-activity and all required native libraries, but it has not been launched on
-a physical Android device. It is not a playable build. During the Android
-build, Windows expanded `C:\pagefile.sys`; check free space on C: before
-running another heavy build. Do not delete the pagefile while Windows is
-running.
+The APKs are in the repository's `build-android-player` and `build-android-vr-player` directories. Each uses a local debug key. The VR APK has a separate application ID and requires an Android ARM64 OpenXR headset with OpenGL ES. The mobile APK requires an Android ARM64 device with Vulkan.
+
+## Player updates
+
+Sideloaded builds check for a new player version when the launcher opens. **Check for updates** runs the check again. The player verifies the download's size, SHA-256, package ID, version, and signing certificate before asking Android to install it. Android may ask for permission to install updates from the player. A headset without a system installer needs a manual APK update.
+
+Keep the signing key for each sideloaded player. Increase `-VersionCode` on every release and rebuild with the same key. This updater updates the installed player. Saved `.zapp` and `.zgame` files keep the versions imported into Library.
+
+After signing the APKs, stage a release feed with the same AAPT2 used for the build.
+
+```powershell
+.\android\port-test\stage-updates.ps1 `
+    -AndroidApk .\build-android-player\ZSharp-Android-Player.apk `
+    -QuestApk .\build-android-vr-player\ZSharp-Standalone-VR-Player.apk `
+    -OutputDirectory .\build-android-updates `
+    -Aapt2 (Join-Path $env:ANDROID_HOME 'build-tools\35.0.0\aapt2.exe')
+```
+
+The command writes the payloads under `android/releases/<versionCode>/` and the feed at `android/players.json`. When publishing a release, upload and verify both APKs at their versioned HTTPS locations before replacing the feed on `downloads.zsharp.zombieos.com`.
+
+Use `build.ps1 -Store` to test the phone build without the sideload updater, or use `-Store -StandaloneVr` for the Quest store build configuration. The phone profile uses SDK and build-tools 36. These debug-signed APKs are for verifying the build profiles. Store submission still needs release signing and a Play App Bundle for the phone app. Google Play or the Meta Horizon Store distributes updates for its own installs.
+
+Before release, install both APKs on physical devices and test an app and a game with multiple script modules. Verify launch, callbacks, touch or controller input, library and home-screen shortcuts, and handling incompatible or corrupt packages.

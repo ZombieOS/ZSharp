@@ -14,6 +14,8 @@ char *zsharp_decimal_multiply(const char *left, const char *right,
                               char *error, size_t error_size);
 char *zsharp_decimal_divide(const char *left, const char *right,
                             char *error, size_t error_size);
+char *zsharp_decimal_divide_rounded(const char *left, const char *right,
+    unsigned scale, const char *mode, char *error, size_t error_size);
 char *zsharp_decimal_remainder(const char *left, const char *right,
                                char *error, size_t error_size);
 char *zsharp_decimal_negate(const char *value,

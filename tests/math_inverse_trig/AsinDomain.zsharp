@@ -1,0 +1,6 @@
+zsharp = type.script
+noticed room Angles[] (
+ noticed brain Start[] (
+  Print(Math.asin(1.01)):
+ )
+)

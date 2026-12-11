@@ -20,6 +20,15 @@ typedef struct ZSharpCustomSyntaxRule {
     int declaration_kind;
 } ZSharpCustomSyntaxRule;
 
+/* A load attaches only the saved instructions and named outcomes. A miss
+   leaves the parsed signature intact. Cache callbacks consume keys during
+   the call and may ignore storage failures. */
+typedef struct ZSharpFunctionCache {
+    void *data;
+    int (*load)(void *data, const char *key, ZSharpFunction *function);
+    void (*store)(void *data, const char *key, const ZSharpFunction *function);
+} ZSharpFunctionCache;
+
 int zsharp_parse_source_with_syntax(
     const char *source, const char *source_name, ZSharpProgram *program,
     ZSharpDiagnostic *diagnostic, const ZSharpCustomSyntaxRule *rules,
@@ -27,5 +36,9 @@ int zsharp_parse_source_with_syntax(
 
 int zsharp_parse_source(const char *source, const char *source_name,
                         ZSharpProgram *program, ZSharpDiagnostic *diagnostic);
+
+int zsharp_parse_source_with_function_cache(
+    const char *source, const char *source_name, ZSharpProgram *program,
+    ZSharpDiagnostic *diagnostic, const ZSharpFunctionCache *cache);
 
 #endif

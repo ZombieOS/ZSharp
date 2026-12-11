@@ -1,0 +1,4 @@
+DesktopNotice.zsharp zsharp-exclude-build=(SXR, Android)
+NativeChecks.zsharp zsharp-exclude-build=(Android)
+C/ zsharp-exclude-build=(Android)
+Cpp/ zsharp-exclude-build=(Android)
