@@ -172,6 +172,31 @@ static int make_parent_directories(const char *path, char *error,
     return 1;
 }
 
+char *zsharp_registry_log_directory(const char *project_id) {
+    char *project, *directory, *probe;
+    if (project_id == NULL || !*project_id ||
+        project_id[strspn(project_id, "abcdefghijklmnopqrstuvwxyz0123456789_")])
+        project_id = "zsharp";
+#ifdef _WIN32
+    if (!strcmp(project_id, "con") || !strcmp(project_id, "prn") ||
+        !strcmp(project_id, "aux") || !strcmp(project_id, "nul") ||
+        (strlen(project_id) == 4 && (!strncmp(project_id, "com", 3) ||
+                                    !strncmp(project_id, "lpt", 3)) &&
+         project_id[3] >= '1' && project_id[3] <= '9')) project_id = "zsharp";
+#endif
+    project = registry_file_path(project_id, NULL, 0);
+    directory = project == NULL ? NULL : join_path(project, "logs");
+    free(project);
+    if (directory == NULL) return NULL;
+    probe = join_path(directory, "report");
+    if (probe == NULL || !make_parent_directories(probe, NULL, 0)) {
+        free(directory);
+        directory = NULL;
+    }
+    free(probe);
+    return directory;
+}
+
 /* Returns 1 for a line, 0 at EOF, and -1 on allocation failure. */
 static int read_line(FILE *input, char **line) {
     size_t length = 0;

@@ -17,6 +17,7 @@
 #include "provider_loader.h"
 #include "publisher.h"
 #include "registry.h"
+#include "runtime_report.h"
 #include "terminal.h"
 #include "updater.h"
 #include "vm.h"
@@ -62,114 +63,6 @@ static void finish_audio_for_run(void) {
         zsharp_audio_shutdown();
     }
 #endif
-}
-
-static int make_log_directory(const char *path) {
-#ifdef _WIN32
-    return CreateDirectoryA(path, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
-#else
-    return mkdir(path, 0700) == 0 || errno == EEXIST;
-#endif
-}
-
-static const char *runtime_log_os(void) {
-#ifdef _WIN32
-    return "Windows";
-#elif defined(__APPLE__)
-    return "macOS";
-#elif defined(__linux__)
-    return "Linux";
-#else
-    return "Unknown";
-#endif
-}
-
-static const char *runtime_log_arch(void) {
-#if defined(_M_ARM64) || defined(__aarch64__)
-    return "aarch64";
-#elif defined(_M_X64) || defined(__x86_64__)
-    return "x86_64";
-#elif defined(_M_IX86) || defined(__i386__)
-    return "x86";
-#else
-    return "unknown";
-#endif
-}
-
-static void write_runtime_error_log(const char *app_name, const char *reason) {
-    const char *base;
-    char root[1024];
-    char logs[1024];
-    char path[1200];
-    time_t now = time(NULL);
-    struct tm stamp;
-    FILE *file;
-#ifdef _WIN32
-    base = getenv("LOCALAPPDATA");
-    if (base == NULL || base[0] == '\0') return;
-    snprintf(root, sizeof(root), "%s\\ZombieOS", base);
-    if (!make_log_directory(root)) return;
-    snprintf(root, sizeof(root), "%s\\ZombieOS\\ZSharp", base);
-    if (!make_log_directory(root)) return;
-    snprintf(logs, sizeof(logs), "%s\\logs", root);
-    if (!make_log_directory(logs)) return;
-    localtime_s(&stamp, &now);
-    snprintf(path, sizeof(path), "%s\\runtime-%04d%02d%02d-%02d%02d%02d.log",
-             logs, stamp.tm_year + 1900, stamp.tm_mon + 1, stamp.tm_mday,
-             stamp.tm_hour, stamp.tm_min, stamp.tm_sec);
-#else
-    base = getenv("HOME");
-    if (base == NULL || base[0] == '\0') return;
-#ifdef __APPLE__
-    snprintf(root, sizeof(root), "%s/Library/Application Support/ZombieOS", base);
-#else
-    snprintf(root, sizeof(root), "%s/.local/share/zsharp", base);
-#endif
-    if (!make_log_directory(root)) return;
-    snprintf(logs, sizeof(logs), "%s/logs", root);
-    if (!make_log_directory(logs)) return;
-    localtime_r(&now, &stamp);
-    snprintf(path, sizeof(path), "%s/runtime-%04d%02d%02d-%02d%02d%02d.log",
-             logs, stamp.tm_year + 1900, stamp.tm_mon + 1, stamp.tm_mday,
-             stamp.tm_hour, stamp.tm_min, stamp.tm_sec);
-#endif
-    file = fopen(path, "wb");
-    if (file == NULL) return;
-    fprintf(file,
-            "Z# RUNTIME FAILURE REPORT\n"
-            "=========================\n"
-            "Report format: 1\n"
-            "Z# runtime: %d.%d.%d.%d\n"
-            "Application: %s\n"
-            "Timestamp (local): %04d-%02d-%02d %02d:%02d:%02d\n"
-            "Operating system: %s\n"
-            "Architecture: %s\n",
-            ZSHARP_VERSION_MAJOR, ZSHARP_VERSION_MINOR,
-            ZSHARP_VERSION_PATCH, ZSHARP_VERSION_REVISION,
-            app_name == NULL ? "Z# application" : app_name,
-            stamp.tm_year + 1900, stamp.tm_mon + 1, stamp.tm_mday,
-            stamp.tm_hour, stamp.tm_min, stamp.tm_sec,
-            runtime_log_os(), runtime_log_arch());
-#ifdef _WIN32
-    fprintf(file, "Process ID: %lu\n", (unsigned long)GetCurrentProcessId());
-#else
-    fprintf(file, "Process ID: %lu\n", (unsigned long)getpid());
-#endif
-    fprintf(file,
-            "\nFAILURE\n"
-            "-------\n"
-            "%s\n"
-            "\nDIAGNOSTIC NOTES\n"
-            "----------------\n"
-            "This report deliberately excludes environment variables and user "
-            "documents to avoid collecting passwords, tokens, and unrelated "
-            "personal data.\n"
-            "Python, JavaScript, and Lua failures include their exception and "
-            "traceback in the FAILURE section when available. Native Z# "
-            "failures include the source, room, brain, and Z# call chain when "
-            "the runtime can identify them.\n",
-            reason == NULL || reason[0] == '\0' ? "Unknown error" : reason);
-    fclose(file);
 }
 
 static void remember_failure(const char *message) {
@@ -418,6 +311,9 @@ static int run_native_startup(const char *path, int argc, char **argv,
         CloseHandle(process_info.hThread);
         CloseHandle(process_info.hProcess);
         result = (int)exit_code;
+        if (exit_code != 0) snprintf(command_failure, sizeof(command_failure),
+            "Native application exited with code %lu (0x%08lX).",
+            (unsigned long)exit_code, (unsigned long)exit_code);
     }
     free(command);
 #else
@@ -447,6 +343,10 @@ static int run_native_startup(const char *path, int argc, char **argv,
         int status;
         if (waitpid(child, &status, 0) >= 0) {
             result = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+            if (WIFSIGNALED(status)) snprintf(command_failure, sizeof(command_failure),
+                "Native application terminated by signal %d.", WTERMSIG(status));
+            else if (result != 0) snprintf(command_failure, sizeof(command_failure),
+                "Native application exited with code %d.", result);
         }
     }
     free(child_argv);
@@ -896,8 +796,10 @@ static int call_command(int argc, char **argv) {
     if (!zsharp_project_validate(&program, &settings, project_root, error, sizeof(error))) goto done;
     if (!load_providers(provider_argc, provider_argv, 0, &loaded, &bindings,
                          &provider_count, error, sizeof(error))) goto done;
+    zsharp_runtime_report_begin(program.project_id, argv[2]);
     ok = zsharp_vm_call_with_providers(&program, project_root, bindings,
         provider_count, room, function_name, arguments, &result, error, sizeof(error));
+    zsharp_runtime_report_end(ok ? NULL : error);
     finish_audio_for_run();
 done:
     if (result_path != NULL) {
@@ -1079,6 +981,7 @@ static int run_source_command(const char *source_path, int argc, char **argv,
         fprintf(stderr, "runtime error: %s\n", error);
         return 1;
     }
+    zsharp_runtime_report_begin(program.project_id, source_path);
     if (headless) {
         ok = zsharp_vm_run_headless_with_providers(&program, project_root,
             bindings, provider_count, error, sizeof(error));
@@ -1087,6 +990,7 @@ static int run_source_command(const char *source_path, int argc, char **argv,
         ok = zsharp_vm_run_with_providers(&program, project_root, bindings,
                                          provider_count, error, sizeof(error));
     }
+    zsharp_runtime_report_end(ok ? NULL : error);
     finish_audio_for_run();
     unload_providers(loaded, provider_count);
     free(bindings);
@@ -1177,9 +1081,11 @@ static int run_bytecode_command(const char *bytecode_path, int argc,
         fprintf(stderr, "runtime error: %s\n", error);
         return 1;
     }
+    zsharp_runtime_report_begin(program.project_id, bytecode_path);
     prepare_audio_for_run();
     ok = zsharp_vm_run_with_providers(&program, project_root, bindings,
                                       provider_count, error, sizeof(error));
+    zsharp_runtime_report_end(ok ? NULL : error);
     finish_audio_for_run();
     unload_providers(loaded, provider_count);
     free(bindings);
@@ -1320,7 +1226,6 @@ static int show_hub_message(const char *headline, const char *reason) {
 static void show_app_failure(const char *app_name, const char *reason) {
     size_t length = strlen(app_name == NULL ? "Z# application" : app_name);
     char *headline = (char *)malloc(length + 19);
-    write_runtime_error_log(app_name, reason);
     if (headline == NULL) {
         show_hub_message("Z# application failed to launch!", reason);
         return;
@@ -1492,6 +1397,7 @@ static int open_package_command(const char *package_path, int argc,
     if (!zsharp_package_read_info(package_path, &preview, error,
                                   sizeof(error))) {
         fprintf(stderr, "package error: %s\n", error);
+        zsharp_runtime_report_write(NULL, package_path, error);
         show_app_failure("Z# application", error);
         return 1;
     }
@@ -1507,8 +1413,8 @@ static int open_package_command(const char *package_path, int argc,
     }
     app_name = zsharp_copy_text(preview.project_name,
                                 strlen(preview.project_name));
-    zsharp_package_info_free(&preview);
     if (app_name == NULL) {
+        zsharp_package_info_free(&preview);
         show_app_failure("Z# application", "Out of memory.");
         return 1;
     }
@@ -1516,11 +1422,15 @@ static int open_package_command(const char *package_path, int argc,
                                 error,
                                 sizeof(error))) {
         fprintf(stderr, "package error: %s\n", error);
+        zsharp_runtime_report_write(preview.project_id, package_path, error);
+        zsharp_package_info_free(&preview);
         show_app_failure(app_name, error);
         free(app_name);
         return 1;
     }
+    zsharp_package_info_free(&preview);
     if (!load_settings_or_report(root, &settings)) {
+        zsharp_runtime_report_write(info.project_id, package_path, command_failure);
         show_app_failure(app_name, command_failure);
         zsharp_package_info_free(&info);
         free(root);
@@ -1528,6 +1438,7 @@ static int open_package_command(const char *package_path, int argc,
         return 1;
     }
     if (!zsharp_settings_host_allowed(&settings,error,sizeof(error))) {
+        zsharp_runtime_report_write(info.project_id, package_path, error);
         show_app_failure(app_name,error);fprintf(stderr,"package error: %s\n",error);
         zsharp_settings_free(&settings);zsharp_package_info_free(&info);free(root);free(app_name);return 1;
     }
@@ -1548,6 +1459,8 @@ static int open_package_command(const char *package_path, int argc,
         ((!settings.has_window || settings.window_startup == NULL) &&
          settings.native_target_count == 0)) {
         fprintf(stderr, "package error: package has no startup entry\n");
+        zsharp_runtime_report_write(info.project_id, package_path,
+                                    "The package has no Window Startup or Native entry.");
         show_app_failure(app_name,
                          "The package has no Window Startup or Native entry.");
         zsharp_settings_free(&settings);
@@ -1584,6 +1497,8 @@ static int open_package_command(const char *package_path, int argc,
            info.project_name, info.project_id, info.version[0], info.version[1],
            info.version[2], info.version[3]);
     if (startup == NULL || (!native_startup && startup_bytecode == NULL)) {
+        zsharp_runtime_report_write(info.project_id, package_path,
+                                    error[0] ? error : "Out of memory.");
         fprintf(stderr, "package error: %s\n",
                 error[0] == '\0' ? "out of memory" : error);
         show_app_failure(app_name,
@@ -1642,7 +1557,9 @@ static int open_package_command(const char *package_path, int argc,
     package_launch_depth++;
     if (native_startup) {
         puts("running native startup");
+        zsharp_runtime_report_begin(info.project_id, startup);
         result = run_native_startup(startup, argc, argv, first_option);
+        zsharp_runtime_report_end(result ? command_failure : NULL);
     } else if (!info.source_package && file_exists(startup_bytecode)) {
         puts("running bytecoded startup");
         result = run_bytecode_command(startup_bytecode, argc, argv,

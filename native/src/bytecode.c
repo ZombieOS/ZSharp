@@ -9,6 +9,7 @@
 #include <string.h>
 
 static const unsigned char BYTECODE_MAGIC[4] = {'Z', 'S', 'B', 'C'};
+static const unsigned char SOURCE_MAP_MAGIC[4] = {'Z', 'S', 'L', '1'};
 static const uint16_t BYTECODE_MAJOR = 0;
 static const uint16_t BYTECODE_MINOR = 34;
 
@@ -394,6 +395,7 @@ void zsharp_program_free(ZSharpProgram *program) {
     size_t room_index;
     free(program->project_id);
     free(program->source_name);
+    free(program->source_path);
     free_window(&program->window);
     for (room_index = 0; room_index < program->room_count; room_index++) {
         ZSharpRoom *room = &program->rooms[room_index];
@@ -448,6 +450,7 @@ void zsharp_program_free(ZSharpProgram *program) {
                 free_instruction(&function->instructions[instruction_index]);
             }
             free(function->instructions);
+            free(function->locations);
         }
         free(room->functions);
     }
@@ -513,6 +516,32 @@ ZSharpParameter *zsharp_function_add_parameter(ZSharpFunction *function) {
 
 ZSharpInstruction *zsharp_function_add_instruction(ZSharpFunction *function) {
     ADD_ITEM(function, instructions, instruction_count, ZSharpInstruction);
+}
+
+ZSharpSourceLocation *zsharp_function_add_location(ZSharpFunction *function) {
+    if (function->location_count == function->location_capacity) {
+        if (function->location_capacity > SIZE_MAX / sizeof(*function->locations) / 2)
+            return NULL;
+        size_t capacity = function->location_capacity ? function->location_capacity * 2 : 8;
+        ZSharpSourceLocation *locations = realloc(function->locations,
+                                                   capacity * sizeof(*locations));
+        if (locations == NULL) return NULL;
+        function->locations = locations;
+        function->location_capacity = capacity;
+    }
+    return &function->locations[function->location_count++];
+}
+
+const ZSharpSourceLocation *zsharp_function_find_location(
+    const ZSharpFunction *function, size_t instruction) {
+    size_t first = 0;
+    size_t end = function->location_count;
+    while (first < end) {
+        size_t middle = first + (end - first) / 2;
+        if (function->locations[middle].instruction <= instruction) first = middle + 1;
+        else end = middle;
+    }
+    return first == 0 ? NULL : &function->locations[first - 1];
 }
 
 ZSharpImport *zsharp_window_add_import(ZSharpWindow *window) {
@@ -891,6 +920,27 @@ static int write_window(FILE *file, const ZSharpWindow *window) {
     return 1;
 }
 
+static int write_source_map(FILE *file, const ZSharpProgram *program) {
+    if (!write_bytes(file, SOURCE_MAP_MAGIC, sizeof(SOURCE_MAP_MAGIC)) ||
+        !write_string(file, program->source_path)) return 0;
+    for (size_t r = 0; r < program->room_count; ++r) {
+        const ZSharpRoom *room = &program->rooms[r];
+        for (size_t f = 0; f < room->function_count; ++f) {
+            const ZSharpFunction *function = &room->functions[f];
+            if (function->location_count > function->instruction_count ||
+                !write_u32(file, function->source_line) ||
+                !write_u32(file, (uint32_t)function->location_count)) return 0;
+            for (size_t i = 0; i < function->location_count; ++i) {
+                const ZSharpSourceLocation *location = &function->locations[i];
+                if (!write_u32(file, location->instruction) ||
+                    !write_u32(file, location->line) ||
+                    !write_u32(file, location->column)) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 int zsharp_bytecode_write(
     const char *path, const ZSharpProgram *program, const char *project_id,
     unsigned char project_identity[ZSHARP_SHA256_SIZE],
@@ -1013,6 +1063,7 @@ int zsharp_bytecode_write(
             }
         }
     }
+    ok = ok && write_source_map(file, program);
     if (fclose(file) != 0) {
         ok = 0;
     }
@@ -1081,6 +1132,45 @@ static int read_string(FILE *file, char **text) {
     value[length] = '\0';
     *text = value;
     return 1;
+}
+
+/* 0.34 readers from Beta 1 verified these bytes without decoding them. */
+static int read_source_map(FILE *file, ZSharpProgram *program) {
+    unsigned char magic[sizeof(SOURCE_MAP_MAGIC)];
+    int first = fgetc(file);
+    if (first == EOF) return !ferror(file);
+    magic[0] = (unsigned char)first;
+    if (!read_bytes(file, magic + 1, sizeof(magic) - 1) ||
+        memcmp(magic, SOURCE_MAP_MAGIC, sizeof(magic)) != 0 ||
+        !read_string(file, &program->source_path)) return 0;
+    for (unsigned char *cursor = (unsigned char *)program->source_path; *cursor; ++cursor)
+        if (*cursor < ' ' || *cursor == 127) *cursor = '?';
+    for (size_t r = 0; r < program->room_count; ++r) {
+        ZSharpRoom *room = &program->rooms[r];
+        for (size_t f = 0; f < room->function_count; ++f) {
+            ZSharpFunction *function = &room->functions[f];
+            uint32_t count;
+            if (!read_u32(file, &function->source_line) ||
+                !read_u32(file, &count) || count > function->instruction_count) return 0;
+            if (count != 0) {
+                function->locations = calloc(count, sizeof(*function->locations));
+                if (function->locations == NULL) return 0;
+            }
+            function->location_count = count;
+            function->location_capacity = count;
+            for (size_t i = 0; i < count; ++i) {
+                ZSharpSourceLocation *location = &function->locations[i];
+                if (!read_u32(file, &location->instruction) ||
+                    !read_u32(file, &location->line) ||
+                    !read_u32(file, &location->column) ||
+                    location->instruction >= function->instruction_count ||
+                    location->line == 0 || location->column == 0 ||
+                    (i != 0 && location->instruction <= function->locations[i - 1].instruction))
+                    return 0;
+            }
+        }
+    }
+    return fgetc(file) == EOF && !ferror(file);
 }
 
 static int read_json_fields(FILE *file, ZSharpJsonField **fields,
@@ -1730,6 +1820,7 @@ static int read_bytecode(const char *path, const char *cache_key,
             }
         }
     }
+    if (ok && minor >= 34) ok = read_source_map(file, program);
     if (fclose(file) != 0) ok = 0;
     if (!ok) {
         set_error(error, error_size,
@@ -1757,6 +1848,9 @@ int zsharp_bytecode_write_cached_function(const char *path, const char *key,
         .outcome_count = function->outcome_count,
         .instructions = function->instructions,
         .instruction_count = function->instruction_count,
+        .locations = function->locations,
+        .location_count = function->location_count,
+        .source_line = function->source_line,
     };
     ZSharpRoom room = {
         .name = "$function-cache",
@@ -1786,14 +1880,33 @@ int zsharp_bytecode_read_cached_function(const char *path, const char *key,
         return 0;
     }
     body = &cached.rooms[0].functions[0];
+    if (body->source_line == 0 || function->source_line == 0) {
+        zsharp_program_free(&cached);
+        return 0;
+    }
+    for (size_t i = 0; i < body->location_count; ++i) {
+        ZSharpSourceLocation *location = &body->locations[i];
+        if (location->line < body->source_line ||
+            location->line - body->source_line > UINT32_MAX - function->source_line) {
+            zsharp_program_free(&cached);
+            return 0;
+        }
+        location->line = location->line - body->source_line + function->source_line;
+    }
     function->instructions = body->instructions;
     function->instruction_count = body->instruction_count;
     function->outcome_names = body->outcome_names;
     function->outcome_count = body->outcome_count;
+    function->locations = body->locations;
+    function->location_count = body->location_count;
+    function->location_capacity = body->location_capacity;
     body->instructions = NULL;
     body->instruction_count = 0;
     body->outcome_names = NULL;
     body->outcome_count = 0;
+    body->locations = NULL;
+    body->location_count = 0;
+    body->location_capacity = 0;
     zsharp_program_free(&cached);
     return 1;
 }

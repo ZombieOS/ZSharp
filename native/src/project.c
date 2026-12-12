@@ -728,6 +728,34 @@ static char *source_stem(const char *path) {
     return zsharp_copy_text(name, (size_t)(dot - name));
 }
 
+static char *source_display_path(const char *path, const char *root) {
+    char *absolute = root == NULL ? NULL : absolute_path(path, NULL, 0);
+    size_t root_size = root == NULL ? 0 : strlen(root);
+    const char *start = path;
+    char *display;
+    while (*start != '\0') {
+        if (*start == '/' || *start == '\\') path = start + 1;
+        ++start;
+    }
+    if (absolute != NULL && root_size > 0 && strlen(absolute) > root_size &&
+        strncmp(absolute, root, root_size) == 0) {
+        if (absolute[root_size] == '/' || absolute[root_size] == '\\')
+            path = absolute + root_size + 1;
+        else if (root[root_size - 1] == '/' || root[root_size - 1] == '\\')
+            path = absolute + root_size;
+    }
+    display = zsharp_copy_text(path, strlen(path));
+    if (display != NULL)
+        for (unsigned char *cursor = (unsigned char *)display; *cursor; ++cursor) {
+#ifdef _WIN32
+            if (*cursor == '\\') *cursor = '/';
+#endif
+            if (*cursor < ' ' || *cursor == 127 || *cursor == ':') *cursor = '?';
+        }
+    free(absolute);
+    return display;
+}
+
 static thread_local const ZSharpSourceCache *active_source_cache;
 
 const ZSharpSourceCache *zsharp_project_use_source_cache(const ZSharpSourceCache *cache) {
@@ -805,13 +833,21 @@ int zsharp_project_parse_uncached(const char *path, ZSharpProgram *program,
         can_cache = !uses_modules;
         zsharp_settings_free(&settings);
     }
-    free(project_root);
     if (cacheable != NULL) *cacheable = can_cache;
     if (can_cache && functions != NULL)
         ok = zsharp_parse_source_with_function_cache(source, stem, program, diagnostic, functions);
     else
         ok = zsharp_parse_source_with_syntax(source, stem, program, diagnostic,
                                              syntax_rules, syntax_rule_count);
+    if (ok) {
+        program->source_path = source_display_path(path, project_root);
+        if (program->source_path == NULL) {
+            zsharp_program_free(program);
+            set_error(error, error_size, "out of memory");
+            ok = 0;
+        }
+    }
+    free(project_root);
     zsharp_c_syntax_free(syntax_rules, syntax_rule_count);
     free(stem);
     free(source);

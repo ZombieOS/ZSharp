@@ -2,14 +2,22 @@ cmake_minimum_required(VERSION 3.21)
 
 option(ZSHARP_GEN2_PREVIEW "Build the Z# Generation 2 preview" OFF)
 set(ZSHARP_BETA_RELEASE_VERSION "" CACHE STRING "Public version shown by an opt-in beta")
-set(ZSHARP_UPDATE_VERSION "" CACHE STRING "Four-part version used by the desktop updater")
+set(ZSHARP_UPDATE_VERSION "" CACHE STRING "Legacy four-part version passed to older desktop installers")
 if(ZSHARP_BETA_RELEASE_VERSION OR ZSHARP_UPDATE_VERSION)
     if(NOT ZSHARP_GEN2_PREVIEW OR
-       NOT ZSHARP_BETA_RELEASE_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$" OR
-       NOT ZSHARP_UPDATE_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$" OR
-       NOT ZSHARP_UPDATE_VERSION VERSION_GREATER "1.5.0.0" OR
-       NOT ZSHARP_UPDATE_VERSION VERSION_LESS "2.0.0.0")
-        message(FATAL_ERROR "A Gen 2 beta needs a public version and an updater version between 1.5.0.0 and 2.0.0.0")
+       NOT ZSHARP_BETA_RELEASE_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+(-beta[1-9][0-9]*)?$")
+        message(FATAL_ERROR "Set a Gen 2 beta release version such as 2.0.0.0-beta2")
+    endif()
+    if(ZSHARP_UPDATE_VERSION AND NOT ZSHARP_UPDATE_VERSION MATCHES "^1[.]99[.]0[.][1-9][0-9]*$")
+        message(FATAL_ERROR "Use 1.99.0.N as the legacy transition version, where N is the beta number")
+    endif()
+    if(NOT ZSHARP_UPDATE_VERSION AND NOT ZSHARP_BETA_RELEASE_VERSION MATCHES "-beta[1-9][0-9]*$")
+        message(FATAL_ERROR "A numeric-only Gen 2 beta release label requires a legacy transition version")
+    endif()
+    if(ZSHARP_UPDATE_VERSION AND ZSHARP_BETA_RELEASE_VERSION MATCHES "-beta([1-9][0-9]*)$")
+        if(NOT ZSHARP_UPDATE_VERSION STREQUAL "1.99.0.${CMAKE_MATCH_1}")
+            message(FATAL_ERROR "The legacy transition version must use the same beta number")
+        endif()
     endif()
 endif()
 if(ZSHARP_GEN2_PREVIEW)
@@ -180,6 +188,7 @@ add_executable(zsharp
     native/src/provider_loader.c
     native/src/publisher.c
     native/src/registry.c
+    native/src/runtime_report.c
     native/src/settings.c
     native/src/terminal.c
     native/src/updater.c
@@ -385,7 +394,10 @@ endif()
 target_include_directories(zsharp PRIVATE native/include "${ZSHARP_GENERATED_INCLUDE}")
 if(ZSHARP_BETA_RELEASE_VERSION)
     target_compile_definitions(zsharp PRIVATE
-        ZSHARP_BETA_RELEASE_VERSION="${ZSHARP_BETA_RELEASE_VERSION}"
+        ZSHARP_BETA_RELEASE_VERSION="${ZSHARP_BETA_RELEASE_VERSION}")
+endif()
+if(ZSHARP_UPDATE_VERSION)
+    target_compile_definitions(zsharp PRIVATE
         ZSHARP_UPDATE_VERSION="${ZSHARP_UPDATE_VERSION}")
 endif()
 target_include_directories(zsharp_installer PRIVATE native/src)
@@ -918,8 +930,15 @@ if(BUILD_TESTING)
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/http-worker-tests.py"
                         "$<TARGET_FILE:zsharp>")
             set_tests_properties(zsharp_http_worker PROPERTIES TIMEOUT 40)
+            add_test(NAME zsharp_runtime_reports
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime-report-tests.py"
+                        "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_runtime_reports PROPERTIES TIMEOUT 40)
         endif()
         if(ZSHARP_GEN2_PREVIEW AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING)
+            add_test(NAME zsharp_runtime_locations COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime-location-tests.py" "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_runtime_locations PROPERTIES TIMEOUT 45)
             add_test(NAME zsharp_native_web COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-web-tests.py" "$<TARGET_FILE:zsharp>")
             set_tests_properties(zsharp_native_web PROPERTIES TIMEOUT 90)
@@ -982,6 +1001,9 @@ if(BUILD_TESTING)
             if(ZSHARP_UPDATE_VERSION)
                 target_compile_definitions(zsharp_test_updater_manifest PRIVATE
                     ZSHARP_UPDATE_VERSION="${ZSHARP_UPDATE_VERSION}")
+            elseif(ZSHARP_BETA_RELEASE_VERSION)
+                target_compile_definitions(zsharp_test_updater_manifest PRIVATE
+                    ZSHARP_BETA_RELEASE_VERSION="${ZSHARP_BETA_RELEASE_VERSION}")
             endif()
             zsharp_enable_c23(zsharp_test_updater_manifest)
             add_test(NAME zsharp_updater_manifest

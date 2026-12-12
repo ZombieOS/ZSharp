@@ -3,13 +3,16 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from subprocess import PIPE, Popen, run
+import hashlib
 import json
 import os
 import shutil
 import ssl
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -171,9 +174,12 @@ def tls_test(stack, pool):
             finally:
                 process.kill()
 
-    untrusted = ["TLS certificate verification failed"]
+    untrusted = ["TLS certificate verification failed (the certificate is self-signed and untrusted)"]
     verify(os.environ, {"LocalError": untrusted, "IPError": untrusted})
-    verify({**os.environ, "SSL_CERT_FILE": str(cert)}, {"LocalOK": [418, "status"], "IPError": untrusted})
+    verify({**os.environ, "SSL_CERT_FILE": str(cert)}, {
+        "LocalOK": [418, "status"],
+        "IPError": ["TLS certificate verification failed (the certificate does not match the IP address)"],
+    })
     print("HTTPS trust and hostname verification fixture passed")
 
 
@@ -231,6 +237,103 @@ noticed room Main[] (
         assert not list(root.glob(".zsharp-python-*"))
 
 
+def updated_install_test(executable, url):
+    # Keep the copied runtime on its executable filesystem. Some systems
+    # mount /tmp with noexec.
+    binary_dir = Path(executable).resolve().parent
+    with tempfile.TemporaryDirectory(prefix="zsharp-python-update-", dir=binary_dir) as directory:
+        root = Path(directory)
+        app = root / ("zsharp.exe" if os.name == "nt" else "zsharp")
+        shutil.copy2(executable, app)
+        if os.name == "nt":
+            sdl = Path(executable).resolve().parent / "SDL3.dll"
+            if sdl.is_file():
+                shutil.copy2(sdl, root)
+        source = root / "Main.zsharp"
+        (root / "project.zsettings").write_text('''zsharp = type.settings
+Project: "HTTP Update Test":
+PID: "http_update_test":
+Version: [1.0.0.0]:
+Authors: ["Test"]:
+Description: "Bundled HTTP worker update":
+ZSharp: [1.3.0.0]:
+Dependencies ():
+''', encoding="utf-8")
+        source.write_text(f'''zsharp = type.script
+noticed room Main[] (
+    import ZSharp.HTTP():
+    noticed brain Start[] (
+        HTTP.request(
+            url: "{url}/status":
+            onResponse: [Main:Main:Response]:
+            onError: [Main:Main:Failed]:
+        ):
+    )
+    noticed brain Response[number Status, text Body] (Print("Response " + Status + " " + Body):)
+    noticed brain Failed[text Message] (Print("Unexpected error " + Message):)
+)
+''', encoding="utf-8")
+        env = {**os.environ, "ZSHARP_SKIP_UPDATE_CHECK": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        env.pop("ZSHARP_PYTHON_BRIDGE", None)
+        env.pop("ZSHARP_PYTHON_RUNTIME", None)
+        old = root / "python"
+        old.mkdir()
+        stale = b"raise SystemExit(11)\n"
+        (old / "zsharp_bridge.py").write_bytes(stale)
+        (old / "zsharp_network.py").write_bytes(stale)
+        # The fixture overrides the interpreter only. Default worker helper
+        # selection must still prefer the updated sidecar over old loose files.
+        env["ZSHARP_PYTHON_RUNTIME"] = sys.executable
+        archive = root / "python-runtime.tar.gz"
+        for label in ("first", "second"):
+            with tarfile.open(archive, "w:gz") as bundle:
+                network = HELPER.with_name("zsharp_network.py")
+                bridge = HELPER.read_bytes()
+                network_source = network.read_bytes()
+                # Give each archive a distinct observable response without
+                # changing the worker protocol or the HTTP status fixture.
+                network_source += b'''
+
+_fixture_command = command
+
+def command(scope, operation, payload):
+    output = _fixture_command(scope, operation, payload)
+    if operation == "poll":
+        result = json.loads(output)
+        for event in result["events"]:
+            if event["target"].endswith(":Response"):
+                event["args"][1] = "''' + label.encode() + b'''"
+        return json.dumps(result)
+    return output
+'''
+                members = {
+                    "python/zsharp_bridge.py": bridge,
+                    "python/zsharp_network.py": network_source,
+                    # The override makes the real interpreter available without
+                    # bundling a full CPython distribution in this fixture.
+                    ("python/python.exe" if os.name == "nt" else "python/bin/python3"): b"unused",
+                }
+                for name, data in members.items():
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    bundle.addfile(member, BytesIO(data))
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda _: run([app, "run", source], cwd=root, env=env,
+                    capture_output=True, text=True, timeout=15), range(2)))
+            for result in results:
+                assert result.returncode == 0, result.stderr
+                assert result.stdout.strip() == f"Response 418 {label}", result.stdout
+            marker = root / ".zsharp-python" / digest / ".complete"
+            assert marker.is_file()
+            assert (old / "zsharp_bridge.py").read_bytes() == stale
+        env["ZSHARP_PYTHON_BRIDGE"] = str(old / "zsharp_bridge.py")
+        result = run([app, "run", source], cwd=root, env=env,
+                     capture_output=True, text=True, timeout=15)
+        assert result.returncode != 0
+        assert "Python network worker" in result.stderr, result.stderr
+
+
 def main():
     with ExitStack() as stack:
         first = stack.enter_context(Server(("127.0.0.1", 0), Handler))
@@ -249,6 +352,7 @@ def main():
         tls_test(stack, pool)
         if len(sys.argv) == 2:
             native_test(sys.argv[1], url)
+            updated_install_test(sys.argv[1], url)
             print("Native Z# HTTP fixture passed")
 
 

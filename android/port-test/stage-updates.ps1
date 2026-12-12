@@ -20,7 +20,7 @@ foreach ($package in $variants.Keys) {
     $badging = & $Aapt2 dump badging $path
     if ($LASTEXITCODE -ne 0) { throw "Could not inspect $path" }
     $header = $badging | Select-String '^package:' | Select-Object -ExpandProperty Line
-    if ($header -notmatch "^package: name='([^']+)' versionCode='([0-9]+)' versionName='([0-9]+(?:\.[0-9]+){1,3})'") {
+    if ($header -notmatch "^package: name='([^']+)' versionCode='([0-9]+)' versionName='([0-9]+(?:\.[0-9]+){1,3}(?:-beta[1-9][0-9]*)?)'") {
         throw "Invalid package metadata in $path"
     }
     $versionCode = [long]$Matches[2]

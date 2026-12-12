@@ -5,6 +5,9 @@ param(
 
     [string] $Version = "1.4.1.1",
 
+    # Public beta name when the numeric Version is needed by legacy installers.
+    [string] $ReleaseVersion = "",
+
     # The archive may stay on the previous host for a migration release.
     [string] $BaseUrl = "https://zsharp.zombieos.com",
 
@@ -31,6 +34,23 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($ReleaseVersion) {
+    if (-not $Beta -or $ReleaseVersion -cnotmatch '^([0-9]+(?:\.[0-9]+){3})-beta([1-9][0-9]*)$') {
+        throw '-ReleaseVersion requires -Beta and a version such as 2.0.0.0-beta2'
+    }
+    $baseParts = $Matches[1] -split '\.'
+    $betaNumber = $Matches[2]
+    foreach ($part in ($baseParts + $betaNumber)) {
+        $number = [uint32]0
+        if (-not [uint32]::TryParse($part, [ref]$number)) {
+            throw '-ReleaseVersion parts and the beta number must be 32-bit unsigned integers'
+        }
+    }
+    if ($Version -ne $ReleaseVersion -and $Version -ne "1.99.0.$betaNumber") {
+        throw '-Version must match the public beta version or specify its corresponding 1.99.0.N migration version'
+    }
+}
 
 $BaseUrl = $BaseUrl.TrimEnd('/')
 $InstallerBaseUrl = $InstallerBaseUrl.TrimEnd('/')
@@ -326,7 +346,7 @@ foreach ($target in $targets) {
             $plist.ExternalAttributes = [int]((33188L -shl 16) - 4294967296L)
             $writer = [IO.StreamWriter]::new($plist.Open(), $utf8NoBom)
             try {
-                $macBundleVersion = (($Version -split '\.')[0..2] -join '.')
+                $macBundleVersion = ((($Version -split '-', 2)[0] -split '\.')[0..2] -join '.')
                 $writer.Write($plistTemplate.Replace(
                     '@ZSHARP_VERSION@', $macBundleVersion))
             } finally { $writer.Dispose() }
@@ -437,6 +457,9 @@ $manifest = [ordered]@{
         size = $archiveSize
     }
     platforms = $platforms
+}
+if ($ReleaseVersion -and $ReleaseVersion -ne $Version) {
+    $manifest.releaseVersion = $ReleaseVersion
 }
 $updateManifest = ($manifest | ConvertTo-Json -Depth 5) +
     [Environment]::NewLine

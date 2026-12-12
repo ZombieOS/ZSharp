@@ -7,6 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Returns an allocated directory for the project's per-user runtime reports. */
+char *zsharp_registry_log_directory(const char *project_id);
+
 /* Registers a validated project for the current user. Registering the same
  * PID or project path again replaces the existing entry instead of creating a
  * duplicate. */

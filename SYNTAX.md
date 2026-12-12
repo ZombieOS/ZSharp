@@ -6,6 +6,22 @@ See [Native web](NATIVE_WEB.md) for `ENV`, `Server`, `Session`, structured
 exceptions, decimal rounding, and redacted logging. See [Native data](NATIVE_DATA.md)
 for `Crypto`, `SQL`, and database transactions.
 
+## Runtime failure reports
+
+An uncaught runtime error prints a short diagnostic and the path to its report.
+Call frames include the room and brain plus the source file, line, and column.
+Older bytecode can display an instruction number until you rebuild it.
+On Windows, see `%LOCALAPPDATA%/ZombieOS/ZSharp/<project PID>/logs/`.
+On Linux, reports go to `$XDG_DATA_HOME/zsharp/<project PID>/logs/`, with
+`~/.local/share/zsharp` as the default data directory. On macOS look in
+`~/Library/Application Support/ZSharp/<project PID>/logs/`.
+
+Report names use local time in `HHMMSS-YYYY-MM-DD.log` format, for example
+`184503-2026-12-12.log`. Failures in the same second share a file.
+Reports include the runtime version, entry and available call locations.
+On Windows an unhandled native exception also records its exception code
+and address when the runtime can write a report.
+
 ## Generation 2 compiled game add-ons
 
 See [Game add-ons](GAME_ADDONS.md) for `.zmod` and `.zdlc` packaging and for
@@ -880,6 +896,9 @@ CORS, mixed-content and browser TLS rules. Set `credentials: "same-origin":` in
 bZVM to send browser credentials to the page origin. The default is `"omit"`.
 Native HTTP uses direct connections with the bundled CPython's certificate
 verification and carries requests and responses through private worker IPC.
+If HTTPS reports that a trusted issuer could not be found, check the server's
+certificate chain and the machine's trusted CA certificates. Deployments with
+a private CA can set `SSL_CERT_FILE` to an appropriate PEM CA bundle.
 Configure URL parameters explicitly, including the scheme, on native ZVM.
 
 ### Named WebSockets

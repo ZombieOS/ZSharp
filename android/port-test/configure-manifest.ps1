@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory)] [string]$Source,
     [Parameter(Mandatory)] [string]$Destination,
     [ValidateRange(1, 2100000000)] [int]$VersionCode = 2,
-    [ValidatePattern('^[0-9]+(?:\.[0-9]+){1,3}$')] [string]$VersionName = '0.2',
+    [ValidatePattern('^[0-9]+(?:\.[0-9]+){1,3}(?:-beta[1-9][0-9]*)?$')] [string]$VersionName = '0.2',
     [switch]$Store
 )
 

@@ -2,9 +2,9 @@
 
 Z# is a programming language for scripts, desktop apps, and games. Its compiler turns `.zsharp` files into bytecode for the Z# Virtual Machine (ZVM).
 
-**Generation 2 Beta 1 · 2.111.0.0**
+**Generation 2 Beta 2 · 2.0.0.0-beta2**
 
-On Windows and Linux x86-64, enable **Beta updates** in Z# Hub and select **Check for updates**. The [beta release notes](https://downloads.zsharp.zombieos.com/betas/2.111.0.0-beta.1/RELEASE-NOTES.md) cover the changes and player downloads.
+On Windows and Linux x86-64, enable **Beta updates** in Z# Hub and select **Check for updates**. The [beta release notes](https://downloads.zsharp.zombieos.com/betas/2.0.0.0-beta2/RELEASE-NOTES.md) cover the changes and player downloads.
 
 ## Try Z#
 
@@ -54,7 +54,7 @@ For Visual Studio and other multi-config generators, add `--config Debug` to the
 To build the Gen 2 beta, use this configuration. Keep Gen 2 projects at `ZSharp: [2.0.0.0]:`.
 
 ```sh
-cmake -S . -B build-beta -DZSHARP_GEN2_PREVIEW=ON -DZSHARP_BETA_RELEASE_VERSION=2.111.0.0 -DZSHARP_UPDATE_VERSION=1.99.0.1
+cmake -S . -B build-beta -DZSHARP_GEN2_PREVIEW=ON -DZSHARP_BETA_RELEASE_VERSION=2.0.0.0-beta2 -DZSHARP_UPDATE_VERSION=1.99.0.2
 cmake --build build-beta
 ```
 

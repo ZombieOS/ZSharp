@@ -8,7 +8,7 @@ execute_process(
     RESULT_VARIABLE runtime_version_result
     OUTPUT_VARIABLE runtime_version_output
 )
-string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+"
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+(-beta[1-9][0-9]*)?"
        test_version "${runtime_version_output}")
 if(NOT runtime_version_result EQUAL 0 OR test_version STREQUAL "")
     message(FATAL_ERROR "Could not read the test runtime version")

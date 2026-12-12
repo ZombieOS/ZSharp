@@ -11,6 +11,8 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
 #ifdef ZSHARP_UPDATE_VERSION
         puts(ZSHARP_UPDATE_VERSION);
+#elif defined(ZSHARP_BETA_RELEASE_VERSION)
+        puts(ZSHARP_BETA_RELEASE_VERSION);
 #else
         printf("%d.%d.%d.%d\n", ZSHARP_VERSION_MAJOR, ZSHARP_VERSION_MINOR,
                ZSHARP_VERSION_PATCH, ZSHARP_VERSION_REVISION);

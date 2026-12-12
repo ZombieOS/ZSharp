@@ -23,6 +23,9 @@ typedef struct LoopContext {
 typedef struct Parser {
     ZSharpLexer lexer;
     ZSharpToken current;
+    ZSharpToken previous;
+    uint32_t statement_line;
+    uint32_t statement_column;
     int failed;
     ZSharpDiagnostic *diagnostic;
     LoopContext loops[64];
@@ -74,6 +77,7 @@ static void fail_at(Parser *parser, const ZSharpToken *token,
 
 static void advance_token(Parser *parser) {
     if (parser->failed) return;
+    parser->previous = parser->current;
     parser->current = zsharp_lexer_next(&parser->lexer);
     if (parser->current.type == ZTOKEN_ERROR) {
         if (zsharp_token_is_unterminated_comment(&parser->current)) {
@@ -299,11 +303,27 @@ static int parse_visibility(Parser *parser, int *is_public) {
 
 static ZSharpInstruction *emit(Parser *parser, ZSharpFunction *function,
                                ZSharpOpCode op) {
-    ZSharpInstruction *instruction =
-        zsharp_function_add_instruction(function);
+    size_t index = function->instruction_count;
+    uint32_t line = parser->statement_line;
+    uint32_t column = parser->statement_column;
+    ZSharpInstruction *instruction = zsharp_function_add_instruction(function);
     if (instruction == NULL) {
         fail_at(parser, &parser->current, "out of memory");
         return NULL;
+    }
+    if (line == 0) {
+        line = parser->previous.line;
+        column = parser->previous.column;
+    }
+    if (line != 0 && (function->location_count == 0 ||
+        function->locations[function->location_count - 1].line != line ||
+        function->locations[function->location_count - 1].column != column)) {
+        ZSharpSourceLocation *location = zsharp_function_add_location(function);
+        if (location == NULL) {
+            fail_at(parser, &parser->current, "out of memory");
+            return NULL;
+        }
+        *location = (ZSharpSourceLocation){(uint32_t)index, line, column};
     }
     instruction->op = op;
     return instruction;
@@ -2074,7 +2094,18 @@ static int parse_feed(Parser *parser, ZSharpFunction *function) {
            emit(parser, function, ZOP_RETURN_VALUE) != NULL;
 }
 
-static int parse_statement(Parser *parser, ZSharpFunction *function);
+static int parse_statement_body(Parser *parser, ZSharpFunction *function);
+
+static int parse_statement(Parser *parser, ZSharpFunction *function) {
+    uint32_t line = parser->statement_line;
+    uint32_t column = parser->statement_column;
+    parser->statement_line = parser->current.line;
+    parser->statement_column = parser->current.column;
+    int ok = parse_statement_body(parser, function);
+    parser->statement_line = line;
+    parser->statement_column = column;
+    return ok;
+}
 
 static int parse_statement_block(Parser *parser, ZSharpFunction *function) {
     if (!consume_type(parser, ZTOKEN_LEFT_PAREN, "'(' before the block")) {
@@ -3137,7 +3168,7 @@ static int parse_mod_feed(Parser *parser, ZSharpFunction *function) {
     return 1;
 }
 
-static int parse_statement(Parser *parser, ZSharpFunction *function) {
+static int parse_statement_body(Parser *parser, ZSharpFunction *function) {
     if (is_mod_call(parser, "feed")) return parse_mod_feed(parser, function);
     if (is_mod_call(parser, "run")) return parse_mod_run(parser, function);
     ZSharpLexer look = parser->lexer;
@@ -3416,7 +3447,7 @@ static int function_cache_key(const Parser *parser, const ZSharpRoom *room,
     /* Cache I/O costs more than lowering a short function. */
     if ((size_t)(end->current - start) < minimum_cached_body) return 0;
     zsharp_sha256_init(&hash);
-    cache_hash_text(&hash, "zsharp-function-body-v1");
+    cache_hash_text(&hash, "zsharp-function-body-v2");
     cache_hash_text(&hash, parser->source_name);
     cache_hash_text(&hash, room->qualified_name);
     cache_hash_count(&hash, room->visibility);
@@ -3428,6 +3459,7 @@ static int function_cache_key(const Parser *parser, const ZSharpRoom *room,
     cache_hash_count(&hash, function->disable_auto_run);
     cache_hash_count(&hash, function->return_type);
     cache_hash_count(&hash, function->parameter_count);
+    cache_hash_count(&hash, parser->current.column);
     for (size_t i = 0; i < function->parameter_count; i++) {
         const ZSharpParameter *parameter = &function->parameters[i];
         cache_hash_count(&hash, parameter->type);
@@ -3466,6 +3498,7 @@ static int parse_function_after_name(Parser *parser, ZSharpRoom *room,
         fail_at(parser, &parser->current, "function names beginning __zsharp_c_init_ are reserved"); return 0;
     }
     if (!parse_parameters(parser, function, allow_dr)) return 0;
+    function->source_line = parser->current.line;
     if (parser->function_cache != NULL && !parser->failed) {
         const ZSharpFunctionCache *cache = parser->function_cache;
         ZSharpLexer end;
@@ -3607,6 +3640,8 @@ static int parse_text_initializer(Parser *parser, ZSharpRoom *room,
                                   ZSharpVariable *variable) {
     ZSharpFunction *function = NULL;
     ZSharpInstruction *store;
+    uint32_t line = parser->statement_line;
+    uint32_t column = parser->statement_column;
     size_t index;
     for (index = 0; index < room->function_count; index++) {
         if (strcmp(room->functions[index].name, ZSHARP_TEXT_INITIALIZER_NAME) == 0) {
@@ -3631,9 +3666,13 @@ static int parse_text_initializer(Parser *parser, ZSharpRoom *room,
         fail_at(parser, &parser->current, "out of memory");
         return 0;
     }
-    if (!parse_expression(parser, function) ||
-        !consume_type(parser, ZTOKEN_COLON, "':' after the text initializer")) return 0;
-    store = emit(parser, function, ZOP_STORE_FIELD);
+    parser->statement_line = parser->current.line;
+    parser->statement_column = parser->current.column;
+    int ok = parse_expression(parser, function) &&
+             consume_type(parser, ZTOKEN_COLON, "':' after the text initializer");
+    store = ok ? emit(parser, function, ZOP_STORE_FIELD) : NULL;
+    parser->statement_line = line;
+    parser->statement_column = column;
     if (store == NULL) return 0;
     store->operand = zsharp_copy_text(variable->name, strlen(variable->name));
     if (store->operand == NULL) {

@@ -1,6 +1,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "hash.h"
+#include "update_version.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -75,8 +76,8 @@ static char installer_desktop_error[512];
 #endif
 
 typedef struct ReleaseInfo {
-    int update_available;
-    char *version;
+    int version_order;
+    char version[ZSHARP_UPDATE_VERSION_CAPACITY];
     char *archive_url;
     char *archive_sha256;
     uint64_t archive_size;
@@ -869,56 +870,6 @@ static int json_u64(const char *begin, const char *end, const char *key,
     return 1;
 }
 
-static int valid_version(const char *version) {
-    const char *cursor = version;
-    int parts = 0;
-    for (;;) {
-        int digits = 0;
-        while (isdigit((unsigned char)*cursor)) {
-            cursor++;
-            digits++;
-        }
-        if (!digits) return 0;
-        parts++;
-        if (*cursor == '\0') return parts == 4;
-        if (*cursor != '.' || parts >= 4) return 0;
-        cursor++;
-    }
-}
-
-static int compare_versions(const char *left, const char *right) {
-    const char *left_cursor = left;
-    const char *right_cursor = right;
-    int part;
-    for (part = 0; part < 4; part++) {
-        const char *left_end = left_cursor;
-        const char *right_end = right_cursor;
-        const char *left_number;
-        const char *right_number;
-        size_t left_length;
-        size_t right_length;
-        int comparison;
-        while (isdigit((unsigned char)*left_end)) left_end++;
-        while (isdigit((unsigned char)*right_end)) right_end++;
-        left_number = left_cursor;
-        right_number = right_cursor;
-        while (left_number + 1 < left_end && *left_number == '0')
-            left_number++;
-        while (right_number + 1 < right_end && *right_number == '0')
-            right_number++;
-        left_length = (size_t)(left_end - left_number);
-        right_length = (size_t)(right_end - right_number);
-        if (left_length < right_length) return -1;
-        if (left_length > right_length) return 1;
-        comparison = memcmp(left_number, right_number, left_length);
-        if (comparison < 0) return -1;
-        if (comparison > 0) return 1;
-        left_cursor = *left_end == '.' ? left_end + 1 : left_end;
-        right_cursor = *right_end == '.' ? right_end + 1 : right_end;
-    }
-    return 0;
-}
-
 static int valid_sha256(char *sha256) {
     size_t index;
     if (strlen(sha256) != 64) return 0;
@@ -930,7 +881,8 @@ static int valid_sha256(char *sha256) {
 }
 
 static int parse_release(const char *manifest, const char *platform,
-                         const char *current_version, ReleaseInfo *release,
+                         const ZSharpReleaseVersion *current_version,
+                         ReleaseInfo *release,
                          char *error,
                          size_t error_size) {
     const char *begin;
@@ -938,6 +890,7 @@ static int parse_release(const char *manifest, const char *platform,
     const char *download_begin;
     const char *download_end;
     const char *manifest_end = manifest + strlen(manifest);
+    ZSharpUpdateRelease versions;
     uint64_t schema = 0;
     memset(release, 0, sizeof(*release));
     if (!json_u64(manifest, manifest_end, "schema", &schema) || schema != 1) {
@@ -945,15 +898,14 @@ static int parse_release(const char *manifest, const char *platform,
                      "the update site returned an unsupported manifest");
         return 0;
     }
-    release->version = json_string(manifest, manifest_end, "latestVersion");
-    if (release->version == NULL || !valid_version(release->version)) {
+    if (!zsharp_update_release(manifest, &versions)) {
         report_error(error, error_size,
                      "the update site returned invalid version metadata");
         return 0;
     }
-    release->update_available =
-        compare_versions(release->version, current_version) > 0;
-    if (!release->update_available) return 1;
+    strcpy(release->version, versions.display);
+    release->version_order = zsharp_update_compare(&versions, current_version);
+    if (release->version_order <= 0) return 1;
     if (!json_object(manifest, "download", &download_begin, &download_end)) {
         report_error(error, error_size,
                      "the update site did not provide the ZVM archive");
@@ -1033,7 +985,6 @@ static int parse_release(const char *manifest, const char *platform,
 }
 
 static void release_free(ReleaseInfo *release) {
-    free(release->version);
     free(release->archive_url);
     free(release->archive_sha256);
     free(release->runtime_path);
@@ -1480,6 +1431,7 @@ static int installer_core_main(int argc, char **argv) {
     const char *artifact_override = getenv("ZSHARP_INSTALLER_ARTIFACT_FILE");
     const char *directory_argument = getenv("ZSHARP_INSTALLER_INSTALL_DIR");
     const char *current_version = "0.0.0.0";
+    ZSharpReleaseVersion installed_version;
     int automatic = 0;
     int check_mode = 0;
     int quiet = 0;
@@ -1565,8 +1517,8 @@ static int installer_core_main(int argc, char **argv) {
         strcpy(error, "this operating system or CPU is not supported");
         goto done;
     }
-    if (!valid_version(current_version)) {
-        strcpy(error, "the current Z# version must have four numeric parts");
+    if (!zsharp_release_version(current_version, &installed_version)) {
+        strcpy(error, "the current Z# version must have four numeric parts and may end in -betaN");
         goto done;
     }
     if (!custom_manifest) {
@@ -1627,15 +1579,14 @@ static int installer_core_main(int argc, char **argv) {
     manifest = read_text_file(manifest_file, INSTALLER_MANIFEST_LIMIT,
                               error, sizeof(error));
     if (manifest == NULL ||
-        !parse_release(manifest, platform, current_version, &release,
+        !parse_release(manifest, platform, &installed_version, &release,
                        error, sizeof(error))) goto done;
-    if (!release.update_available) {
-        if (notify_result &&
-            compare_versions(release.version, current_version) == 0)
+    if (release.version_order <= 0) {
+        if (notify_result && release.version_order == 0)
             show_result_notification("Z#", "Z# is up to date.");
         if (!quiet) {
-            if (compare_versions(release.version, current_version) == 0)
-                printf("Z# %s is already current.\n", current_version);
+            if (release.version_order == 0)
+                printf("Z# %s is already current.\n", release.version);
             else
                 printf("Installed Z# %s is newer than available %s; "
                        "no update was installed.\n",
@@ -1927,7 +1878,7 @@ done:
 #ifdef ZSHARP_INSTALLER_GUI
     if (installer_gui_running) {
         snprintf(installer_gui_error, sizeof(installer_gui_error), "%s", error);
-        if (result == 0 && release.update_available && release.version != NULL)
+        if (result == 0 && release.version_order > 0)
             snprintf(installer_gui_version, sizeof(installer_gui_version),
                      "%s", release.version);
     }

@@ -33,6 +33,23 @@ class NetworkError(ValueError):
     """An error whose message contains no request data."""
 
 
+def certificate_error_message(error):
+    # OpenSSL's sanitized reason codes are stable. Avoid passing through
+    # verify_message, which can include a request hostname.
+    reasons = {
+        9: "the certificate is not yet valid",
+        10: "the certificate has expired",
+        18: "the certificate is self-signed and untrusted",
+        19: "the certificate chain contains an untrusted self-signed certificate",
+        20: "a trusted issuer could not be found",
+        21: "a trusted issuer could not be found",
+        62: "the certificate does not match the hostname",
+        64: "the certificate does not match the IP address",
+    }
+    reason = reasons.get(error.verify_code)
+    return "TLS certificate verification failed" + (f" ({reason})" if reason else "")
+
+
 def export(function):
     function.__zsharp_export__ = True
     return function
@@ -254,8 +271,8 @@ def http_request(context, options):
                     context.emit(options["onResponse"], status, body)
         except NetworkError as exc:
             failed(str(exc))
-        except ssl.SSLCertVerificationError:
-            failed("TLS certificate verification failed")
+        except ssl.SSLCertVerificationError as exc:
+            failed(certificate_error_message(exc))
         except ssl.SSLError:
             failed("TLS connection failed")
         except TimeoutError:

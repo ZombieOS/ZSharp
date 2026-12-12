@@ -3,10 +3,8 @@
 #include "updater.h"
 
 #include "zsharp.h"
+#include "update_version.h"
 
-#include <ctype.h>
-#include <errno.h>
-#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,6 +121,8 @@ static char *parent_directory(const char *path) {
 static void current_version(char *version, size_t capacity) {
 #ifdef ZSHARP_UPDATE_VERSION
     snprintf(version, capacity, "%s", ZSHARP_UPDATE_VERSION);
+#elif defined(ZSHARP_BETA_RELEASE_VERSION)
+    snprintf(version, capacity, "%s", ZSHARP_BETA_RELEASE_VERSION);
 #else
     snprintf(version, capacity, "%d.%d.%d.%d",
              ZSHARP_VERSION_MAJOR, ZSHARP_VERSION_MINOR,
@@ -292,37 +292,6 @@ int zsharp_update_preferences_save(
 
 #ifdef _WIN32
 
-static int version_parts(const char *version, unsigned long parts[4]) {
-    const char *cursor = version;
-    int index;
-    for (index = 0; index < 4; index++) {
-        char *end = NULL;
-        unsigned long value;
-        if (!isdigit((unsigned char)*cursor)) return 0;
-        errno = 0;
-        value = strtoul(cursor, &end, 10);
-        if (errno == ERANGE || end == cursor) return 0;
-        parts[index] = value;
-        if (index == 3) return *end == '\0';
-        if (*end != '.') return 0;
-        cursor = end + 1;
-    }
-    return 0;
-}
-
-static int compare_versions(const char *left, const char *right) {
-    unsigned long left_parts[4];
-    unsigned long right_parts[4];
-    int index;
-    if (!version_parts(left, left_parts) ||
-        !version_parts(right, right_parts)) return 0;
-    for (index = 0; index < 4; index++) {
-        if (left_parts[index] < right_parts[index]) return -1;
-        if (left_parts[index] > right_parts[index]) return 1;
-    }
-    return 0;
-}
-
 #define ZSHARP_AGENT_CLASS L"ZombieOS.ZSharp.UpdateAgent.Window"
 #define ZSHARP_AGENT_MUTEX L"Local\\ZombieOS.ZSharp.UpdateAgent"
 #define ZSHARP_AGENT_RUN_VALUE L"ZombieOS ZSharp Update Agent"
@@ -360,27 +329,7 @@ static WCHAR *wide_text(const char *text) {
     return result;
 }
 
-static int parse_latest_version(const char *manifest, char *version,
-                                size_t capacity) {
-    const char *cursor = strstr(manifest, "\"latestVersion\"");
-    const char *end;
-    size_t length;
-    if (cursor == NULL) return 0;
-    cursor = strchr(cursor + 15, ':');
-    if (cursor == NULL) return 0;
-    cursor++;
-    while (isspace((unsigned char)*cursor)) cursor++;
-    if (*cursor++ != '"') return 0;
-    end = strchr(cursor, '"');
-    if (end == NULL) return 0;
-    length = (size_t)(end - cursor);
-    if (length == 0 || length >= capacity) return 0;
-    memcpy(version, cursor, length);
-    version[length] = '\0';
-    return version_parts(version, (unsigned long[4]){0, 0, 0, 0});
-}
-
-static int fetch_latest_version(char *version, size_t capacity, int beta) {
+static int fetch_latest_version(ZSharpUpdateRelease *release, int beta) {
     HINTERNET session = NULL;
     HINTERNET connection = NULL;
     HINTERNET request = NULL;
@@ -437,7 +386,7 @@ static int fetch_latest_version(char *version, size_t capacity, int beta) {
         length += (size_t)read;
         manifest[length] = '\0';
     }
-    ok = parse_latest_version(manifest, version, capacity);
+    ok = zsharp_update_release(manifest, release);
 done:
     free(manifest);
     if (request != NULL) WinHttpCloseHandle(request);
@@ -462,12 +411,23 @@ static void agent_notify(const WCHAR *title, const WCHAR *message,
 
 static DWORD WINAPI agent_check_thread(LPVOID parameter) {
     AgentCheck *check = (AgentCheck *)parameter;
-    char latest[64];
-    char installed[64];
-    int fetched = fetch_latest_version(latest, sizeof(latest), check->beta);
+    ZSharpUpdateRelease release;
+    ZSharpReleaseVersion installed_version;
+    char installed[ZSHARP_UPDATE_VERSION_CAPACITY];
+    int fetched = fetch_latest_version(&release, check->beta);
     current_version(installed, sizeof(installed));
-    if (fetched && compare_versions(latest, installed) > 0) {
-        char *message = _strdup(latest);
+    int valid = zsharp_release_version(installed, &installed_version);
+#ifdef ZSHARP_BETA_RELEASE_VERSION
+    ZSharpReleaseVersion beta_version;
+    if (zsharp_release_version(ZSHARP_BETA_RELEASE_VERSION, &beta_version) &&
+        beta_version.beta != 0) {
+        installed_version = beta_version;
+        valid = 1;
+    }
+#endif
+    if (fetched && valid &&
+        zsharp_update_compare(&release, &installed_version) > 0) {
+        char *message = _strdup(release.display);
         if (message != NULL)
             PostMessageW(check->window, ZSHARP_AGENT_UPDATE_MESSAGE,
                          (WPARAM)check->beta,

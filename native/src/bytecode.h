@@ -304,6 +304,12 @@ int zsharp_call_target_decode(const char *text, ZSharpInstruction *target,
 
 #define ZSHARP_TEXT_INITIALIZER_NAME "$text.init"
 
+typedef struct ZSharpSourceLocation {
+    uint32_t instruction;
+    uint32_t line;
+    uint32_t column;
+} ZSharpSourceLocation;
+
 typedef struct ZSharpFunction {
     int is_public;
     int is_horde;
@@ -316,6 +322,10 @@ typedef struct ZSharpFunction {
     size_t outcome_count;
     ZSharpInstruction *instructions;
     size_t instruction_count;
+    ZSharpSourceLocation *locations;
+    size_t location_count;
+    size_t location_capacity;
+    uint32_t source_line;
 } ZSharpFunction;
 
 #define ZSHARP_MOD_FEED_LIMIT 64u
@@ -362,6 +372,7 @@ typedef struct ZSharpProgram {
     unsigned char project_identity[ZSHARP_SHA256_SIZE];
     unsigned char build_hash[ZSHARP_SHA256_SIZE];
     char *source_name;
+    char *source_path;
     ZSharpScriptType script_type;
     int has_window;
     ZSharpWindow window;
@@ -388,6 +399,9 @@ ZSharpVariable *zsharp_room_add_variable(ZSharpRoom *room);
 ZSharpFunction *zsharp_room_add_function(ZSharpRoom *room);
 ZSharpParameter *zsharp_function_add_parameter(ZSharpFunction *function);
 ZSharpInstruction *zsharp_function_add_instruction(ZSharpFunction *function);
+ZSharpSourceLocation *zsharp_function_add_location(ZSharpFunction *function);
+const ZSharpSourceLocation *zsharp_function_find_location(
+    const ZSharpFunction *function, size_t instruction);
 ZSharpImport *zsharp_window_add_import(ZSharpWindow *window);
 ZSharpUIElement *zsharp_window_add_element(ZSharpWindow *window);
 ZSharpUIProperty *zsharp_ui_element_add_property(ZSharpUIElement *element);

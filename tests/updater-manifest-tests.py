@@ -70,6 +70,45 @@ def option(arguments, name):
     return arguments[arguments.index(name) + 1]
 
 
+def check_version_order(installer, root):
+    """Observe whether installer proceeds to download metadata validation."""
+    cases = (
+        ("2.0.0.0-beta2", "2.0.0.0-beta2", None, "already current"),
+        ("2.0.0.0-beta2", "2.0.0.0-beta10", None, "did not provide the ZVM archive"),
+        ("2.0.0.0-beta10", "2.0.0.0-beta2", None, "no update was installed"),
+        ("2.0.0.0-beta10", "2.0.0.0", None, "did not provide the ZVM archive"),
+        ("2.0.0.0", "2.0.0.0-beta10", None, "no update was installed"),
+        ("1.5.0.0", "1.99.0.2", "2.0.0.0-beta2", "did not provide the ZVM archive"),
+        ("1.99.0.1", "1.99.0.2", "2.0.0.0-beta2", "did not provide the ZVM archive"),
+        ("1.99.0.2", "1.99.0.2", "2.0.0.0-beta2", "Z# 2.0.0.0-beta2 is already current"),
+        ("2.0.0.0-beta2", "1.99.0.10", "2.0.0.0-beta10", "did not provide the ZVM archive"),
+        ("2.0.0.0-beta2", "1.99.0.1", "2.111.0.0", "no update was installed"),
+        ("2.0.0.0", "1.99.0.2", "2.0.0.0-beta2", "no update was installed"),
+        ("1.5.0.0", "2.0.0.0-beta0", None, "invalid version metadata"),
+        ("1.5.0.0", "2.0.0.0-beta4294967296", None, "invalid version metadata"),
+        ("1.5.0.0", "1.99.0.2", "2.0.0.0-beta", "invalid version metadata"),
+        ("2.0.0.0-beta", "2.0.0.0", None, "current Z# version must have four numeric parts"),
+    )
+    manifest = root / "versions.json"
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith("ZSHARP_")}
+    for current, latest, display, expected in cases:
+        data = {"schema": 1, "download": {"latestVersion": "ignored"}, "latestVersion": latest}
+        if display is not None:
+            data["releaseVersion"] = display
+        if expected == "did not provide the ZVM archive":
+            del data["download"]
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        result = subprocess.run([str(installer), "--check", "--current-version", current,
+                                 "--manifest-file", str(manifest),
+                                 "--install-dir", str(root / "version-install")],
+                                env=environment, capture_output=True, text=True, timeout=10)
+        assert expected in result.stdout + result.stderr, (current, data, result)
+        success = expected.endswith("already current") or expected == "no update was installed"
+        assert (result.returncode == 0) == success, (current, data, result)
+    print(f"Updater version ordering: {len(cases)} comparisons passed")
+
+
 def main():
     if os.name == "nt":
         print("Updater manifest handoffs: skipped (POSIX harness)")
@@ -78,12 +117,13 @@ def main():
         raise SystemExit("usage: updater-manifest-tests.py DRIVER INSTALLER")
     driver, installer = (Path(argument).resolve() for argument in sys.argv[1:])
     version = subprocess.check_output([str(driver), "--version"], text=True).strip()
-    assert re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version), version
+    assert re.fullmatch(r"\d+\.\d+\.\d+\.\d+(?:-beta[1-9]\d*)?", version), version
     operating_system = "macos" if sys.platform == "darwin" else "linux"
     mirror = "https://mirror.example/zsharp/update.js?channel=owned-test"
     checks = 0
     with tempfile.TemporaryDirectory(prefix="zsharp-updater-manifest-") as temporary:
         root = Path(temporary)
+        check_version_order(installer, root)
         for mode in ("manual", "background"):
             for channel in ("stable", "beta"):
                 for custom in (False, True):

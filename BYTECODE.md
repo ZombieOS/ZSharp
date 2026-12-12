@@ -1,5 +1,13 @@
 # Z# bytecode identity and integrity
 
+Generation 2 Beta 2 optionally appends a source map to format `0.34`.
+The map starts with `ZSL1` and a project-relative source path. It stores a
+body-start line and a count of source locations for each function in room
+order. Each location is a triple of u32 instruction index, line, and
+column. The existing whole-file hash covers the map. Beta 1 readers run the
+existing instruction stream unchanged, and Beta 2 readers can still run
+older files without the map.
+
 Format `0.34` adds `ZOP_MOD_FEED_GROUPED` (90). Its u32 operand counts the
 preceding literal instructions. These start with a numeric script count and
 text paths. Each group adds a text path, a numeric field count, and pairs of

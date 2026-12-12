@@ -19,13 +19,22 @@ The Z# Hub stores three per-user update preferences:
 Stable releases are published through `update.js`; beta releases are published
 through `beta.js`, so stable installations do not receive beta builds.
 
-Gen 2 Beta 1 displays `2.111.0.0` and targets Z# language version `2.0.0.0`.
-Build its desktop runtime with `-DZSHARP_GEN2_PREVIEW=ON`,
-`-DZSHARP_BETA_RELEASE_VERSION=2.111.0.0`, and
-`-DZSHARP_UPDATE_VERSION=1.99.0.1`. The last value is the numeric update
-version for `beta.js`. It lets existing installers pick up the beta and then
-upgrade to `2.0.0.0`. When the full release ships, publish its manifest to
-both channels so users who opted into beta updates receive it.
+Gen 2 betas use release names such as `2.0.0.0-beta2`. A higher beta number
+sorts later, and the full `2.0.0.0` release sorts after every beta of that
+version. Projects still target `ZSharp: [2.0.0.0]:`.
+
+Build Beta 2 with `-DZSHARP_GEN2_PREVIEW=ON`,
+`-DZSHARP_BETA_RELEASE_VERSION=2.0.0.0-beta2`, and
+`-DZSHARP_UPDATE_VERSION=1.99.0.2`. The live beta feed sets
+`releaseVersion` to the public name and `latestVersion` to `1.99.0.2`.
+Earlier installers use the numeric field to upgrade from stable or Beta 1.
+New installers also accept the suffixed release name directly in
+`latestVersion` and as a `--current-version` argument. When the full
+release ships, publish its manifest to both channels so users who opted
+into beta updates receive it.
+
+To generate dual version metadata with `scripts/build-installers.ps1`, add
+`-Beta -Version 1.99.0.2 -ReleaseVersion 2.0.0.0-beta2`.
 
 ## 1.4.0.1 server migration
 

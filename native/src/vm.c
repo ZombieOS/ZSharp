@@ -38,6 +38,7 @@
 #include "lauxlib.h"
 #include "lualib.h"
 
+#include <errno.h>
 #include <math.h>
 #include <limits.h>
 #include <stdint.h>
@@ -53,11 +54,11 @@
 #include <process.h>
 #else
 #include <dlfcn.h>
-#include <errno.h>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include <fcntl.h>
@@ -69,29 +70,38 @@
 #define ZSHARP_MAX_CALL_DEPTH 256
 
 #ifdef _WIN32
-static int run_bridge_command_hidden(const char *command) {
+static int extract_python_archive(const char *archive, const char *destination) {
     STARTUPINFOA startup = {0};
     PROCESS_INFORMATION process = {0};
-    char *mutable_command;
+    char tar[MAX_PATH];
+    char command[4800];
     DWORD exit_code = 1;
-    size_t length = strlen(command) + 16;
-    mutable_command = (char *)malloc(length);
-    if (mutable_command == NULL) return -1;
-    snprintf(mutable_command, length, "cmd.exe /c %s", command);
+    UINT length = GetSystemDirectoryA(tar, sizeof(tar));
+    if (!length || length > sizeof(tar) - sizeof("\\tar.exe")) return 0;
+    memcpy(tar + length, "\\tar.exe", sizeof("\\tar.exe"));
+    if (snprintf(command, sizeof(command), "\"%s\" -xzf \"%s\" -C \"%s\"",
+                 tar, archive, destination) >= (int)sizeof(command)) return 0;
     startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE;
-    if (!CreateProcessA(NULL, mutable_command, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW, NULL, NULL, &startup, &process)) {
-        free(mutable_command);
-        return -1;
-    }
-    free(mutable_command);
+    if (!CreateProcessA(tar, command, NULL, NULL, FALSE,
+                        CREATE_NO_WINDOW, NULL, NULL, &startup, &process)) return 0;
     WaitForSingleObject(process.hProcess, INFINITE);
     GetExitCodeProcess(process.hProcess, &exit_code);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
-    return (int)exit_code;
+    return exit_code == 0;
+}
+#else
+static int extract_python_archive(const char *archive, const char *destination) {
+    int status;
+    pid_t child = fork();
+    pid_t waited;
+    if (child < 0) return 0;
+    if (child == 0) {
+        execlp("tar", "tar", "-xzf", archive, "-C", destination, (char *)NULL);
+        _exit(127);
+    }
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    return waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 #endif
 
@@ -469,19 +479,198 @@ static int bootstrap_python_archive(const char *directory,
     return 1;
 }
 
+#ifdef _WIN32
+#define PYTHON_EXECUTABLE "python/python.exe"
+#else
+#define PYTHON_EXECUTABLE "python/bin/python3"
+#endif
+#define PYTHON_BRIDGE "python/zsharp_bridge.py"
+#define PYTHON_NETWORK "python/zsharp_network.py"
+
+static int python_path(char *path, size_t capacity, const char *directory,
+                       const char *name) {
+    int needed = snprintf(path, capacity, "%s/%s", directory, name);
+    return needed >= 0 && (size_t)needed < capacity;
+}
+
+static int python_directory_is_regular(const char *path) {
+#ifdef _WIN32
+    DWORD attributes = GetFileAttributesA(path);
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+        !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+    struct stat info;
+    return lstat(path, &info) == 0 && S_ISDIR(info.st_mode);
+#endif
+}
+
+static int python_make_directory(const char *path) {
+#ifdef _WIN32
+    if (CreateDirectoryA(path, NULL)) return 1;
+#else
+    if (mkdir(path, 0700) == 0) return 1;
+#endif
+    return python_directory_is_regular(path);
+}
+
+typedef struct PythonArchiveLock {
+#ifdef _WIN32
+    HANDLE file;
+#else
+    int file;
+#endif
+} PythonArchiveLock;
+
+static int python_archive_lock(const char *path, PythonArchiveLock *lock) {
+#ifdef _WIN32
+    OVERLAPPED request = {0};
+    BY_HANDLE_FILE_INFORMATION info;
+    lock->file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (lock->file == INVALID_HANDLE_VALUE) return 0;
+    if (GetFileInformationByHandle(lock->file, &info) &&
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        LockFileEx(lock->file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &request)) return 1;
+    CloseHandle(lock->file);
+#else
+    int result;
+    struct flock request = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 1};
+    lock->file = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lock->file < 0) return 0;
+    do { result = fcntl(lock->file, F_SETLKW, &request); } while (result < 0 && errno == EINTR);
+    if (result == 0) return 1;
+    close(lock->file);
+#endif
+    return 0;
+}
+
+static void python_archive_unlock(PythonArchiveLock *lock) {
+#ifdef _WIN32
+    CloseHandle(lock->file);
+#else
+    close(lock->file);
+#endif
+}
+
+/* Extract an immutable, content-addressed copy. Replacing the live python/
+ * directory would break other ZVM processes that still use its interpreter. */
+static int python_archive_directory(const char *directory, const char *archive,
+                                    char *resolved, size_t resolved_size,
+                                    char *error, size_t error_size) {
+    unsigned char digest[ZSHARP_SHA256_SIZE], after[ZSHARP_SHA256_SIZE];
+    char hex[ZSHARP_SHA256_SIZE * 2 + 1];
+    char lock_path[2300], cache[2300], marker[2300];
+    char interpreter[2300], bridge[2300], network[2300], python[2300];
+    PythonArchiveLock lock;
+    const char *failure = NULL;
+    FILE *file;
+    if (!python_path(lock_path, sizeof(lock_path), directory, ".zsharp-python.lock") ||
+        !python_path(cache, sizeof(cache), directory, ".zsharp-python")) {
+        snprintf(error, error_size, "bundled Python runtime location is too long");
+        return 0;
+    }
+    if (!python_archive_lock(lock_path, &lock)) {
+        snprintf(error, error_size, "could not lock the bundled Python runtime cache");
+        return 0;
+    }
+    if (!runtime_file_exists(archive) &&
+        !bootstrap_python_archive(directory, archive, error, error_size)) {
+        python_archive_unlock(&lock);
+        return 0;
+    }
+    if (!zsharp_sha256_file(archive, digest)) {
+        failure = "could not read the bundled Python runtime archive";
+        goto done;
+    }
+    zsharp_hash_hex(digest, hex);
+    if (!python_path(resolved, resolved_size, cache, hex) ||
+        !python_path(marker, sizeof(marker), resolved, ".complete") ||
+        !python_path(interpreter, sizeof(interpreter), resolved, PYTHON_EXECUTABLE) ||
+        !python_path(bridge, sizeof(bridge), resolved, PYTHON_BRIDGE) ||
+        !python_path(network, sizeof(network), resolved, PYTHON_NETWORK) ||
+        !python_path(python, sizeof(python), resolved, "python")) {
+        failure = "bundled Python runtime location is too long";
+        goto done;
+    }
+    if (python_directory_is_regular(cache) && python_directory_is_regular(resolved) &&
+        python_directory_is_regular(python) && runtime_file_exists(marker) &&
+        runtime_file_exists(interpreter) && runtime_file_exists(bridge) &&
+        runtime_file_exists(network)) goto done;
+
+    if (!python_make_directory(cache) || !python_make_directory(resolved) ||
+        !python_make_directory(python)) {
+        failure = "could not create the bundled Python runtime cache";
+        goto done;
+    }
+    if (remove(marker) != 0 && errno != ENOENT) {
+        failure = "could not refresh the bundled Python runtime cache";
+        goto done;
+    }
+    if (!extract_python_archive(archive, resolved) ||
+        !runtime_file_exists(interpreter) || !runtime_file_exists(bridge) ||
+        !runtime_file_exists(network)) {
+        failure = "could not unpack the bundled Python runtime and its helpers";
+        goto done;
+    }
+    if (!zsharp_sha256_file(archive, after) || memcmp(digest, after, sizeof(digest))) {
+        failure = "the bundled Python archive changed during extraction; retry the command";
+        goto done;
+    }
+    file = fopen(marker, "wb");
+    if (!file || fclose(file) != 0) {
+        failure = "could not mark the bundled Python runtime cache ready";
+        remove(marker);
+    }
+done:
+    python_archive_unlock(&lock);
+    if (failure) snprintf(error, error_size, "%s", failure);
+    return failure == NULL;
+}
+
+static int python_bundle_directory(const char *executable, int allow_download,
+                                   char *resolved, size_t resolved_size,
+                                   char *error, size_t error_size) {
+    char archive[2300], development_bridge[2300];
+    if (!python_path(archive, sizeof(archive), executable, "python-runtime.tar.gz") ||
+        !python_path(development_bridge, sizeof(development_bridge), executable, PYTHON_BRIDGE)) {
+        snprintf(error, error_size, "bundled Python runtime location is too long");
+        return 0;
+    }
+    if (runtime_file_exists(archive) ||
+        (allow_download && !runtime_file_exists(development_bridge))) {
+        return python_archive_directory(executable, archive, resolved, resolved_size, error, error_size);
+    }
+    int needed = snprintf(resolved, resolved_size, "%s", executable);
+    return needed >= 0 && (size_t)needed < resolved_size;
+}
+
 static int python_runtime_paths(char *python, size_t python_size,
                                 char *bridge, size_t bridge_size,
                                 char *error, size_t error_size) {
     const char *override_python = getenv("ZSHARP_PYTHON_RUNTIME");
     const char *override_bridge = getenv("ZSHARP_PYTHON_BRIDGE");
     char executable[2048] = {0};
+    char resolved[2300];
     char *separator;
-    if (override_python != NULL && override_python[0] != '\0')
+    if (override_python != NULL && override_python[0] != '\0') {
+        if (strlen(override_python) >= python_size) {
+            snprintf(error, error_size, "ZSHARP_PYTHON_RUNTIME path is too long");
+            return 0;
+        }
         snprintf(python, python_size, "%s", override_python);
-    if (override_bridge != NULL && override_bridge[0] != '\0')
+    }
+    if (override_bridge != NULL && override_bridge[0] != '\0') {
+        if (strlen(override_bridge) >= bridge_size) {
+            snprintf(error, error_size, "ZSHARP_PYTHON_BRIDGE path is too long");
+            return 0;
+        }
         snprintf(bridge, bridge_size, "%s", override_bridge);
+    }
 #ifdef _WIN32
-    if (GetModuleFileNameA(NULL, executable, (DWORD)sizeof(executable)) == 0)
+    DWORD length = GetModuleFileNameA(NULL, executable, (DWORD)sizeof(executable));
+    if (!length || length >= sizeof(executable))
         executable[0] = '\0';
     separator = strrchr(executable, '\\');
 #elif defined(__APPLE__)
@@ -500,58 +689,16 @@ static int python_runtime_paths(char *python, size_t python_size,
     }
     separator = strrchr(executable, '/');
 #endif
-    if (separator != NULL) *separator = '\0';
-    if (python[0] == '\0' && executable[0] != '\0') {
-#ifdef _WIN32
-        snprintf(python, python_size, "%s\\python\\python.exe", executable);
-#else
-        snprintf(python, python_size, "%s/python/bin/python3", executable);
-#endif
-        if (!runtime_file_exists(python)) {
-            char archive[2300];
-            char development_bridge[2300];
-            char command[7000];
-#ifdef _WIN32
-            snprintf(archive, sizeof(archive),
-                     "%s\\python-runtime.tar.gz", executable);
-            snprintf(development_bridge, sizeof(development_bridge),
-                     "%s\\python\\zsharp_bridge.py", executable);
-            snprintf(command, sizeof(command),
-                     "\"\"tar\" -xzf \"%s\" -C \"%s\"\"",
-                     archive, executable);
-#else
-            snprintf(archive, sizeof(archive),
-                     "%s/python-runtime.tar.gz", executable);
-            snprintf(development_bridge, sizeof(development_bridge),
-                     "%s/python/zsharp_bridge.py", executable);
-            snprintf(command, sizeof(command),
-                     "tar -xzf \"%s\" -C \"%s\"", archive, executable);
-#endif
-            if (!runtime_file_exists(archive) &&
-                !runtime_file_exists(development_bridge) &&
-                !bootstrap_python_archive(executable, archive, error,
-                                          error_size)) return 0;
-            if (!runtime_file_exists(development_bridge) &&
-                runtime_file_exists(archive) &&
-#ifdef _WIN32
-                run_bridge_command_hidden(command) != 0) {
-#else
-                system(command) != 0) {
-#endif
-                snprintf(error, error_size,
-                         "could not unpack the bundled Python runtime");
-                return 0;
-            }
-            if (!runtime_file_exists(python)) python[0] = '\0';
+    if (separator != NULL && (!*python || !*bridge)) {
+        *separator = '\0';
+        if (!python_bundle_directory(executable, !*python && !*bridge,
+                                     resolved, sizeof(resolved), error, error_size)) return 0;
+        if ((!*python && !python_path(python, python_size, resolved, PYTHON_EXECUTABLE)) ||
+            (!*bridge && !python_path(bridge, bridge_size, resolved, PYTHON_BRIDGE))) {
+            snprintf(error, error_size, "bundled Python helper path is too long");
+            return 0;
         }
-    }
-    if (bridge[0] == '\0' && executable[0] != '\0') {
-#ifdef _WIN32
-        snprintf(bridge, bridge_size, "%s\\python\\zsharp_bridge.py",
-                 executable);
-#else
-        snprintf(bridge, bridge_size, "%s/python/zsharp_bridge.py", executable);
-#endif
+        if ((!override_python || !*override_python) && !runtime_file_exists(python)) *python = '\0';
     }
     if (python[0] == '\0') {
 #ifdef _WIN32
@@ -611,15 +758,21 @@ static void python_worker_cleanup(void) {
 #endif
 }
 
-static int python_worker_start(const char *python, const char *bridge) {
+static int python_worker_start(char *error, size_t error_size) {
+    char python[2300] = {0}, bridge[2300] = {0};
+    if (python_worker_process) return 1;
+    if (!python_runtime_paths(python, sizeof(python), bridge, sizeof(bridge),
+                              error, error_size)) {
+        if (!*error) snprintf(error, error_size, "the Python worker script zsharp_bridge.py was not found");
+        return 0;
+    }
 #ifdef _WIN32
     SECURITY_ATTRIBUTES security = {sizeof(security), NULL, TRUE};
     HANDLE child_input = NULL, child_output = NULL;
     STARTUPINFOA startup = {0};
     PROCESS_INFORMATION process = {0};
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
-    char command[5000];
-    if (python_worker_process) return 1;
+    char command[4700];
     if (!CreatePipe(&child_input, &python_worker_input, &security, 0) ||
         !CreatePipe(&python_worker_output, &child_output, &security, 0)) goto fail;
     SetHandleInformation(python_worker_input, HANDLE_FLAG_INHERIT, 0);
@@ -648,8 +801,10 @@ static int python_worker_start(const char *python, const char *bridge) {
     CloseHandle(child_input); CloseHandle(child_output);
 #else
     int sockets[2];
-    if (python_worker_process > 0) return 1;
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) return 0;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+        snprintf(error, error_size, "could not open the Python worker pipe");
+        return 0;
+    }
     fcntl(sockets[0], F_SETFD, FD_CLOEXEC);
     fcntl(sockets[1], F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
@@ -664,7 +819,12 @@ static int python_worker_start(const char *python, const char *bridge) {
         _exit(127);
     }
     close(sockets[1]);
-    if (python_worker_process < 0) { close(sockets[0]); python_worker_process = 0; return 0; }
+    if (python_worker_process < 0) {
+        close(sockets[0]);
+        python_worker_process = 0;
+        snprintf(error, error_size, "could not start Python for the Z# worker");
+        return 0;
+    }
     python_worker_socket = sockets[0];
 #endif
     if (!python_worker_cleanup_registered) {
@@ -677,6 +837,7 @@ fail:
     if (child_input) CloseHandle(child_input);
     if (child_output) CloseHandle(child_output);
     python_worker_cleanup();
+    snprintf(error, error_size, "could not start Python for the Z# worker");
     return 0;
 #endif
 }
@@ -719,14 +880,14 @@ static int python_worker_read(char *data, size_t size) {
     return 1;
 }
 
-static int python_worker_request(const char *python, const char *bridge,
-                                 const char *module, const char *function,
-                                 const char *input, const char *output) {
+static int python_worker_request(const char *module, const char *function,
+                                 const char *input, const char *output,
+                                 char *error, size_t error_size) {
     const char *fields[4] = {module, function, input, output};
     const char *hex = "0123456789abcdef";
     char request[22000], ack[5];
     size_t used = 0, field, index;
-    if (!python_worker_start(python, bridge)) return 0;
+    if (!python_worker_start(error, error_size)) return 0;
     for (field = 0; field < 4; field++) {
         for (index = 0; fields[field][index]; index++) {
             unsigned char c = (unsigned char)fields[field][index];
@@ -747,8 +908,8 @@ static char *python_worker_network(const char *scope, const char *operation,
                                   const char *payload, char *error,
                                   size_t error_size) {
     enum { frame_limit = 8 * 1024 * 1024 };
-    char python[2048] = {0}, bridge[2048] = {0};
     char header[14], *reply = NULL;
+    const char *failure;
     size_t scope_size = strlen(scope) + 1, op_size = strlen(operation) + 1;
     size_t payload_size = strlen(payload), size = 0, index;
     int good;
@@ -756,16 +917,19 @@ static char *python_worker_network(const char *scope, const char *operation,
         snprintf(error, error_size, "network request exceeds the worker limit");
         return NULL;
     }
-    if (!python_runtime_paths(python, sizeof(python), bridge, sizeof(bridge),
-                              error, error_size)) {
-        if (error[0] == '\0') snprintf(error, error_size, "the bundled Python bridge is missing");
-        return NULL;
-    }
     snprintf(header, sizeof(header), "NET %08lx\n", (unsigned long)(scope_size + op_size + payload_size));
     PYTHON_LOCK();
-    if (!python_worker_start(python, bridge) || !python_worker_write(header, 13) ||
+    if (!python_worker_start(error, error_size)) {
+        PYTHON_UNLOCK();
+        return NULL;
+    }
+    failure = "the Python network worker closed while receiving the request";
+    if (!python_worker_write(header, 13) ||
         !python_worker_write(scope, scope_size) || !python_worker_write(operation, op_size) ||
-        !python_worker_write(payload, payload_size) || !python_worker_read(header, 13)) goto failed;
+        !python_worker_write(payload, payload_size)) goto failed;
+    failure = "the Python network worker exited before replying";
+    if (!python_worker_read(header, 13)) goto failed;
+    failure = "the Python network worker returned an incompatible reply";
     good = memcmp(header, "OK  ", 4) == 0;
     if (header[12] != '\n' || (!good && memcmp(header, "ERR ", 4) != 0)) goto failed;
     for (index = 4; index < 12; index++) {
@@ -773,8 +937,13 @@ static char *python_worker_network(const char *scope, const char *operation,
         if (digit < 0) goto failed;
         size = (size << 4) | (size_t)digit;
     }
-    if (size > frame_limit || (reply = malloc(size + 1)) == NULL ||
-        !python_worker_read(reply, size) || memchr(reply, '\0', size) != NULL) goto failed;
+    if (size > frame_limit) goto failed;
+    reply = malloc(size + 1);
+    if (!reply) {
+        failure = "out of memory reading the Python network worker reply";
+        goto failed;
+    }
+    if (!python_worker_read(reply, size) || memchr(reply, '\0', size) != NULL) goto failed;
     reply[size] = '\0';
     if (!good) {
         snprintf(error, error_size, "network worker: %s", reply);
@@ -787,7 +956,7 @@ failed:
     free(reply);
     python_worker_cleanup();
     PYTHON_UNLOCK();
-    snprintf(error, error_size, "network worker communication failed; verify that the bundled helper matches ZVM");
+    snprintf(error, error_size, "%s", failure);
     return NULL;
 }
 
@@ -797,7 +966,6 @@ static int execute_python_call_unlocked(const ZSharpProgram *program,
                                const char *project_root, RuntimeHeap *heap,
                                RuntimeValue *result, char *error,
                                size_t error_size) {
-    char python[2048] = {0}, bridge[2048] = {0};
     char module[2048], input_path[2300], output_path[2300];
     char relative[1024];
     const char *module_name = instruction->call_file;
@@ -808,12 +976,6 @@ static int execute_python_call_unlocked(const ZSharpProgram *program,
     char *response;
     char *first_tab, *second_tab, *decoded;
     int process_result;
-    if (!python_runtime_paths(python, sizeof(python), bridge, sizeof(bridge),
-                              error, error_size)) {
-        if (error[0] == '\0') snprintf(error, error_size,
-                 "the bundled Python bridge is missing; reinstall Z#");
-        return 0;
-    }
     if (project_length > 0 &&
         strncmp(module_name, program->project_id, project_length) == 0 &&
         module_name[project_length] == '.')
@@ -868,15 +1030,14 @@ static int execute_python_call_unlocked(const ZSharpProgram *program,
         fputc('\n', file);
     }
     fclose(file);
-    process_result = python_worker_request(python, bridge, module,
-        instruction->call_function, input_path, output_path) ? 0 : -1;
+    process_result = python_worker_request(module, instruction->call_function,
+        input_path, output_path, error, error_size) ? 0 : -1;
     file = fopen(output_path, "rb");
     remove(input_path);
     if (file == NULL || process_result != 0) {
         if (file != NULL) fclose(file);
         remove(output_path);
-        snprintf(error, error_size,
-                 "Python runtime exited without a result (code %d)", process_result);
+        if (!*error) snprintf(error, error_size, "Python runtime exited without a result");
         return 0;
     }
     response = (char *)malloc(1024u * 1024u);
@@ -4080,6 +4241,7 @@ static int system_python_paths(const char *filename, char *python,
     const char *runtime_override = getenv("ZSHARP_PYTHON_RUNTIME");
     char home[2300] = {0}, managed[2600];
     char executable[2300] = {0};
+    char bundled[2600] = {0};
     python[0] = '\0'; helper[0] = '\0';
     /* Speech has its own optional environment. Do not bootstrap the unrelated
      * language-bridge runtime or require zsharp_bridge.py just to locate it. */
@@ -4107,6 +4269,13 @@ static int system_python_paths(const char *filename, char *python,
     if (back != NULL && (slash == NULL || back > slash)) slash = back;
     if (slash != NULL) *slash = '\0';
     else executable[0] = '\0';
+    if (*executable) {
+        int located;
+        PYTHON_LOCK();
+        located = python_bundle_directory(executable, 0, bundled, sizeof(bundled), error, error_size);
+        PYTHON_UNLOCK();
+        if (!located) return 0;
+    }
     if (bridge_override != NULL && *bridge_override) {
         if (strlen(bridge_override) >= helper_size) {
             snprintf(error, error_size, "desktop speech helper path is too long");
@@ -4121,8 +4290,8 @@ static int system_python_paths(const char *filename, char *python,
             return 0;
         }
         strcpy(slash + 1, filename);
-    } else if (*executable) {
-        int count = snprintf(helper, helper_size, "%s/python/%s", executable, filename);
+    } else if (*bundled) {
+        int count = snprintf(helper, helper_size, "%s/python/%s", bundled, filename);
         if (count < 0 || (size_t)count >= helper_size) {
             snprintf(error, error_size, "desktop speech helper path is too long");
             return 0;
@@ -4201,17 +4370,16 @@ static int system_python_paths(const char *filename, char *python,
         }
         snprintf(python, python_size, "%s", runtime_override);
     }
-    if (!*python && *executable) {
+    if (!*python && *bundled) {
+        int present = python_path(managed, sizeof(managed), bundled, PYTHON_EXECUTABLE);
 #ifdef _WIN32
         WCHAR wide[3000];
-        snprintf(managed, sizeof(managed), "%s/python/python.exe", executable);
-        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, managed, -1, wide,
+        if (present && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, managed, -1, wide,
                                 sizeof(wide) / sizeof(wide[0])) &&
             GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES && strlen(managed) < python_size)
             snprintf(python, python_size, "%s", managed);
 #else
-        snprintf(managed, sizeof(managed), "%s/python/bin/python3", executable);
-        if (access(managed, X_OK) == 0 && strlen(managed) < python_size)
+        if (present && access(managed, X_OK) == 0 && strlen(managed) < python_size)
             snprintf(python, python_size, "%s", managed);
 #endif
     }
@@ -4593,6 +4761,7 @@ typedef struct RuntimeTry {
     struct RuntimeTry *previous;
     size_t catch_at, finally_at, end, begin, stack_height, catch_local;
     size_t jump;
+    size_t error_instruction;
     char *error;
     int phase, action;
 } RuntimeTry;
@@ -4779,6 +4948,7 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
     size_t stack_count = 0;
     size_t local_count = 0;
     size_t instruction_index = 0;
+    size_t error_instruction = 0;
     uint64_t scene_cursor = 0;
     int watching_scene = 0;
     char *callback_storage = NULL;
@@ -4948,6 +5118,7 @@ resume_execution:
                 action = region->action;
                 if (action == TRY_ERROR) {
                     snprintf(error, error_size, "%s", region->error ? region->error : "runtime error");
+                    error_instruction = region->error_instruction;
                     ok = 0;
                 }
                 jump = region->jump;
@@ -7553,6 +7724,7 @@ source_dependency_loaded:
     }
 
 done:
+    error_instruction = instruction_index;
     action = ok ? TRY_RETURN : TRY_ERROR;
 unwind_try:
     while (region) {
@@ -7574,6 +7746,7 @@ unwind_try:
             region->error = action == TRY_ERROR ? zsharp_copy_text(error, strlen(error)) : NULL;
             region->action = action;
             region->jump = jump;
+            region->error_instruction = error_instruction;
             stack_count = region->stack_height;
             instruction_index = region->finally_at;
             error[0] = 0;
@@ -7590,14 +7763,20 @@ unwind_try:
     interop_current_frame = previous_interop_frame;
     if (!ok && error != NULL && error_size > 0) {
         size_t used = strlen(error);
+        const ZSharpSourceLocation *location = zsharp_function_find_location(function, error_instruction);
+        const char *source = program->source_path && *program->source_path
+            ? program->source_path : program->source_name;
+        const char *room_name = room->qualified_name ? room->qualified_name : room->name;
+        const char *function_name = function->name ? function->name : "<brain>";
+        if (!source) source = "<source>";
+        if (!room_name) room_name = "<room>";
         if (used < error_size - 1) {
-            snprintf(error + used, error_size - used,
-                     "\n  at %s.%s.%s [instruction %zu]",
-                     program->source_name == NULL ? "<source>" :
-                         program->source_name,
-                     room->name == NULL ? "<room>" : room->name,
-                     function->name == NULL ? "<brain>" : function->name,
-                     instruction_index + 1);
+            if (location != NULL)
+                snprintf(error + used, error_size - used, "\n  at %s.%s (%s:%u:%u)",
+                         room_name, function_name, source, location->line, location->column);
+            else
+                snprintf(error + used, error_size - used, "\n  at %s.%s (%s, instruction %zu)",
+                         room_name, function_name, source, error_instruction + 1);
         }
     }
     free(callback_storage);
