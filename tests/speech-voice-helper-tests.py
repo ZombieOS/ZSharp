@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 
 HELPER_PATH = Path(__file__).resolve().parents[1] / "native/python/zsharp_voice.py"
+EXPORT_PATH = HELPER_PATH.parents[2] / "tools/export-pocket-tts-voice.py"
 SPEC = importlib.util.spec_from_file_location("zsharp_voice_test", HELPER_PATH)
 VOICE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VOICE)
@@ -35,6 +36,13 @@ def document(state=None):
             "pitch": 100, "speed": 100, "volume": 100,
             "conditioning": {"encoding": "safetensors-base64", "sha256": hashlib.sha256(state).hexdigest(),
                              "data": base64.b64encode(state).decode("ascii")}}
+
+
+def export_document():
+    value = document()
+    value["backendVersion"] = "3.3.0"
+    value["modelFingerprint"] = "66438922419f7eb60380710aee21a26a6390160b3e0a186c958548b7d5c74bd0"
+    return value
 
 
 class VoiceContainerTests(unittest.TestCase):
@@ -123,6 +131,24 @@ class VoiceContainerTests(unittest.TestCase):
         with self.assertRaises(VOICE.VoiceError):
             VOICE._validate_safetensors(tensors({"layer/python": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}}))
 
+    def test_exported_voice_requires_compatible_local_runtime(self):
+        value = document()
+        value.update(type="exported", backendVersion="3.3.0", inferenceModelSha256=VOICE.EXPORTED_MODEL)
+        with patch.object(VOICE.platform, "machine", return_value="x86_64"), \
+                patch.object(VOICE.sys, "platform", "linux"):
+            with self.assertRaisesRegex(VOICE.VoiceError, "missing or unreadable"):
+                VOICE._exported_voice(self.write(value))
+            value["inferenceModelSha256"] = "0" * 64
+            with self.assertRaisesRegex(VOICE.VoiceError, "incompatible"):
+                VOICE._exported_voice(self.write(value))
+
+    def test_exported_voice_never_loads_optional_cloning_model(self):
+        value = document()
+        value["type"] = "exported"
+        with patch.object(VOICE, "_load_model", side_effect=AssertionError("cloning model should not load")):
+            with self.assertRaisesRegex(VOICE.VoiceError, "bundled playback worker"):
+                VOICE._prepared_voice(self.write(value), self.root)
+
     def test_explicit_model_configuration_required(self):
         with patch.dict(os.environ, {"ZSHARP_SPEECH_HOME": str(self.root)}, clear=True):
             with self.assertRaisesRegex(VOICE.VoiceError, "[Nn]o model (has been|was) downloaded"):
@@ -151,6 +177,63 @@ class VoiceContainerTests(unittest.TestCase):
         self.assertIn("ERROR\nGenuine voice cloning requires a local Pocket TTS model", result.read_text())
         self.assertFalse(output.exists())
         self.assertFalse(any(path.is_dir() for path in self.root.iterdir()))
+
+    def run_export(self, value, destination):
+        return subprocess.run([sys.executable, "-I", str(EXPORT_PATH),
+                               str(self.write(value)), str(destination)],
+                              timeout=5, capture_output=True)
+
+    def test_author_export_preserves_conditioning_without_reference_metadata(self):
+        source = export_document()
+        source["reference"] = {"sha256": "private fixture metadata", "seconds": 1}
+        source["conditioning"]["extra"] = "private fixture metadata"
+        source["volume"] = 62.5
+        destination = self.root / "exported.zvoice"
+
+        result = self.run_export(source, destination)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        exported = json.loads(destination.read_text(encoding="utf-8"))
+        self.assertEqual(exported["type"], "exported")
+        self.assertEqual(exported["backendVersion"], source["backendVersion"])
+        self.assertEqual(exported["inferenceModelSha256"],
+                         "916ccd2686e9311cb40054893a3c4284393d658825ffc714a276f3e9b152344f")
+        self.assertEqual(exported["volume"], 62.5)
+        self.assertEqual(base64.b64decode(exported["conditioning"]["data"]), tensors())
+        self.assertNotIn("reference", exported)
+        self.assertNotIn("modelFingerprint", exported)
+        self.assertNotIn("extra", exported["conditioning"])
+
+        saved = destination.read_bytes()
+        result = self.run_export(source, destination)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"destination already exists", result.stderr)
+        self.assertEqual(destination.read_bytes(), saved)
+        self.assertFalse(list(self.root.glob(".voice-export-*")))
+
+    def test_author_export_rejects_wrong_model_or_unsupported_controls(self):
+        cases = (("modelFingerprint", "0" * 64, b"September English model"),
+                 ("backendVersion", "4.0.1", b"September English model"),
+                 ("pitch", 125, b"pitch and speed of 100"),
+                 ("speed", 110, b"pitch and speed of 100"))
+        for field, value, diagnostic in cases:
+            with self.subTest(field=field):
+                source = export_document()
+                source[field] = value
+                destination = self.root / "exported.zvoice"
+                result = self.run_export(source, destination)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertFalse(destination.exists())
+
+    def test_author_export_rejects_invalid_conditioning(self):
+        source = export_document()
+        source["conditioning"]["sha256"] = "0" * 64
+        destination = self.root / "exported.zvoice"
+
+        result = self.run_export(source, destination)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"checksum", result.stderr)
+        self.assertFalse(destination.exists())
 
     def test_result_protocol_uses_exact_lf_bytes_on_every_platform(self):
         result = self.root / "protocol.txt"

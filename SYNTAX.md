@@ -132,6 +132,29 @@ synthesis and native source/bytecode execution have been checked on Windows
 using synthetic WAV/MP3 references and dummy audio. Output quality has not been
 listening-tested; Linux/macOS backends still need live testing.
 
+### Distributing an offline Pocket TTS voice
+
+Export a saved Pocket TTS 3.3.0 September English voice with the Z# tools. Create
+the source voice on your development machine with the authorized cloning model
+and a recording you have permission to use and distribute. Keep the reference
+recording and the cloning weights outside the distributed project.
+
+```sh
+python tools/export-pocket-tts-voice.py path/to/Source.zvoice path/to/app/Voice/Assistant.zvoice
+python tools/build-pocket-tts-runtime.py --target windows-x86_64 --output path/to/app/Voice/PocketTTS/windows-x86_64
+python tools/build-pocket-tts-runtime.py --target linux-x86_64 --output path/to/app/Voice/PocketTTS/linux-x86_64
+```
+
+Use the saved voice from Z# with `Speech.prepare("Voice/Assistant.zvoice"):`
+and `Speech.speak(Message, "Voice/Assistant.zvoice"):`. Distribute each target's
+bundle beside the voice, including its attribution and license files. It works
+with ZVM's bundled Python helper and the included Pocket TTS executable, so
+players need no extra Python packages, model sign-in, or network access. Each
+target's bundle adds about 240 MB uncompressed. Only Windows and Linux x86-64
+are supported by this workflow. Exported voices use default pitch and speed
+and support volume. The standalone backend generates each utterance before
+playback begins.
+
 ### Optional local speech setup
 
 From the source checkout, use a full Python 3.10..3.14 interpreter:

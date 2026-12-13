@@ -1,8 +1,8 @@
 """Private, offline-only ZVM voice-conditioning/synthesis helper.
 
-No model or Python package is installed/downloaded here. The operator explicitly
-sets ZSHARP_VOICE_MODEL_CONFIG to an existing Pocket TTS YAML whose weights and
-tokenizer paths are local files. Only use reference recordings with permission.
+No model or Python package is installed or downloaded here. Voice creation uses
+a local cloning config. Exported voices use a verified playback bundle beside
+the voice file. Only use reference recordings with permission.
 .zvoice contains JSON plus non-executable safetensors conditioning, not pickle,
 Python code, or a copy of the full shared inference model.
 """
@@ -19,7 +19,9 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -34,11 +36,22 @@ FORMAT_VERSION = 1
 REQUEST_LIMIT = 16384
 RESPONSE_LIMIT = 131072
 PCM_CHUNK_LIMIT = 65536
+EXPORTED_MODEL = "916ccd2686e9311cb40054893a3c4284393d658825ffc714a276f3e9b152344f"
+EXPORTED_BUNDLE = {
+    "model.yaml": "0237c77c300811023645436d62ad49a427d37009922ab0be53fa99642d282222",
+    "model.safetensors": EXPORTED_MODEL,
+    "tokenizer.json": "f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687",
+}
+EXPORTED_EXECUTABLES = {
+    "win32": ("windows-x86_64", "pocket-tts.exe", "813cabfc2f8fc7a4e5310deda6025426b3164610dd9f3c3098a6078e5cc1895a"),
+    "linux": ("linux-x86_64", "pocket-tts", "3bb8962b52b04be0144fba2ac01f4a9f2b390337649d7b2460b722f1830f4c51"),
+}
 
 # One heavyweight inference model per worker; bounded immutable voice containers
 # are cached separately. No generated/mutable Pocket model state is reused.
 _model_cache = None
 _voice_cache = OrderedDict()
+_exported_assets = None
 _network_guard_installed = False
 
 
@@ -81,8 +94,8 @@ def _voice_document(path: Path) -> tuple[dict, bytes]:
     document = _json(_read(path, VOICE_LIMIT))
     if document.get("format") != "ZVOICE" or type(document.get("version")) is not int or document["version"] != FORMAT_VERSION:
         raise VoiceError("Unsupported .zvoice format or version.")
-    if document.get("type") != "clone" or document.get("backend") != "pocket-tts":
-        raise VoiceError("This helper only loads genuine Pocket TTS cloned voices.")
+    if document.get("type") not in ("clone", "exported") or document.get("backend") != "pocket-tts":
+        raise VoiceError("Expected a saved Pocket TTS voice.")
     _percent(document, "pitch", 50, 200)
     _percent(document, "speed", 25, 400)
     _percent(document, "volume", 0, 100)
@@ -100,6 +113,84 @@ def _voice_document(path: Path) -> tuple[dict, bytes]:
         raise VoiceError("The .zvoice speaker-conditioning checksum is invalid.")
     _validate_safetensors(data)
     return document, data
+
+
+def _exported_voice(voice: Path):
+    global _exported_assets
+    document, conditioning = _cached_voice_document(voice)
+    if (document["type"] != "exported" or document.get("backendVersion") != "3.3.0"
+            or document.get("inferenceModelSha256") != EXPORTED_MODEL):
+        raise VoiceError("The exported voice is incompatible with this Pocket TTS runtime.")
+    if _percent(document, "pitch", 50, 200) != 100 or _percent(document, "speed", 25, 400) != 100:
+        raise VoiceError("Exported Pocket TTS voices need the default pitch and speed.")
+    runner = EXPORTED_EXECUTABLES.get(sys.platform)
+    if runner is None or platform.machine().lower() not in ("amd64", "x86_64"):
+        raise VoiceError("Exported Pocket TTS voices currently support Windows and Linux x86-64.")
+    target, name, binary_hash = runner
+    bundle = voice.parent.resolve() / "PocketTTS" / target
+    identity = {name: binary_hash, **EXPORTED_BUNDLE}
+    if bundle.resolve() != bundle:
+        raise VoiceError("The bundled Pocket TTS directory must stay beside the voice file.")
+    try:
+        assets = tuple((bundle / filename, _file_stamp(bundle / filename)) for filename in identity)
+        if any(path.is_symlink() or not path.is_file() or stamp[2] > 256 * 1024 * 1024
+               for path, stamp in assets):
+            raise VoiceError("The bundled Pocket TTS runtime contains an invalid file.")
+        if _exported_assets != assets:
+            for (path, stamp), expected in zip(assets, identity.values()):
+                if _hash_file(path) != expected or _file_stamp(path) != stamp:
+                    raise VoiceError("A bundled Pocket TTS file did not match the supported release.")
+            _exported_assets = assets
+    except OSError as exception:
+        raise VoiceError("The bundled Pocket TTS runtime is missing or unreadable.") from exception
+    return conditioning, bundle, name, binary_hash
+
+
+def _synthesize_exported(voice: Path, text: Path, temporary: Path, emit) -> None:
+    conditioning, bundle, name, binary_hash = _exported_voice(voice)
+    state = temporary / "voice.safetensors"
+    output = temporary / "speech.wav"
+    config = temporary / "model.yaml"
+    executable = temporary / name
+    state.write_bytes(conditioning)
+    # Use the checked-in upstream layout with absolute paths so the executable
+    # runs in a private directory away from any unrelated files in the package.
+    layout = _read(bundle / "model.yaml", 4096)
+    if hashlib.sha256(layout).hexdigest() != EXPORTED_BUNDLE["model.yaml"]:
+        raise VoiceError("The bundled Pocket TTS config changed during playback.")
+    local = layout.decode("utf-8")
+    for asset in ("model.safetensors", "tokenizer.json"):
+        local = local.replace(": " + asset + "\n", ": " + json.dumps((bundle / asset).as_posix()) + "\n")
+    config.write_text(local, encoding="utf-8")
+    binary = _read(bundle / name, 64 * 1024 * 1024)
+    if hashlib.sha256(binary).hexdigest() != binary_hash:
+        raise VoiceError("The bundled Pocket TTS executable changed during playback.")
+    executable.write_bytes(binary)
+    del binary
+    executable.chmod(0o700)
+    env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
+    env.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", HF_HOME=str(temporary),
+               HOME=str(temporary), TEMP=str(temporary), TMP=str(temporary), TMPDIR=str(temporary))
+    try:
+        result = subprocess.run([str(executable), "generate", "--quiet", "--config", str(config),
+                                 "--voice", str(state), "--text", "-", "--output-path", str(output)],
+                                input=_read(text, TEXT_LIMIT), cwd=temporary, env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+    except (OSError, subprocess.TimeoutExpired) as exception:
+        raise VoiceError("The bundled Pocket TTS process could not finish the request.") from exception
+    if result.returncode != 0:
+        raise VoiceError("The bundled Pocket TTS process could not synthesize the saved voice.")
+    with wave.open(str(output), "rb") as audio:
+        rate, count = audio.getframerate(), audio.getnframes()
+        if audio.getnchannels() != 1 or audio.getsampwidth() != 2 or rate != 24000 or not 0 < count <= rate * 300:
+            raise VoiceError("The bundled Pocket TTS process produced invalid audio.")
+        while count:
+            block = audio.readframes(min(count, PCM_CHUNK_LIMIT // 2))
+            if not block or len(block) % 2:
+                raise VoiceError("The bundled Pocket TTS audio file is incomplete.")
+            count -= len(block) // 2
+            emit({"pcm": base64.b64encode(block).decode("ascii"), "rate": rate})
 
 
 def _validate_safetensors(data: bytes) -> None:
@@ -346,6 +437,8 @@ def _create(reference: Path, output: Path, temporary: Path) -> None:
 
 def _synthesize(voice: Path, text_path: Path, output: Path, temporary: Path) -> None:
     document, conditioning = _voice_document(voice)
+    if document["type"] != "clone":
+        raise VoiceError("Exported Pocket TTS voices use the bundled playback worker.")
     text = _read(text_path, TEXT_LIMIT).decode("utf-8")
     model, fingerprint, version = _load_model(temporary)
     if document.get("modelFingerprint") != fingerprint or document.get("backendVersion") != version:
@@ -398,6 +491,8 @@ def _cached_voice_document(path: Path) -> tuple[dict, bytes]:
 
 def _prepared_voice(voice: Path, temporary: Path):
     document, conditioning = _cached_voice_document(voice)
+    if document["type"] != "clone":
+        raise VoiceError("Exported Pocket TTS voices use the bundled playback worker.")
     model, fingerprint, version = _load_model(temporary)
     if document.get("modelFingerprint") != fingerprint or document.get("backendVersion") != version:
         raise VoiceError("The .zvoice file needs the same Pocket TTS model/assets and backend version used to create it.")
@@ -523,8 +618,9 @@ def _worker_main(input_stream, output_stream) -> int:
                     or any(not isinstance(value, str) or "\0" in value for value in request)):
                 raise VoiceError("Expected a bounded speech worker operation and local paths.")
             operation = request[0]
-            if not ((operation == "prepare" and len(request) in (2, 3))
-                    or (operation == "synthesize-stream" and len(request) == 3)):
+            prepare = operation in ("prepare", "prepare-exported")
+            if not ((prepare and len(request) in (2, 3)) or
+                    (operation in ("synthesize-stream", "synthesize-exported") and len(request) == 3)):
                 raise VoiceError("Unknown speech worker operation.")
             paths = [Path(value) for value in request[1:]]
             if any(not path.is_absolute() for path in paths):
@@ -532,8 +628,7 @@ def _worker_main(input_stream, output_stream) -> int:
             # Production calls supply a parent-owned private directory so the
             # native side can erase conditioning even if it must kill us. A
             # synthesis job already owns the directory containing its text.
-            workspace = paths[1] if operation == "prepare" and len(paths) == 2 else (
-                paths[1].parent if operation == "synthesize-stream" else None)
+            workspace = (paths[1] if prepare else paths[1].parent) if len(paths) == 2 else None
             if workspace is not None and (workspace.is_symlink() or not workspace.is_dir()):
                 raise VoiceError("Speech worker workspace must be an existing absolute local directory, not a symlink.")
             # Never let dependency print() calls pollute the binary protocol.
@@ -541,6 +636,11 @@ def _worker_main(input_stream, output_stream) -> int:
                 temporary = Path(directory)
                 if operation == "prepare":
                     _prepared_voice(paths[0], temporary)
+                elif operation == "prepare-exported":
+                    _exported_voice(paths[0])
+                elif operation == "synthesize-exported":
+                    _synthesize_exported(paths[0], paths[1], temporary,
+                                         lambda frame: _write_frame(output_stream, frame))
                 else:
                     _synthesize_stream(paths[0], paths[1], temporary,
                                        lambda frame: _write_frame(output_stream, frame))

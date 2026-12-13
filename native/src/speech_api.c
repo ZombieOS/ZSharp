@@ -42,8 +42,10 @@
 #define SPEECH_MODEL_TIMEOUT 120000u
 #define SPEECH_LOG_LIMIT (1024u * 1024u)
 
+typedef enum SpeechBackend { SPEECH_SYSTEM, SPEECH_CLONE, SPEECH_EXPORTED } SpeechBackend;
+
 typedef struct SpeechVoice {
-    int cloned;
+    SpeechBackend backend;
     char *path;
     char *voice;
     double pitch, speed, volume;
@@ -763,7 +765,10 @@ static int speech_voice_read(ZSharpSpeechService *service, const char *relative,
         !speech_json_number(context, object, "speed", 25, 400, &voice->speed) ||
         !speech_json_number(context, object, "volume", 0, 100, &voice->volume)) goto done;
     if (strcmp(kind, "preset") == 0 && strcmp(backend, "system") == 0) ok = 1;
-    else if (strcmp(kind, "clone") == 0 && strcmp(backend, "pocket-tts") == 0) { voice->cloned = 1; ok = 1; }
+    else if (strcmp(backend, "pocket-tts") == 0) {
+        if (strcmp(kind, "clone") == 0) { voice->backend = SPEECH_CLONE; ok = 1; }
+        else if (strcmp(kind, "exported") == 0) { voice->backend = SPEECH_EXPORTED; ok = 1; }
+    }
 done:
     if (context != NULL) { JS_FreeValue(context, version); JS_FreeValue(context, object); JS_FreeContext(context); }
     if (runtime != NULL) JS_FreeRuntime(runtime);
@@ -771,7 +776,7 @@ done:
     if (!ok) {
         speech_voice_free(voice);
         if (error == NULL || size == 0 || error[0] == '\0')
-            speech_error(error, size, "invalid .zvoice JSON: use version 1, type preset/system or clone/pocket-tts; pitch 50..200, speed 25..400, volume 0..100");
+            speech_error(error, size, "invalid .zvoice JSON: use version 1 with preset/system, clone/pocket-tts, or exported/pocket-tts; pitch 50..200, speed 25..400, volume 0..100");
     }
     return ok;
 }
@@ -1109,8 +1114,8 @@ done:
     return result;
 }
 
-/* The helper stays alive between utterances. Playback starts on its first PCM
- * chunk; neither full synthesis nor a temporary WAV is on the response path. */
+/* The helper stays alive between utterances and sends PCM to the audio queue.
+ * The existing clone backend streams; the bundled CLI renders a WAV first. */
 static int speech_stream_request(ZSharpSpeechService *service,
     const char *const *arguments, size_t count, double gain, int prepare,
     ZSharpSpeechCancelled cancelled, void *context, char *error, size_t size) {
@@ -1158,8 +1163,9 @@ static int speech_job_run(ZSharpSpeechService *service, const SpeechJob *job,
     int ok = 0;
     if (wave == NULL || text == NULL || result == NULL) goto done;
     if (!speech_write(text, job->text, error, size)) goto done;
-    if (job->voice.cloned) {
-        const char *arguments[] = {"synthesize-stream", job->voice.path, text};
+    if (job->voice.backend != SPEECH_SYSTEM) {
+        const char *operation = job->voice.backend == SPEECH_EXPORTED ? "synthesize-exported" : "synthesize-stream";
+        const char *arguments[] = {operation, job->voice.path, text};
         ok = speech_stream_request(service, arguments, 3, job->voice.volume / 100.0,
             0, speech_stopping, service, error, size);
     } else {
@@ -1272,13 +1278,14 @@ int zsharp_speech_prepare(ZSharpSpeechService *service, const char *relative,
     if (service == NULL || speech_create_cancelled(&cancel))
         return speech_error(error, size, "speech preparation cancelled or service unavailable");
     if (!speech_voice_read(service, relative, &voice, error, size)) return 0;
-    if (!voice.cloned) ok = 1;
+    if (voice.backend == SPEECH_SYSTEM) ok = 1;
     else if (service->python[0] == '\0' || service->helper[0] == '\0')
         speech_error(error, size, "cloned voices require the ZVM Python runtime and local voice helper");
     else {
         directory = speech_temp_directory(error, size);
         if (directory != NULL) {
-            const char *arguments[] = {"prepare", voice.path, directory};
+            const char *operation = voice.backend == SPEECH_EXPORTED ? "prepare-exported" : "prepare";
+            const char *arguments[] = {operation, voice.path, directory};
             ok = speech_stream_request(service, arguments, 3, 0, 1,
                 speech_create_cancelled, &cancel, error, size);
         }
@@ -1346,8 +1353,8 @@ int zsharp_speech_speak(ZSharpSpeechService *service, const char *text,
         if (error == NULL || size == 0 || error[0] == '\0') speech_error(error, size, "out of memory queuing speech");
         return 0;
     }
-    if (job->voice.cloned && (service->python[0] == '\0' || service->helper[0] == '\0')) {
-        speech_job_free(job); return speech_error(error, size, "cloned voices require the ZVM Python runtime and local voice helper");
+    if (job->voice.backend != SPEECH_SYSTEM && (service->python[0] == '\0' || service->helper[0] == '\0')) {
+        speech_job_free(job); return speech_error(error, size, "Pocket TTS voices require the ZVM voice helper");
     }
     if (text[0] == '\0') { speech_job_free(job); return 1; }
     speech_lock(service);

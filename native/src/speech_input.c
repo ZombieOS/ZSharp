@@ -844,10 +844,11 @@ int zsharp_speech_worker_run_stream(ZSharpSpeechWorker **worker,
     unsigned int timeout_ms, ZSharpSpeechCancelled cancelled, void *context,
     char *error, size_t error_size) {
     if (arguments == NULL || argument_count < 2 || argument_count > 3 || arguments[0] == NULL ||
-        !(((argument_count == 2 || (argument_count == 3 && arguments[2] != NULL && arguments[2][0] != '\0')) &&
-           strcmp(arguments[0], "prepare") == 0 && arguments[1] != NULL && arguments[1][0] != '\0') ||
-          (argument_count == 3 && strcmp(arguments[0], "synthesize-stream") == 0 &&
-           arguments[1] != NULL && arguments[1][0] != '\0' && arguments[2] != NULL && arguments[2][0] != '\0')))
+        arguments[1] == NULL || arguments[1][0] == '\0' ||
+        (argument_count == 3 && (arguments[2] == NULL || arguments[2][0] == '\0')) ||
+        (strcmp(arguments[0], "prepare") && strcmp(arguments[0], "prepare-exported") &&
+         (argument_count != 3 || (strcmp(arguments[0], "synthesize-stream") &&
+                                  strcmp(arguments[0], "synthesize-exported")))))
         return stt_error(error, error_size, "invalid local speech streaming arguments");
     return speech_worker_request(worker, python, helper, arguments, argument_count,
         SPEECH_STREAM_FRAME_LIMIT, 0, frame, frame_context, stt_now(),
