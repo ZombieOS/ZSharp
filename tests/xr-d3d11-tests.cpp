@@ -6,7 +6,8 @@
 #include <initializer_list>
 using Microsoft::WRL::ComPtr;
 
-static void test_mirror(ID3D11Device *device, ID3D11DeviceContext *context) {
+static void test_mirror(ID3D11Device *device, ID3D11DeviceContext *context,
+                        decltype(&D3DCompile) compile_shader) {
     const D3D11_VIEWPORT tall = zsharp_xr_mirror_viewport(4, 8, 2, 2);
     if (tall.TopLeftX != 0 || tall.TopLeftY != 2 || tall.Width != 4 || tall.Height != 4)
         throw std::runtime_error("XR mirror did not center a square image in a tall window");
@@ -52,7 +53,7 @@ static void test_mirror(ID3D11Device *device, ID3D11DeviceContext *context) {
     if (FAILED(device->CreateTexture2D(&info, nullptr, &readback)))
         throw std::runtime_error("Could not create XR test mirror readback");
 
-    XRMirrorBlit mirror(device);
+    XRMirrorBlit mirror(device, compile_shader);
     mirror.draw(context, target.Get(), image.Get(), wide);
     context->OMSetRenderTargets(0, nullptr, nullptr);
     context->CopyResource(readback.Get(), output.Get());
@@ -73,10 +74,13 @@ static void test_mirror(ID3D11Device *device, ID3D11DeviceContext *context) {
     std::puts("PASS: XR mirror preserves eye colors and orientation with centered letterboxing");
 }
 
-int main() {
+int main() try {
+    XRD3D11Libraries d3d;
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(d3d.create_factory(IID_PPV_ARGS(&factory)))) return 1;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP,
+    HRESULT result = d3d.create_device(nullptr, D3D_DRIVER_TYPE_WARP,
         nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context);
     if (FAILED(result)) return 1;
     D3D11_TEXTURE2D_DESC texture_desc{};
@@ -98,7 +102,7 @@ int main() {
         if (actual.Format != format) return 5;
     }
     std::puts("PASS: OpenXR typeless eye textures accept explicit linear and sRGB views");
-    try {
+    {
         D3D11_TEXTURE2D_DESC color_info{};color_info.Width=color_info.Height=32;
         color_info.MipLevels=color_info.ArraySize=1;color_info.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
         color_info.SampleDesc.Count=1;color_info.BindFlags=D3D11_BIND_RENDER_TARGET;
@@ -112,7 +116,7 @@ int main() {
         if(FAILED(device->CreateDepthStencilView(depth.Get(),nullptr,&depth_view)))return 9;
         auto staging=color_info;staging.Usage=D3D11_USAGE_STAGING;staging.BindFlags=0;staging.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         if(FAILED(device->CreateTexture2D(&staging,nullptr,&readback)))return 10;
-        XRSceneGraphics renderer(device.Get(),context.Get());XRSceneView view;
+        XRSceneGraphics renderer(device.Get(),context.Get(),d3d.compile_shader);XRSceneView view;
         ZSharpGameRenderObject cube{};cube.shape=ZGAME_SHAPE_CUBE;cube.z=-3;
         cube.width=cube.height=cube.depth=1;cube.scale_x=cube.scale_y=cube.scale_z=1;
         if(!XRSceneGraphics::visible(cube,view))return 17;
@@ -150,7 +154,10 @@ int main() {
         auto cutout=render();if(cutout[0]<250 || cutout[1]>2 || cutout[2]>2)return 14;
         view.rig_position[0]=10;auto moved=render();if(moved[0] || moved[1] || moved[2])return 15;
         std::puts("PASS: XR offscreen GPU solid/textured triangles, transparency, cutout depth and rig translation");
-        test_mirror(device.Get(), context.Get());
-    }catch(const std::exception &error){std::fprintf(stderr,"%s\n",error.what());return 16;}
+        test_mirror(device.Get(), context.Get(), d3d.compile_shader);
+    }
     return 0;
+} catch (const std::exception &error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 16;
 }

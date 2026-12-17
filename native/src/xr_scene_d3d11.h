@@ -106,7 +106,8 @@ public:
             clip[1]+clip[3]>=-radius*sqrtf(ay*ay+(1-by)*(1-by)) &&
             clip[3]-clip[1]>=-radius*sqrtf(ay*ay+(1+by)*(1+by));
     }
-    XRSceneGraphics(ID3D11Device *d,ID3D11DeviceContext *c):device(d),context(c) {
+    XRSceneGraphics(ID3D11Device *d,ID3D11DeviceContext *c,
+                    decltype(&D3DCompile) compile_shader):device(d),context(c) {
         const char *shader=
             "Texture2D image:register(t0);SamplerState sampleImage:register(s0);"
             "struct V{float4 p:POSITION;float4 c:COLOR;float2 uv:TEXCOORD;};"
@@ -114,8 +115,8 @@ public:
             "P vs(V v){P p;p.p=v.p;p.c=v.c;p.uv=v.uv;return p;}"
             "float4 ps(P p):SV_TARGET{float4 c=image.Sample(sampleImage,p.uv)*p.c;clip(c.a-0.0039);return c;}";
         Ptr<ID3DBlob> vertex,pixel,error;
-        checked(D3DCompile(shader,strlen(shader),nullptr,nullptr,nullptr,"vs","vs_5_0",0,0,&vertex,&error),"XR vertex shader");
-        checked(D3DCompile(shader,strlen(shader),nullptr,nullptr,nullptr,"ps","ps_5_0",0,0,&pixel,&error),"XR pixel shader");
+        checked(compile_shader(shader,strlen(shader),nullptr,nullptr,nullptr,"vs","vs_5_0",0,0,&vertex,&error),"XR vertex shader");
+        checked(compile_shader(shader,strlen(shader),nullptr,nullptr,nullptr,"ps","ps_5_0",0,0,&pixel,&error),"XR pixel shader");
         checked(device->CreateVertexShader(vertex->GetBufferPointer(),vertex->GetBufferSize(),nullptr,&vs),"XR vertex shader creation");
         checked(device->CreatePixelShader(pixel->GetBufferPointer(),pixel->GetBufferSize(),nullptr,&ps),"XR pixel shader creation");
         D3D11_INPUT_ELEMENT_DESC fields[]={

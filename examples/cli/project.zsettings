@@ -1,0 +1,15 @@
+zsharp = type.settings
+
+Project: "Greeting tool":
+PID: "greeting_tool":
+Version: [1.0.0.0]:
+Authors: ["Z# examples"]:
+Description: "An example of a named console command with arguments.":
+ZSharp: [2.0.0.0]:
+
+Dependencies ():
+
+Console (
+    Command: "mytool":
+    Startup: "Main.zsharp":
+):

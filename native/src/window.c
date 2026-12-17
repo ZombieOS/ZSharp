@@ -17,14 +17,18 @@
 
 #ifdef _WIN32
 
+#include "audio_api.h"
+
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define COBJMACROS
 #include <windows.h>
 #include <commdlg.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <objbase.h>
 #include <wincodec.h>
+#include "zsharp_windows_icon.h"
 
 typedef struct WindowControl {
     struct WindowState *state;
@@ -35,6 +39,7 @@ typedef struct WindowControl {
     HFONT font;
     int owns_font;
     HBITMAP bitmap;
+    HBITMAP displayed_bitmap;
     int bitmap_width;
     int bitmap_height;
     COLORREF text_color;
@@ -48,9 +53,14 @@ typedef struct WindowControl {
     int placeholder_active;
     int filtering_input;
     int hovered;
+    int draggable;
+    int snap_button;
     int scroll_x, scroll_y, content_width, content_height;
+    RECT layout_bounds;
+    int layout_initialized;
     ZSharpStyleTween background_tween;
     ZSharpStyleTween text_tween;
+    double transition_until;
 } WindowControl;
 
 typedef struct WindowState {
@@ -59,12 +69,10 @@ typedef struct WindowState {
     ZSharpWindowCallback callback;
     void *callback_data;
     HWND window;
+    int custom_title;
+    int has_caption_regions;
+    WindowControl *caption_hover;
     HBRUSH window_background;
-    HDC background_buffer;
-    HBITMAP background_bitmap;
-    HGDIOBJ background_previous;
-    int background_width;
-    int background_height;
     HICON window_icon;
     NOTIFYICONDATAW tray_icon;
     UINT taskbar_created;
@@ -81,11 +89,14 @@ typedef struct WindowState {
     int scroll_y;
     int content_height;
     int vertical_scroll_visible;
+    int transition_timer;
     char callback_error[512];
     ZSharpPaint background_paint;
     ZSharpWindowRuntime runtime;
     DWORD ui_thread_id;
     volatile LONG closing;
+    volatile LONG audio_result;
+    char audio_error[512];
 } WindowState;
 
 typedef struct WindowPropertyRequest {
@@ -113,15 +124,28 @@ typedef struct WindowQuitRequest {
     char error[512];
 } WindowQuitRequest;
 
+typedef struct WindowCommandRequest {
+    const char *operation;
+    int status;
+    int result;
+    char error[256];
+} WindowCommandRequest;
+
 static const char *WINDOW_CLASS_NAME = "ZombieOS.ZSharp.Window.1";
 #define ZSHARP_WM_SET_PROPERTY (WM_APP + 37)
 #define ZSHARP_WM_GET_PROPERTY (WM_APP + 38)
 #define ZSHARP_WM_REQUEST_QUIT (WM_APP + 39)
 #define ZSHARP_WM_TRAY_CALLBACK (WM_APP + 40)
+#define ZSHARP_WM_PREPARE_AUDIO (WM_APP + 41)
+#define ZSHARP_WM_TASK_FINISHED (WM_APP + 42)
+#define ZSHARP_WM_WINDOW_COMMAND (WM_APP + 43)
 #define ZSHARP_TRAY_SHOW_COMMAND 1
 #define ZSHARP_TRAY_EXIT_COMMAND 2
+#define ZSHARP_PAINT_MARGIN 10
 
 static void layout_controls(WindowState *state);
+static void release_window_images(WindowState *state);
+static void set_window_layer(WindowState *state);
 static LRESULT CALLBACK container_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 static int panel_scroll_enabled(ZSharpUIElement *element, int horizontal);
 static int set_window_property(void *data, const char *path,
@@ -198,21 +222,36 @@ static COLORREF paint_first_color(const ZSharpPaint *paint,
                color & 0xffu);
 }
 
+static int background_is_opaque_solid(const WindowState *state) {
+    return state->background_paint.kind == ZSHARP_PAINT_SOLID &&
+           state->background_paint.color_count != 0 &&
+           zsharp_paint_alpha_sample(&state->background_paint, 0) == 255;
+}
+
 static void paint_rectangle(HDC context, const RECT *area,
                             const ZSharpPaint *paint) {
     int width = area->right - area->left;
     int height = area->bottom - area->top;
-    size_t pixel_count;
+    RECT clip;
+    RECT dirty;
+    int dirty_width;
+    int dirty_height;
     uint32_t *pixels;
     BITMAPINFO info;
     int x;
     int y;
+    int row;
+    int rows_per_slice;
     double radians;
     double direction_x;
     double direction_y;
     double extent;
-    if (paint == NULL || paint->color_count == 0 || width <= 0 || height <= 0)
+    if (paint == NULL || paint->color_count == 0 || width <= 0 || height <= 0 ||
+        GetClipBox(context, &clip) <= NULLREGION ||
+        !IntersectRect(&dirty, area, &clip))
         return;
+    dirty_width = dirty.right - dirty.left;
+    dirty_height = dirty.bottom - dirty.top;
     if (paint->kind == ZSHARP_PAINT_SOLID) {
         unsigned char alpha = zsharp_paint_alpha_sample(paint, 0);
         if (alpha == 0) return;
@@ -232,8 +271,8 @@ static void paint_rectangle(HDC context, const RECT *area,
                 BLENDFUNCTION blend = {AC_SRC_OVER, 0, alpha, 0};
                 HGDIOBJ previous = SelectObject(memory, bitmap);
                 *(uint32_t *)bits = paint->colors[0];
-                AlphaBlend(context, area->left, area->top, width, height,
-                           memory, 0, 0, 1, 1, blend);
+                GdiAlphaBlend(context, dirty.left, dirty.top, dirty_width, dirty_height,
+                              memory, 0, 0, 1, 1, blend);
                 SelectObject(memory, previous);
             }
             if (bitmap != NULL) DeleteObject(bitmap);
@@ -242,57 +281,113 @@ static void paint_rectangle(HDC context, const RECT *area,
         }
         HBRUSH brush = CreateSolidBrush(paint_first_color(paint, RGB(255,255,255)));
         if (brush != NULL) {
-            FillRect(context, area, brush);
+            FillRect(context, &dirty, brush);
             DeleteObject(brush);
         }
         return;
     }
-    pixel_count = (size_t)width * (size_t)height;
-    if (pixel_count > SIZE_MAX / sizeof(*pixels)) return;
-    pixels = (uint32_t *)malloc(pixel_count * sizeof(*pixels));
+    /* Keep large gradients bounded to a small scratch buffer, even when the
+       whole window needs repainting after a resize or background change. */
+    rows_per_slice = 16384 / dirty_width;
+    if (rows_per_slice < 1) rows_per_slice = 1;
+    if (rows_per_slice > dirty_height) rows_per_slice = dirty_height;
+    pixels = malloc((size_t)dirty_width * (size_t)rows_per_slice * sizeof(*pixels));
     if (pixels == NULL) return;
     radians = paint->degrees * 3.14159265358979323846 / 180.0;
     direction_x = sin(radians);
     direction_y = -cos(radians);
     extent = fabs(direction_x) + fabs(direction_y);
     if (extent < 0.000001) extent = 1.0;
-    for (y = 0; y < height; y++) {
-        for (x = 0; x < width; x++) {
-            double nx = ((double)x + 0.5) / (double)width - 0.5;
-            double ny = ((double)y + 0.5) / (double)height - 0.5;
-            double position;
-            uint32_t rgb;
-            if (paint->kind == ZSHARP_PAINT_RADIAL) {
-                double focus_x = direction_x * 0.2;
-                double focus_y = direction_y * 0.2;
-                double far_x = 0.5 + fabs(focus_x);
-                double far_y = 0.5 + fabs(focus_y);
-                double radius = sqrt(far_x * far_x + far_y * far_y);
-                double dx = nx - focus_x;
-                double dy = ny - focus_y;
-                position = sqrt(dx * dx + dy * dy) / radius;
-            } else {
-                position = 0.5 + (nx * direction_x + ny * direction_y) /
-                    extent;
-            }
-            rgb = zsharp_paint_sample(paint, position);
-            pixels[(size_t)y * (size_t)width + (size_t)x] =
-                (rgb & 0x00ff00u) |
-                ((rgb & 0xff0000u) >> 16) |
-                ((rgb & 0x0000ffu) << 16);
-        }
-    }
     memset(&info, 0, sizeof(info));
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
-    info.bmiHeader.biWidth = width;
-    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biWidth = dirty_width;
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     info.bmiHeader.biCompression = BI_RGB;
-    StretchDIBits(context, area->left, area->top, width, height,
-                  0, 0, width, height, pixels, &info, DIB_RGB_COLORS,
-                  SRCCOPY);
+    for (row = 0; row < dirty_height; row += rows_per_slice) {
+        int rows = dirty_height - row;
+        if (rows > rows_per_slice) rows = rows_per_slice;
+        for (y = 0; y < rows; y++) {
+            double ny = ((double)y + row + (dirty.top - area->top) + 0.5) / height - 0.5;
+            for (x = 0; x < dirty_width; x++) {
+                double nx = ((double)x + (dirty.left - area->left) + 0.5) / width - 0.5;
+                double position;
+                uint32_t rgb;
+                if (paint->kind == ZSHARP_PAINT_RADIAL) {
+                    double focus_x = direction_x * 0.2;
+                    double focus_y = direction_y * 0.2;
+                    double far_x = 0.5 + fabs(focus_x);
+                    double far_y = 0.5 + fabs(focus_y);
+                    double radius = sqrt(far_x * far_x + far_y * far_y);
+                    double dx = nx - focus_x;
+                    double dy = ny - focus_y;
+                    position = sqrt(dx * dx + dy * dy) / radius;
+                } else {
+                    position = 0.5 + (nx * direction_x + ny * direction_y) / extent;
+                }
+                rgb = zsharp_paint_sample(paint, position);
+                pixels[(size_t)y * (size_t)dirty_width + (size_t)x] =
+                    (rgb & 0x00ff00u) |
+                    ((rgb & 0xff0000u) >> 16) |
+                    ((rgb & 0x0000ffu) << 16);
+            }
+        }
+        info.bmiHeader.biHeight = -rows;
+        StretchDIBits(context, dirty.left, dirty.top + row, dirty_width, rows,
+                      0, 0, dirty_width, rows, pixels, &info, DIB_RGB_COLORS, SRCCOPY);
+    }
     free(pixels);
+}
+
+static void paint_window_background(WindowState *state, HDC context,
+                                    const RECT *area) {
+    FillRect(context, area, state->window_background);
+    if (!background_is_opaque_solid(state))
+        paint_rectangle(context, area, &state->background_paint);
+}
+
+static void set_window_layer(WindowState *state) {
+    ZSharpUIElement *design = find_design(&state->program->window);
+    ZSharpUIProperty *opacity = design == NULL ? NULL : find_property(design, "opacity");
+    double alpha = opacity == NULL ? 1 : strtod(opacity->text_value, NULL);
+    int transparent = zsharp_paint_alpha_sample(&state->background_paint, 0) == 0;
+    LONG_PTR style = GetWindowLongPtrA(state->window, GWL_EXSTYLE);
+    if (!transparent && alpha >= 1 && !(style & WS_EX_LAYERED)) return;
+    if (!(style & WS_EX_LAYERED))
+        SetWindowLongPtrA(state->window, GWL_EXSTYLE, style | WS_EX_LAYERED);
+    SetLayeredWindowAttributes(state->window, RGB(1, 2, 3), (BYTE)(alpha * 255 + 0.5),
+                               LWA_ALPHA | (transparent ? LWA_COLORKEY : 0));
+}
+
+static void paint_control_backdrop(const WindowControl *control,
+                                   const DRAWITEMSTRUCT *draw) {
+    WindowState *state = control->state;
+    RECT bounds;
+    int saved = SaveDC(draw->hDC);
+    if (saved == 0) return;
+    GetClientRect(state->window, &bounds);
+    MapWindowPoints(state->window, control->handle, (POINT *)&bounds, 2);
+    IntersectClipRect(draw->hDC, draw->rcItem.left, draw->rcItem.top,
+                      draw->rcItem.right, draw->rcItem.bottom);
+    paint_window_background(state, draw->hDC, &bounds);
+    RestoreDC(draw->hDC, saved);
+}
+
+static void invalidate_bounds(HWND parent, RECT bounds) {
+    RECT client;
+    if (parent == NULL || IsRectEmpty(&bounds)) return;
+    InflateRect(&bounds, ZSHARP_PAINT_MARGIN, ZSHARP_PAINT_MARGIN);
+    GetClientRect(parent, &client);
+    if (IntersectRect(&bounds, &bounds, &client))
+        RedrawWindow(parent, &bounds, NULL,
+                     RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+}
+
+static RECT control_bounds(HWND child, HWND parent) {
+    RECT bounds = {0};
+    if (GetWindowRect(child, &bounds))
+        MapWindowPoints(NULL, parent, (POINT *)&bounds, 2);
+    return bounds;
 }
 
 static double display_scale(void) {
@@ -396,8 +491,14 @@ static HBITMAP load_image_bitmap(const char *path, int requested_width,
     UINT height = 0;
     UINT stride;
     UINT buffer_size;
+    HRESULT initialized;
     HRESULT result;
     if (wide_path == NULL) return NULL;
+    initialized = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) {
+        free(wide_path);
+        return NULL;
+    }
     result = CoCreateInstance(&CLSID_WICImagingFactory, NULL,
                               CLSCTX_INPROC_SERVER,
                               &IID_IWICImagingFactory, (void **)&factory);
@@ -456,28 +557,9 @@ static HBITMAP load_image_bitmap(const char *path, int requested_width,
     if (frame != NULL) IWICBitmapFrameDecode_Release(frame);
     if (decoder != NULL) IWICBitmapDecoder_Release(decoder);
     if (factory != NULL) IWICImagingFactory_Release(factory);
+    if (SUCCEEDED(initialized)) CoUninitialize();
     free(wide_path);
     return bitmap;
-}
-
-static int inline_image_text(const char *text, char *relative,
-                             size_t relative_size,
-                             const char **remaining) {
-    const char *end;
-    size_t length;
-    if (text == NULL || strncmp(text, "<img:", 5) != 0) return 0;
-    end = strchr(text + 5, '>');
-    if (end == NULL) return 0;
-    length = (size_t)(end - (text + 5));
-    if (length == 0 || length >= relative_size || text[5] == '/' ||
-        text[5] == '\\' || (length > 1 && text[6] == ':') ||
-        strstr(text + 5, "..") == text + 5) return 0;
-    memcpy(relative, text + 5, length);
-    relative[length] = '\0';
-    if (strstr(relative, "..") != NULL) return 0;
-    *remaining = end + 1;
-    while (**remaining == ' ') (*remaining)++;
-    return 1;
 }
 
 static HICON load_window_icon(const char *path, int size) {
@@ -501,6 +583,52 @@ static HICON load_window_icon(const char *path, int size) {
     return icon;
 }
 
+static DWORD icon_read_dword(const unsigned char *bytes) {
+    return (DWORD)bytes[0] | ((DWORD)bytes[1] << 8) |
+           ((DWORD)bytes[2] << 16) | ((DWORD)bytes[3] << 24);
+}
+
+static HICON load_embedded_window_icon(int size) {
+    const unsigned char *image = zsharp_windows_icon;
+    size_t entry_count = (size_t)image[4] | ((size_t)image[5] << 8);
+    const unsigned char *best = NULL;
+    int best_distance = INT_MAX;
+    size_t entry;
+    if (entry_count > (sizeof(zsharp_windows_icon) - 6) / 16) return NULL;
+    for (entry = 0; entry < entry_count; entry++) {
+        const unsigned char *directory = image + 6 + entry * 16;
+        int width = directory[0] == 0 ? 256 : directory[0];
+        int distance = abs(width - size);
+        if (distance <= best_distance) {
+            best = directory;
+            best_distance = distance;
+        }
+    }
+    if (best != NULL) {
+        DWORD length = icon_read_dword(best + 8);
+        DWORD offset = icon_read_dword(best + 12);
+        /* CreateIconFromResourceEx takes an aligned DIB, without the ICO directory. */
+        if (offset % 4 == 0 && offset <= sizeof(zsharp_windows_icon) &&
+            length >= 40 && length <= sizeof(zsharp_windows_icon) - offset)
+            return CreateIconFromResourceEx((PBYTE)(image + offset), length,
+                                            TRUE, 0x00030000, size, size,
+                                            LR_DEFAULTCOLOR);
+    }
+    return NULL;
+}
+
+static HICON initial_window_icon(const char *project_root, const char *project_id,
+                                 const char *legacy, int size) {
+    char *path = zsharp_app_icon_custom_for_window(project_root, project_id, legacy);
+    HICON icon = path == NULL ? NULL : load_window_icon(path, size);
+    free(path);
+    if (icon != NULL) return icon;
+    path = zsharp_app_icon_default_override();
+    icon = path == NULL ? NULL : load_window_icon(path, size);
+    free(path);
+    return icon != NULL ? icon : load_embedded_window_icon(size);
+}
+
 static WindowControl *find_control(WindowState *state, HWND handle) {
     size_t index;
     for (index = 0; index < state->control_count; index++) {
@@ -509,6 +637,91 @@ static WindowControl *find_control(WindowState *state, HWND handle) {
         }
     }
     return NULL;
+}
+
+/* Use the window manager for drags, edge resizing, system menus and Snap.
+ * ChildWindowFromPointEx follows the actual HWND stacking/clipping order
+ * without recursively sending WM_NCHITTEST to our subclassed children. */
+static int caption_hit(WindowState *state, LPARAM lparam, WindowControl **target) {
+    HWND parent = state->window;
+    POINT screen = {(short)LOWORD(lparam), (short)HIWORD(lparam)};
+    POINT point = screen;
+    RECT bounds;
+    if (target) *target = NULL;
+    ScreenToClient(parent, &point);
+    GetClientRect(parent, &bounds);
+    if (!PtInRect(&bounds, point)) return HTNOWHERE;
+    LONG_PTR style = GetWindowLongPtrW(parent, GWL_STYLE);
+    if (state->custom_title && (style & WS_THICKFRAME) && !IsZoomed(parent)) {
+        int pad = GetSystemMetrics(SM_CXPADDEDBORDER);
+        int x = GetSystemMetrics(SM_CXFRAME) + pad;
+        int y = GetSystemMetrics(SM_CYFRAME) + pad;
+        int left = point.x < x, right = point.x >= bounds.right - x && !(style & WS_VSCROLL);
+        if (point.y < y) return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+        if (point.y >= bounds.bottom - y)
+            return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+        if (left || right) return left ? HTLEFT : HTRIGHT;
+    }
+    WindowControl *control = NULL;
+    for (;;) {
+        HWND child = ChildWindowFromPointEx(parent, point, CWP_SKIPINVISIBLE);
+        if (!child || child == parent) break;
+        control = find_control(state, child);
+        if (!control || !IsWindowEnabled(child)) return HTCLIENT;
+        if (control->element->type != ZUI_CONTAINER) break;
+        parent = child;
+        point = screen;
+        ScreenToClient(parent, &point);
+        GetClientRect(parent, &bounds);
+        if (!PtInRect(&bounds, point)) return HTCLIENT; /* panel scrollbar */
+    }
+    if (control && control->snap_button && (style & WS_MAXIMIZEBOX)) {
+        if (target) *target = control;
+        return HTMAXBUTTON;
+    }
+    return control && control->draggable ? HTCAPTION : HTCLIENT;
+}
+
+/* A native child HWND can cover a caption or resize edge. Let Windows
+ * continue its hit test through that child to the top-level window. */
+static int child_passes_hit(WindowControl *control, LPARAM lparam) {
+    if (!control || !control->state->has_caption_regions) return 0;
+    int hit = caption_hit(control->state, lparam, NULL);
+    return hit != HTCLIENT && hit != HTNOWHERE;
+}
+
+static LRESULT CALLBACK frame_child_proc(HWND window, UINT message,
+                                         WPARAM wparam, LPARAM lparam) {
+    WindowControl *control = (WindowControl *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    if (message == WM_NCHITTEST && child_passes_hit(control, lparam)) return HTTRANSPARENT;
+    return CallWindowProcW(control->native_proc, window, message, wparam, lparam);
+}
+
+static void caption_hover(WindowState *state, WindowControl *next) {
+    if (state->caption_hover == next) return;
+    if (state->caption_hover) {
+        state->caption_hover->hovered = 0;
+        InvalidateRect(state->caption_hover->handle, NULL, FALSE);
+    }
+    state->caption_hover = next;
+    if (next) {
+        TRACKMOUSEEVENT track = {sizeof(track), TME_NONCLIENT | TME_LEAVE, state->window, 0};
+        TrackMouseEvent(&track);
+        next->hovered = 1;
+        InvalidateRect(next->handle, NULL, FALSE);
+    }
+}
+
+/* Keep WS_CAPTION and WS_THICKFRAME semantics, extending only a one-pixel
+ * DWM frame so the compositor can still draw the system shadow. */
+static void extend_custom_frame(HWND window) {
+    HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dwm) return;
+    typeof(&DwmExtendFrameIntoClientArea) extend =
+        (typeof(&DwmExtendFrameIntoClientArea))GetProcAddress(dwm, "DwmExtendFrameIntoClientArea");
+    MARGINS inset = {1, 1, 1, 1};
+    if (extend) extend(window, &inset);
+    FreeLibrary(dwm);
 }
 
 static WindowControl *find_dropdown_part(WindowState *state, HWND handle) {
@@ -528,23 +741,64 @@ static WindowControl *find_dropdown_part(WindowState *state, HWND handle) {
     return NULL;
 }
 
-static void refresh_hover_controls(WindowState *state) {
-    POINT cursor;
-    HWND hovered;
-    size_t index;
-    if (!GetCursorPos(&cursor)) return;
-    hovered = WindowFromPoint(cursor);
-    for (index = 0; index < state->control_count; index++) {
-        WindowControl *control = &state->controls[index];
-        int is_hovered;
-        if (control->element->type != ZUI_BUTTON) continue;
-        is_hovered = hovered == control->handle ||
-                     (hovered != NULL && IsChild(control->handle, hovered));
-        if (is_hovered != control->hovered) {
-            control->hovered = is_hovered;
+static void schedule_transition(WindowControl *control,
+                                const ZSharpStyleTween *tween,
+                                double now, double duration) {
+    WindowState *state = control->state;
+    double end = tween->started + duration;
+    size_t i;
+    if (end <= now) return;
+    for (i = 0; i < sizeof(tween->from) / sizeof(tween->from[0]); i++)
+        if (tween->from[i] != tween->target[i]) break;
+    if (i == sizeof(tween->from) / sizeof(tween->from[0])) return;
+    if (end > control->transition_until) control->transition_until = end;
+    if (!state->transition_timer && SetTimer(state->window, 2, 16, NULL))
+        state->transition_timer = 1;
+}
+
+static void paint_active_transitions(WindowState *state) {
+    double now = GetTickCount64() / 1000.0;
+    int pending = 0;
+    size_t i;
+    for (i = 0; i < state->control_count; i++) {
+        WindowControl *control = &state->controls[i];
+        if (control->transition_until == 0) continue;
+        if (IsWindowVisible(control->handle) && !IsIconic(state->window)) {
             InvalidateRect(control->handle, NULL, FALSE);
+            if (control->transition_until > now) {
+                pending = 1;
+                continue;
+            }
         }
+        control->transition_until = 0;
     }
+    if (!pending) {
+        KillTimer(state->window, 2);
+        state->transition_timer = 0;
+    }
+}
+
+static LRESULT CALLBACK button_proc(HWND window, UINT message,
+                                    WPARAM wparam, LPARAM lparam) {
+    WindowControl *control = (WindowControl *)GetWindowLongPtrW(window, GWLP_USERDATA);
+    if (message == WM_NCHITTEST && child_passes_hit(control, lparam)) return HTTRANSPARENT;
+    if (message == WM_MOUSEMOVE && !control->hovered) {
+        POINT cursor;
+        TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, window, 0};
+        if (GetCursorPos(&cursor) && WindowFromPoint(cursor) == window &&
+            TrackMouseEvent(&track)) {
+            control->hovered = 1;
+            InvalidateRect(window, NULL, FALSE);
+        }
+    } else if (message == WM_MOUSELEAVE && control->hovered) {
+        control->hovered = 0;
+        InvalidateRect(window, NULL, FALSE);
+    } else if (message == WM_SETFOCUS || message == WM_KILLFOCUS) {
+        InvalidateRect(window, NULL, FALSE);
+    } else if (message == WM_SHOWWINDOW && !wparam) {
+        control->hovered = 0;
+    }
+    return CallWindowProcW(control->native_proc, window, message, wparam, lparam);
 }
 
 static void show_callback_error(WindowState *state, const char *message) {
@@ -697,6 +951,22 @@ static void update_multiline_scrollbar(WindowControl *control) {
     ShowScrollBar(control->handle, SB_VERT, lines > visible_lines);
 }
 
+static BOOL open_file_dialog(OPENFILENAMEA *dialog) {
+    /* comdlg32 and its shell helpers are only needed during a file picker. */
+    HRESULT initialized = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    BOOL selected = FALSE;
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return FALSE;
+    HMODULE library = LoadLibraryExW(L"comdlg32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (library != NULL) {
+        typeof(&GetOpenFileNameA) choose =
+            (typeof(&GetOpenFileNameA))GetProcAddress(library, "GetOpenFileNameA");
+        if (choose != NULL) selected = choose(dialog);
+        FreeLibrary(library);
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return selected;
+}
+
 static void choose_image(WindowState *state, WindowControl *control) {
     OPENFILENAMEA dialog;
     char file[MAX_PATH] = {0};
@@ -709,7 +979,7 @@ static void choose_image(WindowState *state, WindowControl *control) {
     dialog.lpstrFilter =
         "Images\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0All files\0*.*\0\0";
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (!GetOpenFileNameA(&dialog)) return;
+    if (!open_file_dialog(&dialog)) return;
     contents = find_property(control->element, "contents");
     if (contents != NULL) {
         free(contents->text_value);
@@ -733,7 +1003,7 @@ static void choose_package(WindowState *state, WindowControl *control) {
     dialog.lpstrDefExt = "zapp";
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST |
                    OFN_HIDEREADONLY;
-    if (!GetOpenFileNameA(&dialog)) return;
+    if (!open_file_dialog(&dialog)) return;
     contents = find_property(control->element, "contents");
     if (contents != NULL) {
         free(contents->text_value);
@@ -766,6 +1036,7 @@ static void restore_window_from_tray(WindowState *state) {
     if (window_is_cancelled(state) || !IsWindow(state->window)) return;
     state->tray_hidden = 0;
     ShowWindow(state->window, IsIconic(state->window) ? SW_RESTORE : SW_SHOW);
+    layout_controls(state);
     SetForegroundWindow(state->window);
     UpdateWindow(state->window);
 }
@@ -872,7 +1143,90 @@ static int window_request_quit_ui(WindowState *state,
     if (!update_window_tray(state, error, error_size)) return 0;
     state->tray_hidden = 1;
     ShowWindow(state->window, SW_HIDE);
+    release_window_images(state);
     return 1;
+}
+
+static void prepare_window_audio_ui(WindowState *state) {
+    if (InterlockedCompareExchange(&state->audio_result, 0, 0) == 0) {
+        int ok = zsharp_audio_prepare(state->audio_error, sizeof(state->audio_error));
+        InterlockedExchange(&state->audio_result, ok ? 1 : -1);
+    }
+}
+
+static int window_command_ui(WindowState *state, const char *operation, int *status,
+                             char *error, size_t error_size) {
+    HWND window = state->window;
+    *status = 0;
+    if (window_is_cancelled(state) || !IsWindow(window)) {
+        snprintf(error, error_size, "the window is closing");
+        return 0;
+    }
+    if (!strcmp(operation, "isMaximized")) *status = IsZoomed(window) != 0;
+    else if (!strcmp(operation, "isMinimized")) *status = IsIconic(window) != 0;
+    else if (!strcmp(operation, "isFocused"))
+        *status = !IsIconic(window) && GetForegroundWindow() == window;
+    else if (!strcmp(operation, "close")) window_request_close(state);
+    else if (!strcmp(operation, "minimize")) ShowWindow(window, SW_MINIMIZE);
+    else if (!strcmp(operation, "restore")) {
+        if (state->tray_hidden) restore_window_from_tray(state);
+        else ShowWindow(window, SW_RESTORE);
+    } else if (!strcmp(operation, "maximize") || !strcmp(operation, "toggleMaximize")) {
+        if (IsZoomed(window) && !strcmp(operation, "toggleMaximize"))
+            ShowWindow(window, SW_RESTORE);
+        else if (GetWindowLongPtrW(window, GWL_STYLE) & WS_MAXIMIZEBOX)
+            ShowWindow(window, SW_MAXIMIZE);
+    } else {
+        snprintf(error, error_size, "unknown Window command '%s'", operation);
+        return 0;
+    }
+    return 1;
+}
+
+static int runtime_window_command(void *data, const char *operation, int *status,
+                                  char *error, size_t error_size) {
+    WindowState *state = data;
+    if (!state || window_is_cancelled(state)) {
+        snprintf(error, error_size, "the window is closing");
+        return 0;
+    }
+    if (GetCurrentThreadId() == state->ui_thread_id)
+        return window_command_ui(state, operation, status, error, error_size);
+    /* Synchronous dispatch lets the same task query the new state immediately.
+     * Close only posts WM_CLOSE, so joining tasks never blocks this send. */
+    WindowCommandRequest request = {0};
+    request.operation = operation;
+    SendMessageA(state->window, ZSHARP_WM_WINDOW_COMMAND, 0, (LPARAM)&request);
+    if (!request.result)
+        snprintf(error, error_size, "%s", *request.error ? request.error : "the window is closing");
+    *status = request.status;
+    return request.result;
+}
+
+static void activate_button(WindowState *state, WindowControl *control) {
+    ZSharpUIProperty *command = find_property(control->element, "windowControl");
+    ZSharpUIProperty *left = find_property(control->element, "left");
+    if (command && command->text_value && (!left || !left->text_value || !*left->text_value)) {
+        int ignored;
+        const char *operation = command->text_value;
+        if (!strcmp(operation, "maximize")) operation = "toggleMaximize";
+        window_command_ui(state, operation, &ignored, state->callback_error, sizeof(state->callback_error));
+    } else run_callback(state, control->element, "left");
+}
+
+static void custom_client_rect(HWND window, RECT *rect) {
+    /* The OS maximizes the outer frame slightly past the work area. Keep its
+     * native placement and restrict content to the visible part of this monitor. */
+    if (IsZoomed(window)) {
+        MONITORINFO monitor = {0};
+        monitor.cbSize = sizeof(monitor);
+        RECT visible;
+        if (GetMonitorInfoW(MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST), &monitor) &&
+            IntersectRect(&visible, rect, &monitor.rcWork))
+            *rect = visible;
+    }
+    if (GetWindowLongPtrW(window, GWL_STYLE) & WS_VSCROLL)
+        rect->right -= GetSystemMetrics(SM_CXVSCROLL);
 }
 
 static LRESULT CALLBACK window_proc(HWND window, UINT message,
@@ -895,6 +1249,70 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
         return 0;
     }
     switch (message) {
+        case WM_NCCALCSIZE:
+            if (state->custom_title) {
+                /* Both RECT and NCCALCSIZE_PARAMS start with the proposed bounds. */
+                custom_client_rect(window, wparam ? &((NCCALCSIZE_PARAMS *)lparam)->rgrc[0]
+                                                    : (RECT *)lparam);
+                return 0;
+            }
+            break;
+        case WM_ACTIVATE:
+        case WM_DWMCOMPOSITIONCHANGED:
+            if (state->custom_title) extend_custom_frame(window);
+            break;
+        case WM_NCHITTEST:
+            if (state->has_caption_regions) {
+                int hit = caption_hit(state, lparam, NULL);
+                if (hit != HTNOWHERE) return hit;
+            }
+            break;
+        case WM_NCMOUSEMOVE:
+            if (state->has_caption_regions) {
+                WindowControl *button = NULL;
+                if (wparam == HTMAXBUTTON) caption_hit(state, lparam, &button);
+                caption_hover(state, button);
+            }
+            break;
+        case WM_NCMOUSELEAVE:
+            caption_hover(state, NULL);
+            break;
+        case WM_NCLBUTTONDBLCLK:
+            if (state->custom_title && wparam == HTCAPTION) {
+                if (GetWindowLongPtrW(window, GWL_STYLE) & WS_MAXIMIZEBOX)
+                    ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
+                return 0;
+            }
+            /* fall through */
+        case WM_NCLBUTTONDOWN:
+            if (wparam == HTMAXBUTTON && state->has_caption_regions) {
+                WindowControl *button = NULL;
+                if (caption_hit(state, lparam, &button) == HTMAXBUTTON && button) {
+                    /* Give the actual BUTTON its normal capture and BN_CLICKED
+                     * path. Dragging out before release cancels the click. */
+                    POINT p = {(short)LOWORD(lparam), (short)HIWORD(lparam)};
+                    ScreenToClient(button->handle, &p);
+                    return SendMessageW(button->handle, WM_LBUTTONDOWN, MK_LBUTTON,
+                                        MAKELPARAM(p.x, p.y));
+                }
+            }
+            break;
+        case ZSHARP_WM_WINDOW_COMMAND: {
+            WindowCommandRequest *request = (WindowCommandRequest *)lparam;
+            if (!request) return 0;
+            request->result = window_command_ui(state, request->operation, &request->status,
+                                                request->error, sizeof(request->error));
+            return request->result;
+        }
+        case ZSHARP_WM_PREPARE_AUDIO:
+            if (!window_is_cancelled(state)) prepare_window_audio_ui(state);
+            return 0;
+        case ZSHARP_WM_TASK_FINISHED:
+            if (!window_is_cancelled(state))
+                state->callback(state->callback_data, ZSHARP_WINDOW_TASKS_REAP,
+                                &state->runtime, state->callback_error,
+                                sizeof(state->callback_error));
+            return 0;
         case ZSHARP_WM_REQUEST_QUIT: {
             WindowQuitRequest *request = (WindowQuitRequest *)lparam;
             if (request == NULL) return 0;
@@ -953,7 +1371,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                 } else if (control->is_package_input) {
                     choose_package(state, control);
                 } else if (control->element->type == ZUI_BUTTON) {
-                    run_callback(state, control->element, "left");
+                    activate_button(state, control);
                 }
             } else if (HIWORD(wparam) == STN_CLICKED &&
                        control->element->type == ZUI_IMAGE) {
@@ -1078,27 +1496,24 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                 free(label); SelectObject(draw->hDC, old); return TRUE;
             }
             if (control != NULL && control->element->type == ZUI_TEXT) {
-                WCHAR text[8192];
-                char relative[MAX_PATH];
-                char full_path[4096];
-                const char *remaining = NULL;
+                /* The window procedure can be re-entered. Keep the common
+                 * label on a small stack buffer and grow only on demand. */
+                WCHAR local[256] = {0};
+                WCHAR *text = local;
+                int capacity = (int)(sizeof(local) / sizeof(local[0]));
+                int length = GetWindowTextLengthW(draw->hwndItem);
+                if (length >= capacity) {
+                    int needed = length >= 8192 ? 8192 : length + 1;
+                    WCHAR *long_text = malloc((size_t)needed * sizeof(*long_text));
+                    if (long_text != NULL) {
+                        text = long_text;
+                        capacity = needed;
+                    }
+                }
                 HGDIOBJ previous_font;
                 RECT text_area = draw->rcItem;
-                GetWindowTextW(draw->hwndItem, text,
-                               (int)(sizeof(text) / sizeof(text[0])));
-                if (state->background_buffer != NULL) {
-                    RECT control_area;
-                    GetWindowRect(control->handle, &control_area);
-                    MapWindowPoints(NULL, state->window,
-                                    (POINT *)&control_area, 2);
-                    BitBlt(draw->hDC, 0, 0,
-                           draw->rcItem.right, draw->rcItem.bottom,
-                           state->background_buffer, control_area.left,
-                           control_area.top, SRCCOPY);
-                } else {
-                    FillRect(draw->hDC, &draw->rcItem,
-                             state->window_background);
-                }
+                if (!GetWindowTextW(draw->hwndItem, text, capacity)) text[0] = L'\0';
+                paint_control_backdrop(control, draw);
                 /* Composite ancestor panels over the window backdrop, in
                    parent-to-child order. Translate their full paint bounds so
                    gradients stay aligned rather than restarting at each label. */
@@ -1145,36 +1560,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                 SetBkMode(draw->hDC, TRANSPARENT);
                 SetTextColor(draw->hDC, control->has_text_color
                     ? control->text_color : RGB(0, 0, 0));
-                if (0 && inline_image_text("", relative, sizeof(relative),
-                                      &remaining) &&
-                    snprintf(full_path, sizeof(full_path), "%s/%s",
-                             state->project_root, relative) > 0) {
-                    int image_size = draw->rcItem.bottom - draw->rcItem.top;
-                    HBITMAP bitmap;
-                    HDC memory;
-                    HGDIOBJ previous_bitmap;
-                    if (image_size > 24) image_size = 24;
-                    if (image_size < 1) image_size = 1;
-                    bitmap = load_image_bitmap(full_path, image_size,
-                                               image_size);
-                    if (bitmap != NULL) {
-                        memory = CreateCompatibleDC(draw->hDC);
-                        previous_bitmap = SelectObject(memory, bitmap);
-                        BitBlt(draw->hDC, 2,
-                               (draw->rcItem.bottom - image_size) / 2,
-                               image_size, image_size, memory, 0, 0, SRCCOPY);
-                        SelectObject(memory, previous_bitmap);
-                        DeleteDC(memory);
-                        DeleteObject(bitmap);
-                        text_area.left += image_size + 7;
-                        DrawTextA(draw->hDC, remaining, -1, &text_area,
-                                  DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                                  DT_NOPREFIX);
-                    } else {
-                        DrawTextW(draw->hDC, text, -1, &text_area,
-                                  DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
-                    }
-                } else {
+                {
                     ZSharpUIProperty *alignment = find_property(
                         control->element, "textAlign");
                     UINT flags = DT_WORDBREAK | DT_NOPREFIX;
@@ -1188,6 +1574,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                         flags |= DT_LEFT;
                     DrawTextW(draw->hDC, text, -1, &text_area, flags);
                 }
+                if (text != local) free(text);
                 SelectObject(draw->hDC, previous_font);
                 return TRUE;
             }
@@ -1222,22 +1609,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                                                 state->scale, 0);
                 COLORREF color = control->has_button_color
                     ? control->button_color : RGB(240, 240, 240);
-                RECT control_area;
                 memset(&hover_paint, 0, sizeof(hover_paint));
-                GetWindowRect(control->handle, &control_area);
-                MapWindowPoints(NULL, state->window,
-                                (POINT *)&control_area, 2);
-                if (state->background_buffer != NULL) {
-                    BitBlt(draw->hDC, draw->rcItem.left, draw->rcItem.top,
-                           draw->rcItem.right - draw->rcItem.left,
-                           draw->rcItem.bottom - draw->rcItem.top,
-                           state->background_buffer,
-                           control_area.left + draw->rcItem.left,
-                           control_area.top + draw->rcItem.top, SRCCOPY);
-                } else {
-                    FillRect(draw->hDC, &draw->rcItem,
-                             state->window_background);
-                }
+                paint_control_backdrop(control, draw);
                 if (hover_background != NULL &&
                     zsharp_paint_parse(hover_background->text_value,
                                        &hover_paint, paint_error,
@@ -1259,7 +1632,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                         target[1]=(active_paint->colors[0]>>8)&255;target[2]=active_paint->colors[0]&255;
                         target[3]=zsharp_paint_alpha_sample(active_paint,0);
                         target[4]=opacity ? strtod(opacity->text_value,NULL) : 1;
-                        zsharp_style_tween(&control->background_tween,target,GetTickCount64()/1000.0,duration,easing,output);
+                        double now = GetTickCount64() / 1000.0;
+                        zsharp_style_tween(&control->background_tween,target,now,duration,easing,output);
+                        schedule_transition(control, &control->background_tween, now, duration);
                         transition_rgb=((uint32_t)(output[0]+.5)<<16)|((uint32_t)(output[1]+.5)<<8)|(uint32_t)(output[2]+.5);
                         transition_alpha=(unsigned char)(output[3]+.5);
                         memset(&transition_paint,0,sizeof(transition_paint));
@@ -1323,7 +1698,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
                     double duration;int easing;
                     if(transition && zsharp_style_transition_parse(transition->text_value,&duration,&easing)) {
                         double target[6]={GetRValue(foreground),GetGValue(foreground),GetBValue(foreground),0,0,0}, output[6];
-                        zsharp_style_tween(&control->text_tween,target,GetTickCount64()/1000.0,duration,easing,output);
+                        double now = GetTickCount64() / 1000.0;
+                        zsharp_style_tween(&control->text_tween,target,now,duration,easing,output);
+                        schedule_transition(control, &control->text_tween, now, duration);
                         foreground=RGB((BYTE)(output[0]+.5),(BYTE)(output[1]+.5),(BYTE)(output[2]+.5));
                     }
                     SetTextColor(draw->hDC,foreground);
@@ -1340,45 +1717,11 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
             PAINTSTRUCT paint;
             RECT area;
             HDC target = BeginPaint(window, &paint);
-            int width;
-            int height;
-            GetClientRect(window, &area);
-            width = area.right - area.left;
-            height = area.bottom - area.top;
-            if ((width != state->background_width ||
-                 height != state->background_height) &&
-                state->background_buffer != NULL) {
-                SelectObject(state->background_buffer,
-                             state->background_previous);
-                DeleteObject(state->background_bitmap);
-                DeleteDC(state->background_buffer);
-                state->background_buffer = NULL;
-                state->background_bitmap = NULL;
-                state->background_previous = NULL;
-            }
-            if (state->background_buffer == NULL && width > 0 && height > 0) {
-                state->background_buffer = CreateCompatibleDC(target);
-                state->background_bitmap = state->background_buffer == NULL
-                    ? NULL : CreateCompatibleBitmap(target, width, height);
-                if (state->background_bitmap != NULL) {
-                    state->background_previous = SelectObject(
-                        state->background_buffer, state->background_bitmap);
-                    state->background_width = width;
-                    state->background_height = height;
-                } else if (state->background_buffer != NULL) {
-                    DeleteDC(state->background_buffer);
-                    state->background_buffer = NULL;
-                }
-            }
-            if (state->background_buffer != NULL) {
-                FillRect(state->background_buffer,&area,state->window_background);
-                paint_rectangle(state->background_buffer, &area,
-                                &state->background_paint);
-                BitBlt(target, area.left, area.top,
-                       width, height, state->background_buffer, 0, 0, SRCCOPY);
-            } else {
-                FillRect(target,&area,state->window_background);
-                paint_rectangle(target, &area, &state->background_paint);
+            if (background_is_opaque_solid(state))
+                FillRect(target, &paint.rcPaint, state->window_background);
+            else {
+                GetClientRect(window, &area);
+                paint_window_background(state, target, &area);
             }
             EndPaint(window, &paint);
             return 0;
@@ -1386,7 +1729,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
         case WM_ERASEBKGND:
             return 1;
         case WM_SIZE:
-            if (state->control_count != 0) layout_controls(state);
+            caption_hover(state, NULL);
+            if (wparam == SIZE_MINIMIZED) release_window_images(state);
+            else if (state->control_count != 0) layout_controls(state);
             return 0;
         case WM_VSCROLL: {
             SCROLLINFO info;
@@ -1421,11 +1766,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
             return 0;
         case WM_TIMER:
             if(wparam==2) {
-                size_t i;
-                refresh_hover_controls(state);
-                for(i=0;i<state->control_count;i++)
-                    if(find_property(state->controls[i].element,"transition")!=NULL)
-                        InvalidateRect(state->controls[i].handle,NULL,FALSE);
+                paint_active_transitions(state);
                 return 0;
             }
             if (wparam == 1) {
@@ -1437,6 +1778,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
         case WM_DESTROY:
             InterlockedExchange(&state->closing, 1);
             remove_window_tray(state);
+            release_window_images(state);
             PostQuitMessage(0);
             return 0;
         default:
@@ -1562,14 +1904,66 @@ static int longest_word_width(WindowState *state, WindowControl *control) {
     return longest;
 }
 
+static void set_control_image(WindowControl *control, HBITMAP bitmap,
+                              int width, int height) {
+    HBITMAP previous = control->bitmap;
+    HBITMAP displayed = control->displayed_bitmap;
+    control->bitmap = bitmap;
+    control->bitmap_width = width;
+    control->bitmap_height = height;
+    control->displayed_bitmap = NULL;
+    if (IsWindow(control->handle)) {
+        SendMessageA(control->handle, STM_SETIMAGE, IMAGE_BITMAP, (LPARAM)bitmap);
+        control->displayed_bitmap = (HBITMAP)SendMessageA(
+            control->handle, STM_GETIMAGE, IMAGE_BITMAP, 0);
+    }
+    /* Windows can retain its own copy when the bitmap has an alpha channel. */
+    if (displayed != NULL && displayed != previous && displayed != control->displayed_bitmap)
+        DeleteObject(displayed);
+    if (previous != NULL && previous != control->displayed_bitmap) DeleteObject(previous);
+}
+
+static void release_control_image(WindowControl *control) {
+    if (control->bitmap != NULL) set_control_image(control, NULL, 0, 0);
+}
+
+static void release_window_images(WindowState *state) {
+    size_t i;
+    for (i = 0; i < state->control_count; i++)
+        release_control_image(&state->controls[i]);
+}
+
+static int control_image_needed(const WindowControl *control) {
+    const WindowState *state = control->state;
+    RECT bounds;
+    HWND parent;
+    if (state->tray_hidden || IsIconic(state->window) ||
+        !(GetWindowLongPtrA(control->handle, GWL_STYLE) & WS_VISIBLE)) return 0;
+    bounds = control_bounds(control->handle, NULL);
+    for (parent = GetParent(control->handle); parent != NULL; parent = GetParent(parent)) {
+        RECT client;
+        if (parent != state->window &&
+            !(GetWindowLongPtrA(parent, GWL_STYLE) & WS_VISIBLE)) return 0;
+        GetClientRect(parent, &client);
+        MapWindowPoints(parent, NULL, (POINT *)&client, 2);
+        if (!IntersectRect(&bounds, &bounds, &client)) return 0;
+        if (parent == state->window) break;
+    }
+    return 1;
+}
+
 static void reload_control_image(WindowState *state, WindowControl *control,
                                  int width, int height) {
     ZSharpUIProperty *file;
     char *image_path;
     HBITMAP replacement;
-    if (control->element->type != ZUI_IMAGE || width <= 0 || height <= 0 ||
-        (control->bitmap != NULL && control->bitmap_width == width &&
-         control->bitmap_height == height)) return;
+    if (control->element->type != ZUI_IMAGE) return;
+    if (width <= 0 || height <= 0 || !control_image_needed(control)) {
+        release_control_image(control);
+        return;
+    }
+    if (control->bitmap != NULL && control->bitmap_width == width &&
+        control->bitmap_height == height) return;
     file = find_property(control->element, "file");
     if (file == NULL || file->text_value == NULL) return;
     image_path = join_path(state->project_root, file->text_value);
@@ -1577,12 +1971,7 @@ static void reload_control_image(WindowState *state, WindowControl *control,
         load_image_bitmap(image_path, width, height);
     free(image_path);
     if (replacement == NULL) return;
-    if (control->bitmap != NULL) DeleteObject(control->bitmap);
-    control->bitmap = replacement;
-    control->bitmap_width = width;
-    control->bitmap_height = height;
-    SendMessageA(control->handle, STM_SETIMAGE, IMAGE_BITMAP,
-                 (LPARAM)replacement);
+    set_control_image(control, replacement, width, height);
 }
 
 static void layout_controls(WindowState *state) {
@@ -1601,17 +1990,6 @@ static void layout_controls(WindowState *state) {
     SCROLLINFO scroll;
     if (rects == NULL) return;
     GetClientRect(state->window, &area);
-    {
-        ZSharpUIElement *design = find_design(window);
-        ZSharpUIProperty *opacity = design == NULL ? NULL : find_property(design,"opacity");
-        double alpha = opacity == NULL ? 1 : strtod(opacity->text_value,NULL);
-        int transparent = zsharp_paint_alpha_sample(&state->background_paint,0) == 0;
-        if (transparent || alpha < 1 || (GetWindowLongPtrA(state->window,GWL_EXSTYLE) & WS_EX_LAYERED)) {
-            SetWindowLongPtrA(state->window,GWL_EXSTYLE,GetWindowLongPtrA(state->window,GWL_EXSTYLE) | WS_EX_LAYERED);
-            SetLayeredWindowAttributes(state->window,RGB(1,2,3),(BYTE)(alpha*255+0.5),
-                LWA_ALPHA | (transparent ? LWA_COLORKEY : 0));
-        }
-    }
     client_width = area.right - area.left;
     client_height = area.bottom - area.top;
     responsive_scale = state->layout_width > 0
@@ -1644,6 +2022,7 @@ static void layout_controls(WindowState *state) {
                 if (control->owns_font) DeleteObject(control->font);
                 control->font = font;
                 control->owns_font = owns_font;
+                InvalidateRect(control->handle, NULL, FALSE);
             }
         }
         state->rendered_scale = responsive_scale;
@@ -1722,21 +2101,34 @@ static void layout_controls(WindowState *state) {
         double alpha = opacity == NULL ? 1 : strtod(opacity->text_value, NULL);
         int width = (int)r->width, height = (int)r->height;
         size_t parent = zsharp_window_parent(control->element);
+        HWND parent_window = GetParent(control->handle);
+        RECT old_bounds, new_bounds;
+        int moved, previously_visible;
         int x = (int)r->x, y = (int)r->y;
         if (parent) { x -= (int)rects[parent - 1].x; y -= (int)rects[parent - 1].y; }
         else y -= state->scroll_y;
-        ShowWindow(control->handle, r->hidden ? SW_HIDE : SW_SHOWNA);
+        if (width < 1) width = 1;
+        if (height < 1) height = 1;
+        SetRect(&new_bounds, x, y, x + width, y + height);
+        previously_visible = (GetWindowLongPtrA(control->handle, GWL_STYLE) & WS_VISIBLE) != 0;
+        moved = !control->layout_initialized || !EqualRect(&new_bounds, &control->layout_bounds);
+        if (previously_visible && (moved || r->hidden))
+            old_bounds = control_bounds(control->handle, parent_window);
+        if (previously_visible && r->hidden) ShowWindow(control->handle, SW_HIDE);
         if (!parent && !r->hidden && r->y + r->height > content_bottom) content_bottom = (int)(r->y + r->height);
-        if (alpha < 1 || (GetWindowLongPtrA(control->handle, GWL_EXSTYLE) & WS_EX_LAYERED)) {
+        if (!control->layout_initialized && alpha < 1) {
             SetWindowLongPtrA(control->handle, GWL_EXSTYLE,
                 GetWindowLongPtrA(control->handle, GWL_EXSTYLE) | WS_EX_LAYERED);
             SetLayeredWindowAttributes(control->handle, 0, (BYTE)(alpha * 255 + 0.5), LWA_ALPHA);
         }
-        MoveWindow(control->handle, x, y,
-                   width > 0 ? width : 1,
-                   control->element->type == ZUI_DROPDOWN
-                       ? (height > 0 ? height : 1) + 240
-                       : (height > 0 ? height : 1), TRUE);
+        if (moved) {
+            SetWindowPos(control->handle, NULL, x, y, width,
+                         control->element->type == ZUI_DROPDOWN ? height + 240 : height,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+            control->layout_bounds = new_bounds;
+            control->layout_initialized = 1;
+        }
+        if (!previously_visible && !r->hidden) ShowWindow(control->handle, SW_SHOWNA);
         if (control->element->type == ZUI_CONTAINER) {
             int axis, radius = measurement_pixels(find_property(control->element,"borderRadius"),state->scale,0);
             control->scroll_x = (int)r->scroll_x; control->scroll_y = (int)r->scroll_y;
@@ -1750,16 +2142,24 @@ static void layout_controls(WindowState *state) {
                 SetScrollInfo(control->handle,axis ? SB_VERT : SB_HORZ,&info,TRUE);
                 ShowScrollBar(control->handle,axis ? SB_VERT : SB_HORZ,enabled && info.nMax >= (int)info.nPage);
             }
-            if (radius>0) SetWindowRgn(control->handle,CreateRoundRectRgn(0,0,width+1,height+1,radius*2,radius*2),TRUE);
-            else SetWindowRgn(control->handle,NULL,TRUE);
+            if (moved && radius > 0) {
+                HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+                if (region != NULL && !SetWindowRgn(control->handle, region, FALSE)) DeleteObject(region);
+            }
         }
-        update_multiline_scrollbar(control);
-        if (control->element->type == ZUI_DROPDOWN) {
+        if (moved) update_multiline_scrollbar(control);
+        if (moved && control->element->type == ZUI_DROPDOWN) {
             int radius = measurement_pixels(find_property(control->element,"borderRadius"),state->scale,0);
             SendMessageW(control->handle, CB_SETITEMHEIGHT, (WPARAM)-1, height > 6 ? height - 6 : 1);
             SendMessageW(control->handle, CB_SETITEMHEIGHT, 0, height > 6 ? height - 6 : 1);
-            if (radius > 0) SetWindowRgn(control->handle, CreateRoundRectRgn(0,0,width+1,height+1,radius*2,radius*2),TRUE);
+            if (radius > 0) {
+                HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+                if (region != NULL && !SetWindowRgn(control->handle, region, FALSE)) DeleteObject(region);
+            }
         }
+        if (previously_visible && (moved || r->hidden)) invalidate_bounds(parent_window, old_bounds);
+        if (!r->hidden && (moved || !previously_visible))
+            invalidate_bounds(parent_window, control_bounds(control->handle, parent_window));
         reload_control_image(state, control, width, height);
     }
     free(rects);
@@ -1784,12 +2184,16 @@ static void layout_controls(WindowState *state) {
     scroll.nPage = (UINT)(client_height > 0 ? client_height : 0);
     scroll.nPos = state->scroll_y;
     SetScrollInfo(state->window, SB_VERT, &scroll, TRUE);
-    if (initial_scroll != state->scroll_y) layout_controls(state);
+    if (initial_scroll != state->scroll_y) {
+        layout_controls(state);
+        return;
+    }
 }
 
 static LRESULT CALLBACK dropdown_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     WindowControl *control = (WindowControl *)GetWindowLongPtrW(window, GWLP_USERDATA);
     if (!control || !control->native_proc) return DefWindowProcW(window,message,wparam,lparam);
+    if (message == WM_NCHITTEST && child_passes_hit(control, lparam)) return HTTRANSPARENT;
     if (message == WM_PAINT) {
         PAINTSTRUCT ps;
         RECT area;
@@ -1838,6 +2242,7 @@ static LRESULT CALLBACK container_proc(HWND window, UINT message, WPARAM wparam,
     WindowControl *control = (WindowControl *)GetWindowLongPtrA(window,GWLP_USERDATA);
     WindowState *state = control ? control->state : NULL;
     if (!state) return DefWindowProcA(window,message,wparam,lparam);
+    if (message == WM_NCHITTEST && child_passes_hit(control, lparam)) return HTTRANSPARENT;
     switch (message) {
         case WM_COMMAND: case WM_NOTIFY: case WM_DRAWITEM:
         case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: case WM_CTLCOLORBTN: case WM_CTLCOLORLISTBOX:
@@ -2006,6 +2411,12 @@ static int create_controls(WindowState *state, int client_width,
         control = &state->controls[control_index];
         control->element = element;
         control->state = state;
+        control->draggable = zsharp_window_draggable(window, element);
+        ZSharpUIProperty *role = find_property(element, "windowControl");
+        control->snap_button = element->type == ZUI_BUTTON && role && role->text_value &&
+            (!strcmp(role->text_value, "maximize") || !strcmp(role->text_value, "toggleMaximize") ||
+             !strcmp(role->text_value, "restore"));
+        if (control->draggable || control->snap_button) state->has_caption_regions = 1;
         { size_t parent = zsharp_window_parent(element);
           HWND parent_handle = state->window;
           if (parent) {
@@ -2059,6 +2470,12 @@ static int create_controls(WindowState *state, int client_width,
         if (element->type == ZUI_BUTTON) {
             ZSharpUIProperty *button_color =
                 find_property(element, "buttonColor");
+            if (role)
+                SetWindowPos(control->handle, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+            SetWindowLongPtrW(control->handle, GWLP_USERDATA, (LONG_PTR)control);
+            control->native_proc = (WNDPROC)SetWindowLongPtrW(
+                control->handle, GWLP_WNDPROC, (LONG_PTR)button_proc);
             if (button_color != NULL) {
                 control->button_color = parse_color(
                     button_color->text_value, RGB(240, 240, 240));
@@ -2067,6 +2484,12 @@ static int create_controls(WindowState *state, int client_width,
                                         &control->button_paint,
                                         error, error_size)) return 0;
             }
+        }
+        if ((state->custom_title || control->draggable) && element->type != ZUI_CONTAINER &&
+            !control->native_proc) {
+            SetWindowLongPtrW(control->handle, GWLP_USERDATA, (LONG_PTR)control);
+            control->native_proc = (WNDPROC)SetWindowLongPtrW(
+                control->handle, GWLP_WNDPROC, (LONG_PTR)frame_child_proc);
         }
         control->font = create_element_font(element, scale,
                                              &control->owns_font);
@@ -2144,20 +2567,6 @@ static int create_controls(WindowState *state, int client_width,
                 }
             }
             update_multiline_scrollbar(control);
-        } else if (element->type == ZUI_IMAGE) {
-            ZSharpUIProperty *file = find_property(element, "file");
-            char *image_path = file == NULL ? NULL
-                : join_path(state->project_root, file->text_value);
-            if (image_path != NULL) {
-                control->bitmap = load_image_bitmap(image_path, width, height);
-                if (control->bitmap != NULL) {
-                    control->bitmap_width = width;
-                    control->bitmap_height = height;
-                    SendMessageA(control->handle, STM_SETIMAGE, IMAGE_BITMAP,
-                                 (LPARAM)control->bitmap);
-                }
-                free(image_path);
-            }
         }
         control_index++;
         state->control_count = control_index;
@@ -2175,18 +2584,12 @@ static void cleanup_window_state(WindowState *state) {
             DeleteObject(control->font);
         }
         if (control->background != NULL) DeleteObject(control->background);
-        if (control->bitmap != NULL) DeleteObject(control->bitmap);
+        release_control_image(control);
         zsharp_paint_free(&control->button_paint);
     }
     free(state->controls);
     if (state->window_background != NULL) {
         DeleteObject(state->window_background);
-    }
-    if (state->background_buffer != NULL) {
-        SelectObject(state->background_buffer, state->background_previous);
-        if (state->background_bitmap != NULL)
-            DeleteObject(state->background_bitmap);
-        DeleteDC(state->background_buffer);
     }
     if (state->window_icon != NULL) DestroyIcon(state->window_icon);
     zsharp_paint_free(&state->background_paint);
@@ -2226,7 +2629,7 @@ static void resize_window_client(WindowState *state) {
     outer.right = width;
     outer.bottom = height;
     style = (DWORD)GetWindowLongPtrA(state->window, GWL_STYLE);
-    AdjustWindowRect(&outer, style, FALSE);
+    if (!state->custom_title) AdjustWindowRect(&outer, style, FALSE);
     SetWindowPos(state->window, NULL, 0, 0, outer.right - outer.left,
                  outer.bottom - outer.top,
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2263,9 +2666,14 @@ static int set_window_property(void *data, const char *path,
     WindowControl *control = NULL;
     int redraw_window = 0;
     int redraw_control = 0;
-    if (!zsharp_window_model_set(state->program, path, value_type, text_value,
-                                 unit, &element, &property,
-                                 error, error_size)) return 0;
+    int changed;
+    if (!zsharp_window_model_set_tracked(state->program, path, value_type,
+                                        text_value, unit, &element, &property,
+                                        &changed, error, error_size)) return 0;
+    if (!changed && strcmp(property->name, "focus") != 0 &&
+        strcmp(property->name, "contents") != 0 &&
+        strcmp(property->name, "file") != 0 && strcmp(property->name, "icon") != 0)
+        return 1;
     if (element->type == ZUI_DESIGN) {
         if (strcmp(property->name, "title") == 0) {
             set_window_text_utf8(state->window, property->text_value);
@@ -2279,6 +2687,7 @@ static int set_window_property(void *data, const char *path,
             zsharp_paint_free(&state->background_paint);
             state->background_paint = replacement;
             replace_background_brush(state);
+            set_window_layer(state);
             redraw_window = 1;
         } else if (strcmp(property->name, "scalable") == 0) {
             LONG_PTR style = GetWindowLongPtrA(state->window, GWL_STYLE);
@@ -2324,14 +2733,17 @@ static int set_window_property(void *data, const char *path,
                      element->name);
             return 0;
         }
-        if (element->type == ZUI_CONTAINER &&
-            (strcmp(property->name,"background") == 0 || strcmp(property->name,"visible") == 0 ||
-             strcmp(property->name,"scrollTo") == 0)) {
-            layout_controls(state); redraw_control = 1;
+        if (element->type == ZUI_CONTAINER && strcmp(property->name, "background") == 0) {
+            redraw_control = 1;
+        } else if (element->type == ZUI_CONTAINER &&
+                   (strcmp(property->name, "visible") == 0 ||
+                    strcmp(property->name, "scrollTo") == 0)) {
+            layout_controls(state);
         } else if (strcmp(property->name, "content") == 0 ||
             strcmp(property->name, "text") == 0) {
             set_window_text_utf8(control->handle, property->text_value);
             if (element->type == ZUI_TEXT) layout_controls(state);
+            redraw_control = 1;
         } else if (strcmp(property->name, "contents") == 0) {
             control->placeholder_active = 0;
             set_window_text_utf8(control->handle, property->text_value);
@@ -2351,6 +2763,7 @@ static int set_window_property(void *data, const char *path,
                 return 0;
             }
             SendMessageA(control->handle, CB_SETCURSEL, (WPARAM)found, 0);
+            redraw_control = 1;
         } else if (strcmp(property->name, "focus") == 0) {
             if (property->status_value) {
                 SetFocus(control->handle);
@@ -2400,21 +2813,26 @@ static int set_window_property(void *data, const char *path,
             int height;
             RECT bounds;
             char *image_path;
+            HBITMAP replacement;
             GetClientRect(control->handle, &bounds);
             width = bounds.right - bounds.left;
             height = bounds.bottom - bounds.top;
             image_path = join_path(state->project_root, property->text_value);
-            if (control->bitmap != NULL) DeleteObject(control->bitmap);
-            control->bitmap = image_path == NULL ? NULL : load_image_bitmap(
+            replacement = image_path == NULL ? NULL : load_image_bitmap(
                 image_path, width, height);
             free(image_path);
-            if (control->bitmap == NULL) {
+            if (replacement == NULL) {
                 snprintf(error, error_size, "could not load image '%s'",
                          property->text_value);
                 return 0;
             }
-            SendMessageA(control->handle, STM_SETIMAGE, IMAGE_BITMAP,
-                         (LPARAM)control->bitmap);
+            if (control_image_needed(control)) {
+                set_control_image(control, replacement, width, height);
+                redraw_control = 1;
+            } else {
+                DeleteObject(replacement);
+                release_control_image(control);
+            }
         }
         if (property->type == ZUI_PROPERTY_MEASUREMENT ||
             strcmp(property->name, "anchorX") == 0 ||
@@ -2423,11 +2841,10 @@ static int set_window_property(void *data, const char *path,
     }
     if (redraw_window) {
         RedrawWindow(state->window, NULL, NULL,
-                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN |
-                     RDW_NOERASE);
-    } else if (redraw_control && control != NULL) {
-        RedrawWindow(control->handle, NULL, NULL,
-                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+                     RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
+    } else if (redraw_control && control != NULL && IsWindowVisible(control->handle)) {
+        HWND parent = GetParent(control->handle);
+        invalidate_bounds(parent, control_bounds(control->handle, parent));
     }
     return 1;
 }
@@ -2437,11 +2854,37 @@ static int window_is_cancelled(void *data) {
     return InterlockedCompareExchange(&state->closing, 0, 0) != 0;
 }
 
+static int runtime_prepare_audio(void *data, char *error, size_t error_size) {
+    WindowState *state = data;
+    LONG result;
+    if (GetCurrentThreadId() == state->ui_thread_id) {
+        if (!window_is_cancelled(state)) prepare_window_audio_ui(state);
+    } else if (InterlockedCompareExchange(&state->audio_result, 0, 0) == 0 &&
+               !window_is_cancelled(state) && !PostMessageA(state->window, ZSHARP_WM_PREPARE_AUDIO, 0, 0)) {
+        snprintf(error, error_size, "could not request audio initialization");
+        return 0;
+    }
+    /* The request contains no worker-owned data. Closing the window cancels
+     * the wait before the UI thread joins the script workers. */
+    while ((result = InterlockedCompareExchange(&state->audio_result, 0, 0)) == 0 &&
+           !window_is_cancelled(state)) Sleep(1);
+    if (result == 1) return 1;
+    snprintf(error, error_size, "%s",
+             result == -1 ? state->audio_error : "the window is closing");
+    return 0;
+}
+
 static void window_request_close(void *data) {
     WindowState *state = (WindowState *)data;
     if (state == NULL) return;
     InterlockedExchange(&state->closing, 1);
     if (state->window != NULL) PostMessageA(state->window, WM_CLOSE, 0, 0);
+}
+
+static void window_task_finished(void *data) {
+    WindowState *state = data;
+    if (!window_is_cancelled(state))
+        PostMessageA(state->window, ZSHARP_WM_TASK_FINISHED, 0, 0);
 }
 
 static int runtime_request_window_quit(void *data,
@@ -2674,8 +3117,6 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     int x;
     int y;
     int result = 1;
-    HRESULT com_result;
-    int uninitialize_com = 0;
     char autoclose[32] = {0};
     if (getenv("ZSHARP_WINDOW_FORCE_FAILURE") != NULL) {
         snprintf(error, error_size, "forced window launch failure");
@@ -2695,15 +3136,10 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
         width_property, scale, screen_width / 4);
     client_height = measurement_pixels(
         height_property, scale, screen_height / 4);
-    com_result = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    if (SUCCEEDED(com_result)) {
-        uninitialize_com = 1;
-    } else if (com_result != RPC_E_CHANGED_MODE) {
-        snprintf(error, error_size,
-                 "could not initialize Windows image support");
-        return 0;
-    }
     memset(&state, 0, sizeof(state));
+    ZSharpUIProperty *title_bar = find_property(design, "titleBar");
+    state.custom_title = title_bar && title_bar->text_value && !strcmp(title_bar->text_value, "custom");
+    state.has_caption_regions = state.custom_title;
     state.program = program;
     state.project_root = project_root;
     state.callback = callback;
@@ -2723,10 +3159,12 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     state.runtime.is_cancelled = window_is_cancelled;
     state.runtime.request_close = window_request_close;
     state.runtime.request_quit = runtime_request_window_quit;
+    state.runtime.prepare_audio = runtime_prepare_audio;
+    state.runtime.task_finished = window_task_finished;
+    state.runtime.window_command = runtime_window_command;
     if (!zsharp_paint_parse(
             background == NULL ? "#FFFFFF" : background->text_value,
             &state.background_paint, error, error_size)) {
-        if (uninitialize_com) CoUninitialize();
         return 0;
     }
     state.window_background = CreateSolidBrush(parse_color(
@@ -2734,12 +3172,12 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
         paint_first_color(&state.background_paint, RGB(255, 255, 255))));
     if (state.window_background == NULL) {
         snprintf(error, error_size, "could not create the window background");
-        if (uninitialize_com) CoUninitialize();
+        cleanup_window_state(&state);
         return 0;
     }
     memset(&window_class, 0, sizeof(window_class));
     window_class.cbSize = sizeof(window_class);
-    window_class.style = CS_HREDRAW | CS_VREDRAW;
+    window_class.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     window_class.lpfnWndProc = window_proc;
     window_class.hInstance = GetModuleHandleA(NULL);
     window_class.hCursor = LoadCursor(NULL, IDC_ARROW);
@@ -2749,7 +3187,6 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
         GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         cleanup_window_state(&state);
         snprintf(error, error_size, "could not register the Z# window class");
-        if (uninitialize_com) CoUninitialize();
         return 0;
     }
     if (scalable != NULL && !scalable->status_value) {
@@ -2759,7 +3196,7 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     area.top = 0;
     area.right = client_width;
     area.bottom = client_height;
-    AdjustWindowRect(&area, style, FALSE);
+    if (!state.custom_title) AdjustWindowRect(&area, style, FALSE);
     outer_width = area.right - area.left;
     outer_height = area.bottom - area.top;
     x = (screen_width - outer_width) / 2;
@@ -2774,45 +3211,30 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     if (state.window == NULL) {
         cleanup_window_state(&state);
         snprintf(error, error_size, "could not create the Z# window");
-        if (uninitialize_com) CoUninitialize();
         return 0;
     }
-    {
-        char *icon_path = zsharp_app_icon_for_window(
-            project_root, program->project_id,
-            icon == NULL ? NULL : icon->text_value, error, error_size);
-        if (icon_path != NULL) {
-            state.window_icon = load_window_icon(
-                icon_path, (int)(32.0 * scale + 0.5));
-            if (state.window_icon == NULL) {
-                char *fallback = zsharp_app_icon_default_path(NULL, 0);
-                if (fallback != NULL)
-                    state.window_icon = load_window_icon(
-                        fallback, (int)(32.0 * scale + 0.5));
-                free(fallback);
-            }
-            if (state.window_icon != NULL) {
-                SendMessageA(state.window, WM_SETICON, ICON_BIG,
-                             (LPARAM)state.window_icon);
-                SendMessageA(state.window, WM_SETICON, ICON_SMALL,
-                             (LPARAM)state.window_icon);
-            }
-            free(icon_path);
-        }
+    if (state.custom_title) {
+        extend_custom_frame(state.window);
+        SetWindowPos(state.window, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    state.window_icon = initial_window_icon(
+        project_root, program->project_id, icon == NULL ? NULL : icon->text_value,
+        (int)(32.0 * scale + 0.5));
+    if (state.window_icon != NULL) {
+        SendMessageA(state.window, WM_SETICON, ICON_BIG,
+                     (LPARAM)state.window_icon);
+        SendMessageA(state.window, WM_SETICON, ICON_SMALL,
+                     (LPARAM)state.window_icon);
     }
     if (!create_controls(&state, client_width, client_height, scale,
                          error, error_size)) {
         DestroyWindow(state.window);
         cleanup_window_state(&state);
-        if (uninitialize_com) CoUninitialize();
         return 0;
     }
+    set_window_layer(&state);
     layout_controls(&state);
-    {
-        size_t i;
-        for(i=0;i<state.control_count;i++)
-            if(find_property(state.controls[i].element,"transition")!=NULL) { SetTimer(state.window,2,16,NULL);break; }
-    }
     ShowWindow(state.window, SW_SHOWDEFAULT);
     UpdateWindow(state.window);
     if (getenv("ZSHARP_DISABLE_PROJECT_STARTS") == NULL &&
@@ -2823,7 +3245,6 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
         callback(user_data, ZSHARP_WINDOW_TASKS_STOP, &state.runtime,
                  state.callback_error, sizeof(state.callback_error));
         cleanup_window_state(&state);
-        if (uninitialize_com) CoUninitialize();
         return 0;
     }
     {
@@ -2836,7 +3257,6 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
             callback(user_data, ZSHARP_WINDOW_TASKS_STOP, &state.runtime,
                      state.callback_error, sizeof(state.callback_error));
             cleanup_window_state(&state);
-            if (uninitialize_com) CoUninitialize();
             return 0;
         }
     }
@@ -2862,7 +3282,6 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
         }
         TranslateMessage(&message);
         DispatchMessageA(&message);
-        refresh_hover_controls(&state);
     }
     if (result < 0) {
         snprintf(error, error_size, "the Windows event loop failed");
@@ -2876,7 +3295,6 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     if (!callback(user_data, ZSHARP_WINDOW_TASKS_STOP, &state.runtime,
                   error, error_size)) result = 0;
     cleanup_window_state(&state);
-    if (uninitialize_com) CoUninitialize();
     return result;
 }
 

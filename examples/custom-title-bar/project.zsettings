@@ -1,0 +1,16 @@
+zsharp = type.settings
+
+Project: "Z# Studio":
+PID: "studio_demo":
+Version: [1.0.0.0]:
+Authors: ["Z# examples"]:
+Description: "A custom desktop title bar and native window controls.":
+ZSharp: [2.0.0.0]:
+
+Dependencies (
+    zsharpwindow:1.0.0.0
+):
+
+Window (
+    Startup: "Main.zsharp":
+):

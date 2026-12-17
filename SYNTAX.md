@@ -1,5 +1,100 @@
 # Z# syntax guide
 
+## Generation 2 console commands
+
+Use `import ZSharp.CLI():` in each room that needs `CLI`, `Path` or `FS`.
+These APIs run in desktop console scripts targeting `ZSharp: [2.0.0.0]:`.
+The [greeting example](examples/cli/Main.zsharp) implements `mytool greet Alex --loud`.
+
+```zsharp
+zsharp = type.script
+
+noticed room Example[] (
+    import ZSharp.CLI():
+
+    noticed brain Start[] (
+        text() Args = CLI.args():
+        if[Args.Length != 2] (
+            CLI.error("Expected two arguments"):
+            CLI.exit(2):
+        ) else ()
+        Print(Args[0]):
+        Print(Args[1]):
+        Print(CLI.cwd()):
+    )
+)
+```
+
+During development, run `zsharp run Example.zsharp -- check "src/my file.snake"`.
+The first `--` ends ZVM options. The script receives two arguments, `check` and
+`src/my file.snake`. A second `--`, flags like `--help`, empty arguments and
+quoted text reach the script unchanged after the shell processes them.
+
+### Package a command
+
+Give the command its own `Console` block in [project.zsettings](examples/cli/project.zsettings).
+Use one startup target per app. A console entry is a regular `type.script` file.
+Command names start with an ASCII letter and can contain letters, digits, `_`
+and `-` up to 64 characters. Z# and Windows device names are reserved.
+
+```zsharp
+Console (
+    Command: "mytool":
+    Startup: "Main.zsharp":
+):
+```
+
+Try these commands from `examples/cli`.
+
+```sh
+zsharp run Main.zsharp -- greet Alex --loud
+zsharp package app . Greeting
+zsharp cli install Packages/Greeting.zapp
+mytool --help
+mytool greet "Ada Lovelace"
+mytool greet Alex --loud
+zsharp cli uninstall Packages/Greeting.zapp
+```
+
+Opening a console app offers to register the command. Installation keeps a
+private copy of the app and creates a launcher beside `zsharp`. To choose a
+different writable directory on your PATH, set `ZSHARP_CLI_BIN` to its absolute
+path for installation and removal. Registration leaves PATH alone, refuses
+collisions, and doesn't run the tool. To change builds, uninstall the previous
+command first. Keep the original package for removal. The `cli uninstall`
+command keeps that file and any projects created with the tool.
+
+The named command inherits the terminal's input, output, error and current
+directory. Only the selected startup script runs automatically. Imported modules
+and packaged templates are available as usual. Install only trusted tools.
+They run with your account's filesystem permissions.
+
+### Console API
+
+| Call | Result |
+| --- | --- |
+| `CLI.args()` | A fresh `text()` of user arguments, empty when none were supplied. |
+| `CLI.cwd()` | Absolute working directory of the caller. |
+| `CLI.error(message)` | Write one line to stderr and flush. `Print` uses stdout. |
+| `CLI.exit(code)` | End the command with an integer status from 0 to 255. Runs `finally` and `Shutdown`. An intentional nonzero exit creates no crash report. |
+| `Path.absolute(path)` | Normalize a path relative to the caller's directory. |
+| `Path.join(base, child)` | Append a relative child using host separators. |
+| `Path.parent(path)` | Containing directory. The parent of a root is itself. |
+| `Path.name(path)` | Final component, ignoring trailing separators. |
+| `Path.relative(base, path)` | Relative path with `/` separators, or the full path when roots differ. |
+| `Path.inside(base, path)` | `alive` only for a strict descendant after normalization and resolving existing links. |
+| `FS.exists(path)` | `alive` if the file or directory exists. |
+| `FS.isLink(path)` | `alive` for symbolic links and Windows junctions. |
+| `FS.readText(path)` | Read up to 16 MiB of UTF-8. An initial BOM is removed. Invalid UTF-8 or embedded NUL raises an error. |
+| `FS.makeDirectories(path)` | Create missing directories, including parents. Existing directories are accepted. |
+| `FS.writeNew(path, contents)` | Create a new UTF-8 file exclusively. An existing file raises an error. |
+
+Relative `FS` paths use the caller's directory. Use `File.read("cli/message.template")`
+for bundled assets. Handle I/O failures with `try` and `catch[Reason]`.
+`Path.inside` checks the path at the time of the call. It does not lock
+directories against changes between the check and a later file operation.
+These APIs are unavailable in bZVM and the mobile and VR players.
+
 ## Generation 2 native web APIs
 
 See [Native web](NATIVE_WEB.md) for `ENV`, `Server`, `Session`, structured
@@ -60,6 +155,7 @@ values. Microphone/device/level reads below are properties without `()`.
 ```zsharp
 Speech.speak("Use the system's default voice"):
 Speech.speak("Use a saved voice", "Voices/Assistant.zvoice"):
+status Speaking = Speech.isSpeaking:
 Speech.createVoice("Voices/Reference.mp3", "Voices/Assistant.zvoice"):
 Speech.prepare("Voices/Assistant.zvoice"):
 ```
@@ -70,6 +166,10 @@ the native system voice; the second argument selects a project-relative
 with at most 32 queued utterances per speech service and 16,384 UTF-8 bytes
 per utterance. Playback uses this process's selected `Speaker` device.
 Failures are reported by the runtime; ending the app cancels queued speech.
+
+`Speech.isSpeaking` is `alive` while speech for the current project is queued,
+being synthesized, or playing. Wait for it to become `dead` before listening
+for another voice command if the microphone can pick up the speaker.
 
 `Speech.prepare(voice)` validates a project-relative `.zvoice` and warms a cloned
 voice's local model before returning, without playing audio. Put it at startup,
@@ -214,6 +314,7 @@ number Level = Microphone.level:
 Microphone.record("sample.wav", 5s):
 Microphone.record("short.wav", 250ms):
 text Recognized = Microphone.getInput:
+text Command = Microphone.listen(4s):
 ```
 
 `Microphone.getInputDevice` and `Speaker.getOutputDevice` return the selected
@@ -261,6 +362,14 @@ reloading the model on every read. Each utterance uses a fresh recognizer, so
 previous words are not retained. The worker is separate from Python language
 imports and is stopped when the run ends. Recognition failures remain errors
 (not empty input) and include bounded underlying recognizer diagnostics.
+
+`Microphone.listen(maxDuration)` uses the same recognition and end-of-speech
+detection with a configurable maximum utterance length between 50 ms and 30
+seconds. Pass seconds as a number or add an `s` or `ms` suffix. It waits for
+speech for at most five seconds, or for the specified duration if it is shorter,
+and returns empty text if no utterance starts. Short, isolated noises should not
+hold an utterance open. Sustained noise that resembles speech can still reach the
+maximum length.
 
 ### Desktop application/window actions
 
@@ -1998,13 +2107,20 @@ event function only for a configured button click.
 Each automatic start runs as an independent ZVM task. An endless `loop` in one
 startup brain therefore does not prevent the other scripts from starting.
 Internal button callbacks are tasks too, so a long-running callback does not
-freeze the native window event loop. Closing the window cancels and joins its
-tasks before the ZVM releases their memory.
+freeze the native window event loop. The desktop window runtime releases
+completed callback tasks during normal use. Closing the window cancels and
+joins any tasks still running.
 
 Primitive room fields keep their current values between button presses. Calls
 from the same source room run in order, so a counter used by a click handler is
 not reset or updated by two overlapping presses. Different rooms can still run
 at the same time.
+
+Desktop windows repaint when their controls or background change. On Windows,
+a control update invalidates its affected area with a small margin. Moving a
+control updates its previous and new positions. A window-wide background
+change repaints the window. Hidden image controls release their decoded image
+and load it again when the layout makes them visible.
 
 #### Timing statements
 
@@ -3112,6 +3228,7 @@ Official UI features are imported individually:
 
 ```zsharp
 import ZSharp.Window.Design():
+import ZSharp.Window.Container():
 import ZSharp.Window.Text():
 import ZSharp.Window.Button():
 import ZSharp.Window.Image():
@@ -3151,6 +3268,79 @@ rotate its focal point around the center.
 
 If width and height are omitted, the window defaults to 25% of the current
 screen. If its screen position is omitted, it starts in the screen center.
+
+#### Custom title bars (Generation 2)
+
+Use `ZSharp: [2.0.0.0]:` and keep the usual `zsharpwindow` dependency.
+The default is `titleBar: native:`. To draw the top of the window yourself,
+set `titleBar: custom:` in the design and mark the region people can drag.
+The [complete Studio example](examples/custom-title-bar) includes the layout,
+button styles and an event handler. Run it with
+`zsharp run examples/custom-title-bar/Main.zsharp`.
+
+```zsharp
+noticed design Design[] (
+    title: "Studio":
+    width: 872px:
+    height: 624px:
+    scalable: alive:
+    titleBar: custom:
+    background: #1C1C20:
+)
+noticed container Bar[] (
+    anchorX: left:
+    anchorY: top:
+    width: 872px:
+    height: 42px:
+    background: #26262C:
+    draggable: alive:
+)
+noticed button Maximize[] (
+    text: "□":
+    width: 48px:
+    height: 42px:
+    anchorX: right:
+    anchorY: top:
+    windowControl: maximize:
+)
+```
+
+For a bar that stretches when resized, add `.Main Bar { width: 100%; }`
+to `Main.zss` for a window named `Main`. Labels and images inside a
+draggable container inherit its behavior. Set `draggable: dead:` to opt out.
+Buttons, text inputs and dropdowns stay interactive by default. Double-click
+a draggable region to toggle maximization on a resizable window.
+
+Buttons accept `windowControl: minimize:`, `maximize`, `toggleMaximize`,
+`restore` or `close`. Both maximize roles toggle the maximized state. A left
+click handler takes over the action if one is provided. A window control
+cannot also be a drag handle. On Windows, the maximize role lets the shell
+recognize the button for Snap Layouts when the OS and settings allow it.
+
+In a regular script, import `ZSharp.Window()` inside the room that handles
+the click. Commands act on the desktop window running the handler.
+
+```zsharp
+noticed room Actions[] (
+    import ZSharp.Window():
+    noticed brain Toggle[] (
+        Window.toggleMaximize():
+    )
+)
+```
+
+| Call | Behavior |
+| --- | --- |
+| `Window.minimize()` | Minimize the window. |
+| `Window.maximize()` | Maximize a resizable window. |
+| `Window.toggleMaximize()` | Switch between maximized and restored. |
+| `Window.restore()` | Restore the window from minimized or maximized. |
+| `Window.close()` | Request a normal window close. |
+| `Window.isMaximized()`, `Window.isMinimized()`, `Window.isFocused()` | Return `alive` or `dead`. |
+
+The OS can apply a state change asynchronously. Check state in a later event
+when the result matters. Calls without a running desktop window raise a
+catchable error. Browser scripts cannot control a desktop window.
 
 #### Responsive layout and scrolling
 
@@ -4920,6 +5110,56 @@ Python cleanup before terminating a worker that remains alive. On Windows,
 the worker is also owned by a kill-on-close job to prevent orphaned workers.
 Restart the ZVM to reload edited Python modules. User Python output is forwarded
 to standard error so it cannot corrupt the worker's result protocol.
+
+### Installing Python packages with Z# (Generation 2)
+
+Run these commands in a desktop project or one of its subfolders. Z# selects
+the nearest `project.zsettings` and uses the same Python interpreter as ZVM.
+
+```sh
+zsharp pip install requests
+zsharp pip show requests
+zsharp pip list
+zsharp pip freeze
+```
+
+The first command lets pip choose the version. Z# saves the exact versions of
+the package and its dependencies in `.zpip/requirements.txt`. The libraries
+live in `.zpip/site-packages/`. You can commit the version file and ignore
+the library folder in Git. On a fresh checkout, run the following from the
+project root before building.
+
+```sh
+zsharp pip install -r .zpip/requirements.txt
+```
+
+Use `zsharp pip install -U requests` to upgrade, or give a version constraint
+such as `zsharp pip install "requests>=2,<3"`. To remove just that package,
+run `zsharp pip uninstall requests`. Use `-y` to skip the confirmation.
+For offline installs, use `zsharp pip install --no-index --find-links ./wheels requests`.
+Keep local wheels available separately for future restores. The version file
+contains names and versions only.
+
+In `Python/Utilities.py`, add an exported function that uses the library.
+
+```python
+from zsharp import export
+import requests
+
+@export
+def requests_version() -> str:
+    return requests.__version__
+```
+
+With the `py:my_project.Python.Utilities` import above, a brain can call
+`text Version = Function.call(py:Python.Utilities:requests_version []):`.
+Restart a running app to pick up changes. Modules share one interpreter per run.
+
+Desktop packages include installed files by default. Keep `.zpip/` out of
+`.zignore` when distributing them. Launching an app never runs pip.
+Dependencies with native extensions need compatible OS, CPU and Python builds.
+Packages relying on executable `.pth` files or generated command-line launchers
+are unsupported. Run `zsharp pip --help` for the available commands.
 
 ### Calling Z# from ordinary Python (1.4.1.1)
 

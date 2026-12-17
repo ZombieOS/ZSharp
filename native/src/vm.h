@@ -6,8 +6,26 @@
 
 #include <stddef.h>
 
+/* Resolve the same interpreter and installed helper tree used by Python imports. */
+int zsharp_vm_pip_paths(char *python, size_t python_size, char *helper,
+                        size_t helper_size, char *error, size_t error_size);
+
 int zsharp_vm_run(ZSharpProgram *program, const char *project_root,
                   char *error, size_t error_size);
+
+/* Borrow argv and cwd for one synchronous console execution. CLI.exit
+ * updates the process status without terminating an embedding host. */
+typedef struct ZSharpConsole {
+    int argc;
+    const char *const *argv;
+    const char *cwd;
+    int exit_code;
+    unsigned exit_requests;
+} ZSharpConsole;
+
+int zsharp_vm_run_console(ZSharpProgram *program, const char *project_root,
+    const ZSharpProviderBinding *providers, size_t provider_count,
+    ZSharpConsole *console, char *error, size_t error_size);
 
 int zsharp_vm_run_with_providers(
     ZSharpProgram *program, const char *project_root,

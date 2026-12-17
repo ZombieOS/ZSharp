@@ -1,0 +1,21 @@
+zsharp = type.script
+
+noticed room Actions[] (
+    import ZSharp.Window():
+    import studio_demo.Main():
+
+    noticed brain Toggle[] (
+        Window.toggleMaximize():
+    )
+
+    noticed brain Inspect[] (
+        text Size = "Restored":
+        if[Window.isMaximized()] (Size = "Maximized":) else ()
+        if[Window.isMinimized()] (Size = "Minimized":) else ()
+        if[Window.isFocused()] (
+            Main.State.content.set: Size + "  /  Focused":
+        ) else (
+            Main.State.content.set: Size + "  /  Unfocused":
+        )
+    )
+)

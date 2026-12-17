@@ -8,6 +8,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -310,15 +311,15 @@ static char *windows_executable(const char *name) {
     return resolved;
 }
 
-int zsharp_compile_ccpp_run_in(const char *const *argv, const char *directory,
-                              char *error, size_t error_size) {
+int zsharp_run_tool(const char *const *argv, const char *directory,
+                    char *error, size_t error_size) {
     char *executable = windows_executable(argv[0]);
     if (executable == NULL) return -1;
     char *command = windows_command_line(argv);
     if (command == NULL) {
-        snprintf(error, error_size, "compiler command is too long or could not be prepared");
+        snprintf(error, error_size, "command is too long or could not be prepared");
         free(executable);
-        return 0;
+        return -2;
     }
     STARTUPINFOA startup = {0};
     PROCESS_INFORMATION process;
@@ -334,32 +335,32 @@ int zsharp_compile_ccpp_run_in(const char *const *argv, const char *directory,
     free(executable);
     if (!created) {
         snprintf(error, error_size, "could not start '%s' (Windows error %lu)", argv[0], (unsigned long)process_error);
-        return 0;
+        return -2;
     }
     DWORD exit_code = 0;
     int finished = WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0 &&
                    GetExitCodeProcess(process.hProcess, &exit_code);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
-    if (!finished || exit_code != 0) {
-        snprintf(error, error_size, "%s failed with exit code %lu", argv[0], (unsigned long)exit_code);
-        return 0;
+    if (!finished || exit_code > INT_MAX) {
+        snprintf(error, error_size, "could not complete '%s' (code %lu)", argv[0], (unsigned long)exit_code);
+        return -2;
     }
-    return 1;
+    return (int)exit_code;
 }
 #else
-int zsharp_compile_ccpp_run_in(const char *const *argv, const char *directory,
-                              char *error, size_t error_size) {
+int zsharp_run_tool(const char *const *argv, const char *directory,
+                    char *error, size_t error_size) {
     if (directory != NULL) {
         snprintf(error, error_size, "setting the compiler working directory is unavailable on this platform");
-        return 0;
+        return -2;
     }
     pid_t process;
     int result = posix_spawnp(&process, argv[0], NULL, NULL, (char *const *)argv, environ);
     if (result == ENOENT) return -1;
     if (result != 0) {
         snprintf(error, error_size, "could not start '%s': %s", argv[0], strerror(result));
-        return 0;
+        return -2;
     }
     int status;
     do {
@@ -367,19 +368,23 @@ int zsharp_compile_ccpp_run_in(const char *const *argv, const char *directory,
     } while (result == EINTR);
     if (result != 0) {
         snprintf(error, error_size, "could not wait for '%s': %s", argv[0], strerror(result));
-        return 0;
+        return -2;
     }
     if (!WIFEXITED(status)) {
         snprintf(error, error_size, "'%s' was interrupted", argv[0]);
-        return 0;
+        return -2;
     }
-    if (WEXITSTATUS(status) != 0) {
-        snprintf(error, error_size, "%s failed with exit code %d", argv[0], WEXITSTATUS(status));
-        return 0;
-    }
-    return 1;
+    return WEXITSTATUS(status);
 }
 #endif
+
+int zsharp_compile_ccpp_run_in(const char *const *argv, const char *directory,
+                              char *error, size_t error_size) {
+    int result = zsharp_run_tool(argv, directory, error, error_size);
+    if (result == -1) return -1;
+    if (result > 0) snprintf(error, error_size, "%s failed with exit code %d", argv[0], result);
+    return result == 0;
+}
 
 int zsharp_compile_ccpp_run(const char *const *argv, char *error, size_t error_size) {
     return zsharp_compile_ccpp_run_in(argv, NULL, error, error_size);

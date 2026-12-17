@@ -1,0 +1,103 @@
+zsharp = type.script:window
+
+noticed Window Main[] (
+    import ZSharp.Window.*():
+    import studio_demo.Controls():
+
+    noticed design Design[] (
+        title: "Z# Studio":
+        width: 872px:
+        height: 624px:
+        scalable: alive:
+        titleBar: custom:
+        background: #1C1C20:
+    )
+
+    noticed container Bar[] (
+        background: #26262C:
+        anchorX: left:
+        anchorY: top:
+        width: 872px:
+        height: 42px:
+        draggable: alive:
+        noticed text Logo[] (
+            content: "Z#   /   Studio":
+            color: #F4F4FA:
+            fontSize: 15px:
+            anchorX: left:
+            anchorY: top:
+            locationX: 20px:
+            locationY: 10px:
+            width: 160px:
+            height: 22px:
+        )
+    )
+    noticed button Minimize[] (
+        text: "−":
+        textColor: #F4F4FA:
+        buttonColor: #26262C:
+        width: 48px:
+        height: 42px:
+        anchorX: right:
+        anchorY: top:
+        locationX: 96px:
+        windowControl: minimize:
+    )
+    noticed button Maximize[] (
+        text: "□":
+        textColor: #F4F4FA:
+        buttonColor: #26262C:
+        width: 48px:
+        height: 42px:
+        anchorX: right:
+        anchorY: top:
+        locationX: 48px:
+        windowControl: maximize:
+        Click[left: [Controls:Actions:Toggle]: right: []:]:
+    )
+    noticed button Close[] (
+        text: "×":
+        textColor: #F4F4FA:
+        buttonColor: #26262C:
+        width: 48px:
+        height: 42px:
+        anchorX: right:
+        anchorY: top:
+        windowControl: close:
+    )
+    noticed text[header] Heading[] (
+        content: "Custom title bar":
+        fontSize: 30px:
+        color: #F4F4FA:
+        textAlign: center:
+        width: 370px:
+        height: 46px:
+        locationY: 52px:
+    )
+    noticed text Hint[] (
+        content: "Drag the bar to move this window. Double-click it to change size.":
+        textAlign: center:
+        fontSize: 15px:
+        color: #BABAC8:
+        width: 480px:
+        height: 32px:
+        locationY: 4px:
+    )
+    noticed button Inspect[] (
+        text: "Check window state":
+        textColor: #17161F:
+        buttonColor: #B8ACFF:
+        width: 180px:
+        height: 42px:
+        locationY: -52px:
+        Click[left: [Controls:Actions:Inspect]: right: []:]:
+    )
+    noticed text State[] (
+        content: "":
+        color: #B8ACFF:
+        textAlign: center:
+        width: 420px:
+        height: 32px:
+        locationY: -112px:
+    )
+)

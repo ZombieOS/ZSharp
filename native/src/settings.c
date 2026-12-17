@@ -432,6 +432,70 @@ static int validate_project_path(SettingsParser *parser, const char *name,
     return 1;
 }
 
+int zsharp_console_command_valid(const char *command) {
+    /* One portable filename stem. Reject Windows devices even on build hosts
+     * where those names work, and never replace the runtime's own commands. */
+    char lower[ZSHARP_CONSOLE_COMMAND_MAX + 1];
+    if (!command || !*command) return 0;
+    size_t length = strlen(command);
+    if (length > ZSHARP_CONSOLE_COMMAND_MAX) return 0;
+    for (size_t i = 0; i < length; ++i) {
+        char c = command[i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (!(c >= 'a' && c <= 'z') &&
+            (!i || (!(c >= '0' && c <= '9') && c != '_' && c != '-'))) return 0;
+        lower[i] = c;
+    }
+    lower[length] = '\0';
+    if (!strcmp(lower, "zsharp") || !strcmp(lower, "zsharp-installer") ||
+        !strcmp(lower, "con") || !strcmp(lower, "prn") ||
+        !strcmp(lower, "aux") || !strcmp(lower, "nul")) return 0;
+    return !(length == 4 && lower[3] >= '1' && lower[3] <= '9' &&
+             (!strncmp(lower, "com", 3) || !strncmp(lower, "lpt", 3)));
+}
+
+static void parse_console(SettingsParser *parser, ZSharpSettings *settings) {
+    if (settings->console_command) {
+        settings_fail(parser, &parser->current, "duplicate Console setting");
+        return;
+    }
+    settings_consume_type(parser, ZTOKEN_LEFT_PAREN, "'(' after Console");
+    while (!parser->failed && parser->current.type != ZTOKEN_RIGHT_PAREN) {
+        if (settings_match_word(parser, "Command")) {
+            if (settings->console_command) {
+                settings_fail(parser, &parser->current, "duplicate Console Command setting");
+                return;
+            }
+            settings_consume_type(parser, ZTOKEN_COLON, "':' after Command");
+            ZSharpToken token = parser->current;
+            settings->console_command = settings_consume_text(parser, "a quoted command name");
+            if (!zsharp_console_command_valid(settings->console_command))
+                settings_fail(parser, &token,
+                              "Console Command needs a non-reserved name starting with an ASCII "
+                              "letter and using up to %d letters, digits, '-' or '_'",
+                              ZSHARP_CONSOLE_COMMAND_MAX);
+        } else if (settings_match_word(parser, "Startup")) {
+            if (settings->console_startup) {
+                settings_fail(parser, &parser->current, "duplicate Console Startup setting");
+                return;
+            }
+            settings_consume_type(parser, ZTOKEN_COLON, "':' after Startup");
+            settings->console_startup = settings_consume_text(parser, "a quoted startup script path");
+            if (settings->console_startup)
+                validate_project_path(parser, "Console Startup", settings->console_startup,
+                                      ZSHARP_SOURCE_EXTENSION);
+        } else {
+            settings_fail(parser, &parser->current, "Console expects Command and Startup");
+            return;
+        }
+        settings_consume_type(parser, ZTOKEN_COLON, "':' after the Console value");
+    }
+    settings_consume_type(parser, ZTOKEN_RIGHT_PAREN, "')' after Console settings");
+    settings_consume_type(parser, ZTOKEN_COLON, "':' after Console");
+    if (!settings->console_command || !settings->console_startup)
+        settings_fail(parser, &parser->current, "Console requires Command and Startup");
+}
+
 static int icon_extension(const char *path) {
     static const char *extensions[] = {".png"};
     size_t path_length = strlen(path);
@@ -519,6 +583,10 @@ void zsharp_settings_init(ZSharpSettings *settings) {
 
 int zsharp_settings_host_allowed(const ZSharpSettings *settings, char *error, size_t capacity) {
 #if defined(__ANDROID__)
+    if (settings->console_startup) {
+        snprintf(error, capacity, "Console commands require a desktop ZVM");
+        return 0;
+    }
     unsigned bit=ZSHARP_DEVICE_ANDROID;const char *name="Android";
 #ifdef ZSHARP_ANDROID_OPENXR
     if (settings->xr_allowed) return 1;
@@ -550,6 +618,8 @@ void zsharp_settings_free(ZSharpSettings *settings) {
     free(settings->dependencies);
     free(settings->window_startup);
     free(settings->window_uninstall);
+    free(settings->console_command);
+    free(settings->console_startup);
     free(settings->game_start_scene);
     for (index = 0; index < settings->native_target_count; index++) {
         free(settings->native_targets[index].platform);
@@ -778,6 +848,8 @@ int zsharp_settings_parse_source(const char *source, ZSharpSettings *settings,
             settings_consume_type(&parser, ZTOKEN_COLON, "':' after required value");
             settings_consume_type(&parser, ZTOKEN_RIGHT_PAREN, "')' after XR");
             settings_consume_type(&parser, ZTOKEN_COLON, "':' after XR");
+        } else if (settings_match_word(&parser, "Console")) {
+            parse_console(&parser, settings);
         } else if (settings_match_word(&parser, "Window")) {
             unsigned window_seen = 0;
             if ((seen & 128u) != 0) {
@@ -978,6 +1050,15 @@ int zsharp_settings_parse_source(const char *source, ZSharpSettings *settings,
                           "unknown project setting '%.*s'",
                           (int)parser.current.length, parser.current.start);
         }
+    }
+    if (!parser.failed && settings->console_startup) {
+        if (settings->zsharp_version[0] < 2)
+            settings_fail(&parser, &parser.current, "Console requires ZSharp: [2.0.0.0]: or newer");
+        else if (settings->has_window || settings->native_target_count)
+            settings_fail(&parser, &parser.current, "Console cannot be combined with Window or Native");
+        else if (settings->xr_allowed || (settings->allowed_devices & ZSHARP_DEVICE_ANDROID) ||
+                 !(settings->allowed_devices & 7u))
+            settings_fail(&parser, &parser.current, "Console supports Windows, Linux and MacOS only");
     }
     if (!parser.failed && settings->xr_required && !settings->xr_allowed)
         settings_fail(&parser, &parser.current, "XR required: true requires AllowedDevices XR: true");

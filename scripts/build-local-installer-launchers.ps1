@@ -15,15 +15,15 @@ foreach($id in ($targets.Keys | Sort-Object)) {
  $triple=$targets[$id]
  Write-Host "Building $id"
  if($id.StartsWith('windows')) {
-  & $zig cc -target $triple -std=gnu17 -O2 "-I$repo\native\src" "-I$repo\installer" -DZSHARP_INSTALLER_GUI=1 -c "$repo\installer\main.c" -o "$dest\main.obj"
+  & $zig cc -target $triple -std=gnu23 -O2 "-I$repo\native\src" "-I$repo\installer" -DZSHARP_INSTALLER_GUI=1 -c "$repo\installer\main.c" -o "$dest\main.obj"
   if($LASTEXITCODE){throw "Compile failed: $id"}
-  & $zig cc -target $triple -std=gnu17 -O2 "-I$repo\native\src" -c "$repo\native\src\hash.c" -o "$dest\hash.obj"
+  & $zig cc -target $triple -std=gnu23 -O2 "-I$repo\native\src" -c "$repo\native\src\hash.c" -o "$dest\hash.obj"
   if($LASTEXITCODE){throw "Hash compile failed: $id"}
   & $zig rc "$repo\installer\windows.rc" "$dest\windows.res"
   if($LASTEXITCODE){throw "Resources failed: $id"}
   & $zig build-exe -target $triple -O ReleaseSmall -lc --subsystem windows "-femit-bin=$dest\zsharp-installer.exe" "$dest\main.obj" "$dest\hash.obj" "$dest\windows.res" -lwinhttp -ladvapi32 -luser32 -lshell32 -lgdi32 -lcomctl32
  } else {
-  & $zig cc -target $triple -std=gnu17 -O2 -s "-I$repo\native\src" -o "$dest\zsharp-installer" "$repo\installer\main.c" "$repo\native\src\hash.c"
+  & $zig cc -target $triple -std=gnu23 -O2 -s "-I$repo\native\src" -o "$dest\zsharp-installer" "$repo\installer\main.c" "$repo\native\src\hash.c"
  }
  if($LASTEXITCODE){throw "Link failed: $id"}
 }

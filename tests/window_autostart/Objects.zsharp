@@ -1,0 +1,9 @@
+zsharp = type.script
+
+noticed room Model[] (
+ noticed Model[] (Print("constructor-only module initialized"):)
+)
+
+noticed room Objects[] (
+ noticed Model Instance = new Model[]:
+)

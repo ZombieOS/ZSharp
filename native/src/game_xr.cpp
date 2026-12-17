@@ -9,8 +9,6 @@
 #include "xr_d3d11.h"
 #include "xr_scene_d3d11.h"
 #include "xr_mirror_d3d11.h"
-#include <dxgi.h>
-#include <d3dcompiler.h>
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <wrl/client.h>
@@ -47,6 +45,8 @@ struct DesktopMirror {
     std::unique_ptr<XRMirrorBlit> blit;
 };
 struct ZSharpGameXR {
+    // The device and all of its resources must be released before these libraries.
+    std::unique_ptr<XRD3D11Libraries> d3d;
     XrInstance instance=XR_NULL_HANDLE;XrSystemId system=XR_NULL_SYSTEM_ID;
     XrSession session=XR_NULL_HANDLE;XrSpace space=XR_NULL_HANDLE,head=XR_NULL_HANDLE,hand[2]{},aim_space[2]{};
     XrActionSet actions=XR_NULL_HANDLE;
@@ -108,13 +108,14 @@ static void setup_graphics(ZSharpGameXR *x){
     PFN_xrGetD3D11GraphicsRequirementsKHR requirements=nullptr;
     check(xrGetInstanceProcAddr(x->instance,"xrGetD3D11GraphicsRequirementsKHR",(PFN_xrVoidFunction*)&requirements),"D3D11 extension");
     XrGraphicsRequirementsD3D11KHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_D3D11_KHR};check(requirements(x->instance,x->system,&req),"xrGetD3D11GraphicsRequirementsKHR");
-    ComPtr<IDXGIFactory1> factory;hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"CreateDXGIFactory1");
+    x->d3d=std::make_unique<XRD3D11Libraries>();
+    ComPtr<IDXGIFactory1> factory;hr(x->d3d->create_factory(IID_PPV_ARGS(&factory)),"CreateDXGIFactory1");
     ComPtr<IDXGIAdapter1> adapter;
     for(UINT i=0;;i++){ComPtr<IDXGIAdapter1> candidate;if(factory->EnumAdapters1(i,&candidate)==DXGI_ERROR_NOT_FOUND)break;
         DXGI_ADAPTER_DESC1 desc{};candidate->GetDesc1(&desc);if(!memcmp(&desc.AdapterLuid,&req.adapterLuid,sizeof(LUID))){adapter=candidate;break;}}
     if(!adapter)throw std::runtime_error("OpenXR graphics adapter was not found");
     D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_1,D3D_FEATURE_LEVEL_11_0};
-    hr(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,0,levels,2,D3D11_SDK_VERSION,&x->device,nullptr,&x->context),"D3D11CreateDevice");
+    hr(x->d3d->create_device(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,0,levels,2,D3D11_SDK_VERSION,&x->device,nullptr,&x->context),"D3D11CreateDevice");
     if(x->device->GetFeatureLevel()<req.minFeatureLevel)throw std::runtime_error("OpenXR requires a newer GPU feature level");
     XrGraphicsBindingD3D11KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D11_KHR};binding.device=x->device.Get();
     XrSessionCreateInfo session{XR_TYPE_SESSION_CREATE_INFO};session.next=&binding;session.systemId=x->system;
@@ -150,7 +151,7 @@ static void setup_graphics(ZSharpGameXR *x){
         ComPtr<ID3D11Texture2D> texture;hr(x->device->CreateTexture2D(&depth,nullptr,&texture),"depth texture");
         hr(x->device->CreateDepthStencilView(texture.Get(),nullptr,&e.depth),"depth view");
     }
-    x->graphics=std::make_unique<XRSceneGraphics>(x->device.Get(),x->context.Get());
+    x->graphics=std::make_unique<XRSceneGraphics>(x->device.Get(),x->context.Get(),x->d3d->compile_shader);
 }
 extern "C" void zsharp_game_xr_attach_mirror(ZSharpGameXR *x, SDL_Window *window) {
     try {
@@ -186,7 +187,7 @@ extern "C" void zsharp_game_xr_attach_mirror(ZSharpGameXR *x, SDL_Window *window
         image.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         hr(x->device->CreateTexture2D(&image, nullptr, &mirror.image), "mirror eye copy");
         hr(x->device->CreateShaderResourceView(mirror.image.Get(), nullptr, &mirror.view), "mirror eye view");
-        mirror.blit = std::make_unique<XRMirrorBlit>(x->device.Get());
+        mirror.blit = std::make_unique<XRMirrorBlit>(x->device.Get(), x->d3d->compile_shader);
     } catch (const std::exception &error) {
         fprintf(stderr, "PCVR mirror unavailable: %s\n", error.what());
         x->mirror = {};

@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <ctype.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,26 @@ typedef struct GtkApi {
     void (*window_resize)(void *, int, int);
     void (*window_move)(void *, int, int);
     void (*window_set_resizable)(void *, int);
+    void (*window_set_titlebar)(void *, void *);
+    void (*window_begin_move_drag)(void *, int, int, int, unsigned int);
+    void (*window_maximize)(void *);
+    void (*window_unmaximize)(void *);
+    void (*window_iconify)(void *);
+    void (*window_deiconify)(void *);
+    int (*window_has_toplevel_focus)(void *);
+    void *(*widget_get_window)(void *);
+    int (*widget_translate_coordinates)(void *, void *, int, int, int *, int *);
+    unsigned int (*gdk_window_get_state)(void *);
+    void *(*gesture_multi_press_new)(void *);
+    void *(*gesture_drag_new)(void *);
+    void (*gesture_group)(void *, void *);
+    int (*gesture_set_state)(void *, int);
+    void *(*gesture_get_last_event)(void *, void *);
+    void *(*gesture_single_get_current_sequence)(void *);
+    void (*event_controller_set_propagation_phase)(void *, int);
+    int (*event_get_root_coords)(const void *, double *, double *);
+    unsigned int (*event_get_time)(const void *);
+    int (*drag_check_threshold)(void *, int, int, int, int);
     void (*window_set_position)(void *, int);
     void (*window_present)(void *);
     int (*window_set_icon_from_file)(void *, const char *, void **);
@@ -93,6 +114,7 @@ typedef struct GtkApi {
     void (*widget_set_size_request)(void *, int, int);
     void (*widget_show_all)(void *);
     void (*widget_set_visible)(void *, int);
+    void (*widget_set_no_show_all)(void *, int);
     void (*widget_set_opacity)(void *, double);
     void (*widget_destroy)(void *);
     int (*widget_get_scale_factor)(void *);
@@ -101,6 +123,7 @@ typedef struct GtkApi {
     void (*widget_queue_draw)(void *);
     void (*widget_set_name)(void *, const char *);
     void *(*widget_get_style_context)(void *);
+    void (*render_background)(void *, void *, double, double, double, double);
     void (*widget_override_background_color)(void *, unsigned int,
                                               const GdkRGBA *);
     void (*widget_override_color)(void *, unsigned int, const GdkRGBA *);
@@ -117,6 +140,7 @@ typedef struct GtkApi {
     unsigned long (*signal_connect_data)(void *, const char *, void *, void *,
                                          void *, int);
     unsigned int (*timeout_add)(unsigned int, int (*)(void *), void *);
+    int (*source_remove)(unsigned int);
     unsigned int (*idle_add)(int (*)(void *), void *);
     GdkPixbuf *(*pixbuf_new_from_file_at_scale)(const char *, int, int, int,
                                                 void **);
@@ -154,6 +178,9 @@ typedef struct LinuxControl {
     int is_multiline;
     int placeholder_active;
     int filtering_input;
+    int x, y, width, height;
+    int laid_out;
+    int hidden;
     int image_width;
     int image_height;
     void *css_provider;
@@ -171,6 +198,12 @@ typedef struct LinuxWindowState {
     GtkWidget *window;
     GtkWidget *scrolled;
     GtkWidget *fixed;
+    pthread_t ui_thread;
+    void *press;
+    void *drag;
+    int drag_pending, root_x, root_y;
+    unsigned int drag_time, autoclose_id, layout_id;
+    int client_width, client_height;
     LinuxControl *controls;
     size_t control_count;
     double scale;
@@ -252,6 +285,28 @@ static int gtk_api_load(GtkApi *api, char *error, size_t error_size) {
     GTK_REQUIRED(api, window_move, api->gtk, "gtk_window_move");
     GTK_REQUIRED(api, window_set_resizable, api->gtk,
                  "gtk_window_set_resizable");
+    GTK_REQUIRED(api, window_set_titlebar, api->gtk, "gtk_window_set_titlebar");
+    GTK_REQUIRED(api, window_begin_move_drag, api->gtk, "gtk_window_begin_move_drag");
+    GTK_REQUIRED(api, window_maximize, api->gtk, "gtk_window_maximize");
+    GTK_REQUIRED(api, window_unmaximize, api->gtk, "gtk_window_unmaximize");
+    GTK_REQUIRED(api, window_iconify, api->gtk, "gtk_window_iconify");
+    GTK_REQUIRED(api, window_deiconify, api->gtk, "gtk_window_deiconify");
+    GTK_REQUIRED(api, window_has_toplevel_focus, api->gtk, "gtk_window_has_toplevel_focus");
+    GTK_REQUIRED(api, widget_get_window, api->gtk, "gtk_widget_get_window");
+    GTK_REQUIRED(api, widget_translate_coordinates, api->gtk, "gtk_widget_translate_coordinates");
+    GTK_REQUIRED(api, gdk_window_get_state, api->gtk, "gdk_window_get_state");
+    GTK_REQUIRED(api, gesture_multi_press_new, api->gtk, "gtk_gesture_multi_press_new");
+    GTK_REQUIRED(api, gesture_drag_new, api->gtk, "gtk_gesture_drag_new");
+    GTK_REQUIRED(api, gesture_group, api->gtk, "gtk_gesture_group");
+    GTK_REQUIRED(api, gesture_set_state, api->gtk, "gtk_gesture_set_state");
+    GTK_REQUIRED(api, gesture_get_last_event, api->gtk, "gtk_gesture_get_last_event");
+    GTK_REQUIRED(api, gesture_single_get_current_sequence, api->gtk,
+                 "gtk_gesture_single_get_current_sequence");
+    GTK_REQUIRED(api, event_controller_set_propagation_phase, api->gtk,
+                 "gtk_event_controller_set_propagation_phase");
+    GTK_REQUIRED(api, event_get_root_coords, api->gtk, "gdk_event_get_root_coords");
+    GTK_REQUIRED(api, event_get_time, api->gtk, "gdk_event_get_time");
+    GTK_REQUIRED(api, drag_check_threshold, api->gtk, "gtk_drag_check_threshold");
     GTK_REQUIRED(api, window_set_position, api->gtk,
                  "gtk_window_set_position");
     GTK_REQUIRED(api, fixed_new, api->gtk, "gtk_fixed_new");
@@ -323,6 +378,8 @@ static int gtk_api_load(GtkApi *api, char *error, size_t error_size) {
                  "gtk_widget_set_size_request");
     GTK_REQUIRED(api, widget_show_all, api->gtk, "gtk_widget_show_all");
     GTK_REQUIRED(api, widget_set_visible, api->gtk, "gtk_widget_set_visible");
+    GTK_REQUIRED(api, widget_set_no_show_all, api->gtk,
+                 "gtk_widget_set_no_show_all");
     GTK_REQUIRED(api, widget_set_opacity, api->gtk, "gtk_widget_set_opacity");
     GTK_REQUIRED(api, widget_destroy, api->gtk, "gtk_widget_destroy");
     GTK_REQUIRED(api, widget_get_scale_factor, api->gtk,
@@ -335,6 +392,7 @@ static int gtk_api_load(GtkApi *api, char *error, size_t error_size) {
     GTK_REQUIRED(api, widget_set_name, api->gtk, "gtk_widget_set_name");
     GTK_REQUIRED(api, widget_get_style_context, api->gtk,
                  "gtk_widget_get_style_context");
+    GTK_REQUIRED(api, render_background, api->gtk, "gtk_render_background");
     GTK_REQUIRED(api, main_loop, api->gtk, "gtk_main");
     GTK_REQUIRED(api, main_quit, api->gtk, "gtk_main_quit");
     GTK_REQUIRED(api, events_pending, api->gtk, "gtk_events_pending");
@@ -350,6 +408,7 @@ static int gtk_api_load(GtkApi *api, char *error, size_t error_size) {
     GTK_REQUIRED(api, signal_connect_data, api->gobject,
                  "g_signal_connect_data");
     GTK_REQUIRED(api, timeout_add, api->glib, "g_timeout_add");
+    GTK_REQUIRED(api, source_remove, api->glib, "g_source_remove");
     GTK_REQUIRED(api, idle_add, api->glib, "g_idle_add");
     GTK_REQUIRED(api, g_free, api->glib, "g_free");
     *(void **)(&api->window_set_icon_from_file) =
@@ -366,8 +425,7 @@ static int gtk_api_load(GtkApi *api, char *error, size_t error_size) {
         load_symbol(api->gtk, "gtk_widget_override_background_color");
     *(void **)(&api->widget_override_color) =
         load_symbol(api->gtk, "gtk_widget_override_color");
-    *(void **)(&api->object_unref) =
-        load_symbol(api->gobject, "g_object_unref");
+    GTK_REQUIRED(api, object_unref, api->gobject, "g_object_unref");
     if (api->pixbuf != NULL) {
         *(void **)(&api->pixbuf_new_from_file_at_scale) =
             load_symbol(api->pixbuf, "gdk_pixbuf_new_from_file_at_scale");
@@ -590,6 +648,15 @@ static char *paint_css(const char *selector_text, const char *paint_text,
     return css;
 }
 
+/* GtkFixed arranges its children but does not paint its CSS background. */
+static int draw_fixed_background(GtkWidget *widget, void *cr, void *data) {
+    GtkApi *api = data;
+    api->render_background(api->widget_get_style_context(widget), cr, 0, 0,
+                           api->widget_get_allocated_width(widget),
+                           api->widget_get_allocated_height(widget));
+    return 0;
+}
+
 static int apply_css(LinuxWindowState *state, GtkWidget *widget,
                      void **provider_slot, const char *selector_text,
                      const char *paint_text, char *error, size_t error_size) {
@@ -704,6 +771,9 @@ static int apply_element_zss(LinuxWindowState *state, LinuxControl *control,
     remaining = capacity;
     if (!append_css(&write, &remaining, "%s{", selector)) goto too_large;
     if (background != NULL && !zsharp_paint_is_gradient_text(background->text_value)) {
+        if (element->type == ZUI_BUTTON &&
+            !append_css(&write, &remaining, "background-image:none;text-shadow:none;box-shadow:none;"))
+            goto too_large;
         if (!append_css(&write, &remaining, "background-color:%s;",
                         background->text_value)) goto too_large;
         has_style = 1;
@@ -906,13 +976,145 @@ static void run_target(LinuxWindowState *state, LinuxControl *control,
 static void window_destroyed(GtkWidget *widget, void *data) {
     LinuxWindowState *state = (LinuxWindowState *)data;
     (void)widget;
+    if (state->autoclose_id) {
+        state->api.source_remove(state->autoclose_id);
+        state->autoclose_id = 0;
+    }
+    if (state->layout_id) {
+        state->api.source_remove(state->layout_id);
+        state->layout_id = 0;
+    }
+    if (state->press) state->api.object_unref(state->press);
+    if (state->drag) state->api.object_unref(state->drag);
+    state->press = state->drag = NULL;
+    state->window = NULL;
     if (__atomic_exchange_n(&state->closing, 1, __ATOMIC_ACQ_REL)) return;
     state->api.idle_add(finish_close, state);
 }
 
+/* GTK and GDK window handles must only be accessed by their owning thread.
+ * Read the WM's actual state, including changes made outside the app. */
+static int linux_command_ui(LinuxWindowState *state, const char *op, int *status) {
+    enum { ICONIFIED = 1 << 1, MAXIMIZED = 1 << 2 };
+    GtkApi *api = &state->api;
+    void *window = state->window;
+    if (!window || __atomic_load_n(&state->closing, __ATOMIC_ACQUIRE)) return 0;
+    void *surface = api->widget_get_window(window);
+    unsigned int flags = surface ? api->gdk_window_get_state(surface) : 0;
+    *status = 0;
+    if (!strcmp(op, "isFocused"))
+        *status = api->window_has_toplevel_focus(window) != 0;
+    else if (!strcmp(op, "isMaximized"))
+        *status = (flags & (MAXIMIZED | ICONIFIED)) == MAXIMIZED;
+    else if (!strcmp(op, "isMinimized"))
+        *status = (flags & ICONIFIED) != 0;
+    else if (!strcmp(op, "close"))
+        api->widget_destroy(window);
+    else if (!strcmp(op, "minimize"))
+        api->window_iconify(window);
+    else if (!strcmp(op, "restore")) {
+        if (flags & ICONIFIED) api->window_deiconify(window);
+        else api->window_unmaximize(window);
+    } else if (!strcmp(op, "maximize") || !strcmp(op, "toggleMaximize")) {
+        if (!status_property(design_element(&state->program->window), "scalable", 1)) return 1;
+        if (flags & ICONIFIED) api->window_deiconify(window);
+        if (!strcmp(op, "toggleMaximize") && (flags & (MAXIMIZED | ICONIFIED)) == MAXIMIZED)
+            api->window_unmaximize(window);
+        else api->window_maximize(window);
+    } else return 0;
+    return 1;
+}
+
+typedef struct LinuxCommandRequest {
+    LinuxWindowState *state;
+    const char *operation;
+    int status, result, done;
+} LinuxCommandRequest;
+
+static int linux_apply_command(void *data) {
+    LinuxCommandRequest *request = data;
+    LinuxWindowState *state = request->state;
+    request->result = linux_command_ui(state, request->operation, &request->status);
+    __atomic_store_n(&request->done, 1, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
+    return 0;
+}
+
+static int linux_window_command(void *data, const char *op, int *status,
+                                char *error, size_t error_size) {
+    LinuxWindowState *state = data;
+    if (pthread_equal(state->ui_thread, pthread_self())) {
+        if (linux_command_ui(state, op, status)) return 1;
+    } else {
+        LinuxCommandRequest request = {state, op, 0, 0, 0};
+        __atomic_add_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
+        if (!__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE) &&
+            state->api.idle_add(linux_apply_command, &request)) {
+            const struct timespec pause = {0, 1000000L};
+            while (!__atomic_load_n(&request.done, __ATOMIC_ACQUIRE)) nanosleep(&pause, NULL);
+            *status = request.status;
+            if (request.result) return 1;
+        } else __atomic_sub_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
+    }
+    snprintf(error, error_size, "Window.%s failed or the window is closing", op);
+    return 0;
+}
+
+/* GtkFixed and labels have no input surface. Capture on the scroller and
+ * translate the press into the document even when it is scrolled. */
+static void linux_frame_press(void *gesture, int count, double vx, double vy, void *data) {
+    LinuxWindowState *state = data;
+    GtkApi *api = &state->api;
+    int x, y;
+    state->drag_pending = 0;
+    if (!api->widget_translate_coordinates(state->scrolled, state->fixed,
+                                            (int)vx, (int)vy, &x, &y)) return;
+    for (size_t i = state->control_count; i > 0; i--) {
+        LinuxControl *control = &state->controls[i - 1];
+        if (control->hidden || x < control->x || y < control->y ||
+            x >= control->x + control->width || y >= control->y + control->height) continue;
+        if (!zsharp_window_draggable(&state->program->window, control->element)) return;
+        void *sequence = api->gesture_single_get_current_sequence(gesture);
+        void *event = api->gesture_get_last_event(gesture, sequence);
+        double root_x, root_y;
+        if (!event || !api->event_get_root_coords(event, &root_x, &root_y)) return;
+        api->gesture_set_state(gesture, 1 /* GTK_EVENT_SEQUENCE_CLAIMED */);
+        if (count == 2) {
+            int ignored;
+            linux_command_ui(state, "toggleMaximize", &ignored);
+        } else {
+            state->root_x = (int)root_x;
+            state->root_y = (int)root_y;
+            state->drag_time = api->event_get_time(event);
+            state->drag_pending = 1;
+        }
+        return;
+    }
+}
+
+static void linux_frame_drag(void *gesture, double dx, double dy, void *data) {
+    LinuxWindowState *state = data;
+    (void)gesture;
+    /* A click must not transfer the pointer grab to the WM until the
+     * system drag threshold is reached. This keeps double clicks intact. */
+    if (!state->drag_pending ||
+        !state->api.drag_check_threshold(state->fixed, 0, 0, (int)dx, (int)dy)) return;
+    state->drag_pending = 0;
+    state->api.window_begin_move_drag(state->window, 1, state->root_x,
+                                      state->root_y, state->drag_time);
+}
+
 static void button_clicked(GtkWidget *widget, void *data) {
     LinuxControl *control = (LinuxControl *)data;
+    ZSharpUIProperty *role = property(control->element, "windowControl");
+    ZSharpUIProperty *left = property(control->element, "left");
     (void)widget;
+    if (role && role->text_value && (!left || !left->text_value || !*left->text_value)) {
+        int ignored;
+        linux_command_ui(control->state, !strcmp(role->text_value, "maximize")
+            ? "toggleMaximize" : role->text_value, &ignored);
+        return;
+    }
     run_target(control->state, control, "left");
 }
 
@@ -1129,6 +1331,22 @@ static void file_selected(GtkWidget *widget, void *data) {
     }
 }
 
+static void set_control_image(LinuxWindowState *state, LinuxControl *control,
+                              GdkPixbuf *image) {
+    state->api.image_set_from_pixbuf(
+        control->input_widget != NULL ? control->input_widget : control->widget,
+        image);
+}
+
+static GdkPixbuf *read_control_image(LinuxWindowState *state, const char *file,
+                                    int width, int height) {
+    char *path = file == NULL ? NULL : path_join(state->project_root, file);
+    GdkPixbuf *image = path == NULL || state->api.pixbuf_new_from_file_at_scale == NULL
+        ? NULL : state->api.pixbuf_new_from_file_at_scale(path, width, height, 1, NULL);
+    free(path);
+    return image;
+}
+
 static void layout_controls(LinuxWindowState *state, int width, int height) {
     size_t index;
     ZSharpWindow *window = &state->program->window;
@@ -1198,35 +1416,41 @@ static void layout_controls(LinuxWindowState *state, int width, int height) {
         LinuxControl *control = &state->controls[index];
         ZSharpUIElement *element = control->element;
         ZSharpLayoutRect *r = &rects[element - window->elements];
-        ZSharpUIProperty *opacity = property(element, "opacity");
         int w = (int)r->width, h = (int)r->height, x = (int)r->x, y = (int)r->y;
-        state->api.widget_set_visible(control->widget, !r->hidden);
-        (void)opacity;
-        state->api.widget_set_size_request(
-            control->widget, w,
-            element->type == ZUI_TEXT && property(element, "height") == NULL
-                ? -1 : h);
-        state->api.fixed_move(state->fixed, control->widget, x, y);
-        if (element->type == ZUI_IMAGE &&
-            (control->image_width != w || control->image_height != h) &&
-            state->api.pixbuf_new_from_file_at_scale != NULL) {
+        if (!control->laid_out || control->width != w || control->height != h)
+            state->api.widget_set_size_request(
+                control->widget, w,
+                element->type == ZUI_TEXT && property(element, "height") == NULL
+                    ? -1 : h);
+        if (!control->laid_out || control->x != x || control->y != y)
+            state->api.fixed_move(state->fixed, control->widget, x, y);
+        if (element->type == ZUI_IMAGE && r->hidden) {
+            if (control->image_width != 0) {
+                set_control_image(state, control, NULL);
+                control->image_width = 0;
+                control->image_height = 0;
+            }
+        } else if (element->type == ZUI_IMAGE &&
+                   (control->image_width != w || control->image_height != h)) {
             ZSharpUIProperty *file = property(element, "file");
-            char *path = file == NULL ? NULL :
-                path_join(state->project_root, file->text_value);
-            GdkPixbuf *pixbuf = path == NULL ? NULL :
-                state->api.pixbuf_new_from_file_at_scale(path, w, h, 1, NULL);
+            GdkPixbuf *pixbuf = read_control_image(
+                state, file == NULL ? NULL : file->text_value, w, h);
             if (pixbuf != NULL) {
-                state->api.image_set_from_pixbuf(
-                    control->input_widget != NULL ? control->input_widget
-                                                   : control->widget,
-                    pixbuf);
+                set_control_image(state, control, pixbuf);
                 if (state->api.object_unref != NULL)
                     state->api.object_unref(pixbuf);
                 control->image_width = w;
                 control->image_height = h;
             }
-            free(path);
         }
+        if (!control->laid_out || control->hidden != r->hidden)
+            state->api.widget_set_visible(control->widget, !r->hidden);
+        control->laid_out = 1;
+        control->hidden = r->hidden;
+        control->x = x;
+        control->y = y;
+        control->width = w;
+        control->height = h;
         if (element->type == ZUI_TEXT && property(element, "height") == NULL) {
             int allocated = state->api.widget_get_allocated_height(
                 control->widget);
@@ -1249,16 +1473,29 @@ static int label_justification(const ZSharpUIElement *element) {
     return 0;
 }
 
+static int update_layout(void *data) {
+    LinuxWindowState *state = data;
+    state->layout_id = 0;
+    layout_controls(state, state->client_width, state->client_height);
+    return 0;
+}
+
 static void window_allocated(GtkWidget *widget, GtkAllocation *allocation,
                              void *data) {
     LinuxWindowState *state = (LinuxWindowState *)data;
     (void)widget;
-    if (allocation != NULL)
-        layout_controls(state, allocation->width, allocation->height);
+    if (!allocation || (state->client_width == allocation->width &&
+                        state->client_height == allocation->height)) return;
+    /* GTK ignores new resize requests made from size-allocate, leaving
+     * controls one resize behind their hit rectangles after a restore. */
+    state->client_width = allocation->width;
+    state->client_height = allocation->height;
+    if (!state->layout_id) state->layout_id = state->api.idle_add(update_layout, state);
 }
 
 static int autoclose_window(void *data) {
     LinuxWindowState *state = (LinuxWindowState *)data;
+    state->autoclose_id = 0;
     state->api.widget_destroy(state->window);
     return 0;
 }
@@ -1382,8 +1619,8 @@ static int update_label(LinuxWindowState *state, LinuxControl *control,
     state->api.label_set_justify(control->widget,
                                  label_justification(element));
     layout_controls(state,
-        state->api.widget_get_allocated_width(state->window),
-        state->api.widget_get_allocated_height(state->window));
+        state->api.widget_get_allocated_width(state->scrolled),
+        state->api.widget_get_allocated_height(state->scrolled));
     return 1;
 }
 
@@ -1432,9 +1669,9 @@ static int set_window_property_ui(void *data, const char *path,
         } else if (strcmp(changed->name, "width") == 0 ||
                    strcmp(changed->name, "height") == 0) {
             int current_width =
-                state->api.widget_get_allocated_width(state->window);
+                state->api.widget_get_allocated_width(state->scrolled);
             int current_height =
-                state->api.widget_get_allocated_height(state->window);
+                state->api.widget_get_allocated_height(state->scrolled);
             ZSharpUIElement *design = design_element(&state->program->window);
             state->api.window_resize(state->window,
                 pixels(property(design, "width"), state->scale, current_width),
@@ -1550,25 +1787,20 @@ static int set_window_property_ui(void *data, const char *path,
             }
         } else if (element->type == ZUI_IMAGE &&
                    strcmp(changed->name, "file") == 0) {
-            int width = state->api.widget_get_allocated_width(control->widget);
-            int height = state->api.widget_get_allocated_height(control->widget);
-            char *image_path = path_join(state->project_root,
-                                         changed->text_value);
-            GdkPixbuf *pixbuf = image_path == NULL ? NULL :
-                state->api.pixbuf_new_from_file_at_scale(
-                    image_path, width, height, 1, NULL);
-            free(image_path);
+            int width = control->width;
+            int height = control->height;
+            GdkPixbuf *pixbuf = read_control_image(state, changed->text_value,
+                                                   width, height);
             if (pixbuf == NULL) {
                 snprintf(error, error_size, "could not load image '%s'",
                          changed->text_value);
                 return 0;
             }
-            state->api.image_set_from_pixbuf(
-                control->input_widget != NULL ? control->input_widget
-                                               : control->widget,
-                pixbuf);
-            control->image_width = width;
-            control->image_height = height;
+            if (!control->hidden) {
+                set_control_image(state, control, pixbuf);
+                control->image_width = width;
+                control->image_height = height;
+            }
             if (state->api.object_unref != NULL)
                 state->api.object_unref(pixbuf);
         }
@@ -1578,11 +1810,9 @@ static int set_window_property_ui(void *data, const char *path,
             (element->type == ZUI_TEXT &&
              strcmp(changed->name, "content") == 0))
             layout_controls(state,
-                state->api.widget_get_allocated_width(state->window),
-                state->api.widget_get_allocated_height(state->window));
+                state->api.widget_get_allocated_width(state->scrolled),
+                state->api.widget_get_allocated_height(state->scrolled));
     }
-    state->api.widget_queue_draw(state->window);
-    while (state->api.events_pending()) state->api.main_iteration_do(0);
     return 1;
 }
 
@@ -1596,6 +1826,23 @@ static void linux_window_request_close(void *data) {
     if (state == NULL) return;
     if (__atomic_exchange_n(&state->closing, 1, __ATOMIC_ACQ_REL)) return;
     state->api.idle_add(finish_close, state);
+}
+
+static int linux_reap_tasks(void *data) {
+    LinuxWindowState *state = data;
+    if (!linux_window_cancelled(state))
+        state->callback(state->callback_data, ZSHARP_WINDOW_TASKS_REAP,
+                        &state->runtime, state->callback_error,
+                        sizeof(state->callback_error));
+    __atomic_sub_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
+    return 0;
+}
+
+static void linux_task_finished(void *data) {
+    LinuxWindowState *state = data;
+    __atomic_add_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
+    if (linux_window_cancelled(state) || state->api.idle_add(linux_reap_tasks, state) == 0)
+        __atomic_sub_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
 }
 
 static void linux_tray_dispose(LinuxWindowState *state) {
@@ -2107,6 +2354,10 @@ static int create_controls(LinuxWindowState *state, int width, int height,
         h = pixels(property(element, "height"), state->scale, fallback_height);
         if (element->type == ZUI_TEXT) {
             widget = make_label(state, element);
+        } else if (element->type == ZUI_CONTAINER) {
+            /* Child elements already have absolute placements in the shared
+             * fixed layout. A passive layer keeps them clickable. */
+            widget = state->api.fixed_new();
         } else if (element->type == ZUI_BUTTON) {
             ZSharpUIProperty *text = property(element, "text");
             GdkRGBA color;
@@ -2121,14 +2372,7 @@ static int create_controls(LinuxWindowState *state, int width, int height,
                 parse_rgba(property(element, "textColor")->text_value, &color))
                 state->api.widget_override_color(widget, 0, &color);
         } else if (element->type == ZUI_IMAGE) {
-            ZSharpUIProperty *file = property(element, "file");
-            char *path = file == NULL ? NULL : path_join(state->project_root,
-                                                         file->text_value);
-            GdkPixbuf *pixbuf = NULL;
-            if (path != NULL && state->api.pixbuf_new_from_file_at_scale != NULL)
-                pixbuf = state->api.pixbuf_new_from_file_at_scale(path, w, h, 1,
-                                                                  NULL);
-            control->input_widget = state->api.image_new_from_pixbuf(pixbuf);
+            control->input_widget = state->api.image_new_from_pixbuf(NULL);
             if (property(element, "left") != NULL ||
                 property(element, "right") != NULL) {
                 widget = state->api.event_box_new();
@@ -2138,13 +2382,6 @@ static int create_controls(LinuxWindowState *state, int width, int height,
                 widget = control->input_widget;
                 control->input_widget = NULL;
             }
-            if (pixbuf != NULL) {
-                control->image_width = w;
-                control->image_height = h;
-            }
-            if (pixbuf != NULL && state->api.object_unref != NULL)
-                state->api.object_unref(pixbuf);
-            free(path);
         } else if (element->type == ZUI_DROPDOWN) {
             ZSharpUIProperty *options = property(element, "options");
             ZSharpUIProperty *selected = property(element, "selected");
@@ -2235,9 +2472,18 @@ static int create_controls(LinuxWindowState *state, int width, int height,
             return 0;
         }
         control->widget = widget;
+        state->api.widget_show_all(widget);
+        state->api.widget_set_no_show_all(widget, 1);
         state->api.widget_set_size_request(widget, w, h);
         state->api.fixed_put(state->fixed, widget, 0, 0);
         if (!apply_element_zss(state, control, error, error_size)) return 0;
+        if (element->type == ZUI_CONTAINER) {
+            ZSharpUIProperty *fill = property(element, "background");
+            state->api.signal_connect_data(widget, "draw",
+                (void *)draw_fixed_background, &state->api, NULL, 0);
+            if (fill && !apply_css(state, widget, &control->css_provider, "*",
+                                   fill->text_value, error, error_size)) return 0;
+        }
         if (element->type == ZUI_BUTTON) {
             state->api.signal_connect_data(widget, "clicked",
                 (void *)button_clicked, control, NULL, 0);
@@ -2318,13 +2564,16 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     state.project_root = project_root;
     state.callback = callback;
     state.callback_data = user_data;
+    state.ui_thread = pthread_self();
     state.runtime.state = &state;
     state.runtime.set_property = runtime_set_window_property;
     state.runtime.get_property = runtime_get_window_property;
     state.runtime.wait = wait_with_window_events;
     state.runtime.is_cancelled = linux_window_cancelled;
+    state.runtime.task_finished = linux_task_finished;
     state.runtime.request_close = linux_window_request_close;
     state.runtime.request_quit = linux_window_request_quit;
+    state.runtime.window_command = linux_window_command;
     state.screen_width = width * 4;
     state.screen_height = height * 4;
     state.window = state.api.window_new(0);
@@ -2357,6 +2606,16 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     value = property(design, "title");
     state.api.window_set_title(state.window,
         value == NULL ? program->window.name : value->text_value);
+    value = property(design, "titleBar");
+    int custom = value && value->text_value && !strcmp(value->text_value, "custom");
+    if (custom) {
+        /* A hidden GTK client-side title widget retains the compositor's
+         * shadow and GTK's native resize grips around the full content. */
+        GtkWidget *empty = state.api.fixed_new();
+        state.api.widget_set_no_show_all(empty, 1);
+        state.api.window_set_titlebar(state.window, empty);
+        state.api.widget_set_visible(empty, 0);
+    }
     state.api.window_set_default_size(state.window, width, height);
     value = property(design, "scalable");
     state.api.window_set_resizable(state.window,
@@ -2377,8 +2636,10 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
                  "could not create the responsive window layout");
         return 0;
     }
-    state.api.scrolled_window_set_policy(state.scrolled, 2, 1);
+    state.api.scrolled_window_set_policy(state.scrolled, custom ? 1 : 2, 1);
     state.api.widget_set_name(state.fixed, "zsharp-window-background");
+    state.api.signal_connect_data(state.fixed, "draw",
+        (void *)draw_fixed_background, &state.api, NULL, 0);
     state.api.container_add(state.scrolled, state.fixed);
     state.api.container_add(state.window, state.scrolled);
     value = property(design, "background");
@@ -2394,7 +2655,7 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     }
     state.api.signal_connect_data(state.window, "destroy",
                                   (void *)window_destroyed, &state, NULL, 0);
-    state.api.signal_connect_data(state.window, "size-allocate",
+    state.api.signal_connect_data(custom ? state.scrolled : state.window, "size-allocate",
                                   (void *)window_allocated, &state, NULL, 0);
     if (!create_controls(&state, width, height, error, error_size)) {
         state.api.widget_destroy(state.window);
@@ -2403,6 +2664,19 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
         free(state.icon_path);
         gtk_api_close(&state.api);
         return 0;
+    }
+    for (size_t i = 0; i < state.control_count; i++) {
+        if (!zsharp_window_draggable(&program->window, state.controls[i].element)) continue;
+        state.press = state.api.gesture_multi_press_new(state.scrolled);
+        state.drag = state.api.gesture_drag_new(state.scrolled);
+        state.api.event_controller_set_propagation_phase(state.press, 1 /* GTK_PHASE_CAPTURE */);
+        state.api.event_controller_set_propagation_phase(state.drag, 1);
+        state.api.gesture_group(state.press, state.drag);
+        state.api.signal_connect_data(state.press, "pressed",
+                                      (void *)linux_frame_press, &state, NULL, 0);
+        state.api.signal_connect_data(state.drag, "drag-update",
+                                      (void *)linux_frame_drag, &state, NULL, 0);
+        break;
     }
     state.api.widget_show_all(state.window);
     if (getenv("ZSHARP_DISABLE_PROJECT_STARTS") == NULL &&
@@ -2414,7 +2688,7 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
         linux_tray_dispose(&state);
         callback(user_data, ZSHARP_WINDOW_TASKS_STOP, &state.runtime,
                  state.callback_error, sizeof(state.callback_error));
-        state.api.widget_destroy(state.window);
+        if (state.window) state.api.widget_destroy(state.window);
         while (state.api.events_pending()) state.api.main_iteration_do(0);
         free(state.controls);
         free(state.icon_path);
@@ -2425,11 +2699,12 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     if (autoclose != NULL) {
         unsigned long milliseconds = strtoul(autoclose, NULL, 10);
         if (milliseconds > 0 && milliseconds <= 0xfffffffful)
-            state.api.timeout_add((unsigned int)milliseconds,
-                                  autoclose_window, &state);
+            state.autoclose_id = state.api.timeout_add((unsigned int)milliseconds,
+                                                      autoclose_window, &state);
     }
     state.api.main_loop();
     __atomic_store_n(&state.closing, 1, __ATOMIC_RELEASE);
+    if (state.window) state.api.widget_destroy(state.window);
     linux_tray_dispose(&state);
     if (!callback(user_data, ZSHARP_WINDOW_TASKS_STOP, &state.runtime,
                   error, error_size)) result = 0;

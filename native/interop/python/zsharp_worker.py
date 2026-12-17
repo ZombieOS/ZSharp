@@ -130,6 +130,17 @@ def _reject_constant(value):
     raise ValueError(f"Non-finite JSON number {value} is not supported")
 
 
+def _add_project_packages(root):
+    packages = root / ".zpip" / "site-packages"
+    if not packages.is_dir() or str(packages) in sys.path:
+        return
+    # Keep the standard library ahead of project wheels, and project wheels
+    # ahead of global installs. Avoid site.addsitedir(), which executes .pth files.
+    index = next((i for i, entry in enumerate(sys.path)
+                  if pathlib.Path(entry).name in ("site-packages", "dist-packages")), len(sys.path))
+    sys.path.insert(index, str(packages))
+
+
 class Worker:
     def __init__(self, source, output):
         self.input = source
@@ -142,6 +153,8 @@ class Worker:
         self.owner = threading.get_ident()
         self.active = False
         self.project_directory = pathlib.Path.cwd().resolve()
+        if (self.project_directory / "project.zsettings").is_file():
+            _add_project_packages(self.project_directory)
 
     def read(self):
         try:
@@ -248,6 +261,13 @@ class Worker:
             raise ValueError("Python modules must use the .py extension")
         if path in self.modules:
             return self.modules[path]
+        # Dependencies may have their own project.zsettings and bundled wheels.
+        for parent in path.parents:
+            if parent == self.project_directory:
+                break
+            if (parent / "project.zsettings").is_file():
+                _add_project_packages(parent)
+                break
         # Source-local imports and imports rooted at the project both work.
         for directory in (self.project_directory, path.parent):
             if str(directory) not in sys.path:

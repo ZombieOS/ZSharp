@@ -9,6 +9,7 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,8 +37,9 @@ typedef struct MacApi {
     int (*add_method)(MacClass, MacSelector, MacImp, const char *);
     void (*register_class_pair)(MacClass);
     void (*rect_fill)(MacRect);
-    void *(*dispatch_get_main_queue)(void);
+    void *main_queue;
     void (*dispatch_async_f)(void *, void *, void (*)(void *));
+    void (*dispatch_sync_f)(void *, void *, void (*)(void *));
 } MacApi;
 
 struct MacWindowState;
@@ -48,6 +50,11 @@ typedef struct MacControl {
     MacId left_gesture;
     MacId right_gesture;
     ZSharpUIElement *element;
+    MacRect frame;
+    double opacity;
+    int laid_out;
+    int hidden;
+    int image_loaded;
     int is_image_input;
     int is_multiline;
     struct MacWindowState *state;
@@ -74,6 +81,7 @@ typedef struct MacWindowState {
     double screen_height;
     double layout_width;
     double layout_height;
+    MacSize document_size;
     char callback_error[512];
     ZSharpWindowRuntime runtime;
     volatile int closing;
@@ -135,6 +143,11 @@ static MacId send_id_text(MacApi *api, MacId object, const char *name,
 
 static void send_void(MacApi *api, MacId object, const char *name) {
     ((void (*)(MacId, MacSelector))api->message)(object, selector(api, name));
+}
+
+static int send_bool(MacApi *api, MacId object, const char *name) {
+    return ((signed char (*)(MacId, MacSelector))api->message)(
+        object, selector(api, name)) != 0;
 }
 
 static void send_void_id(MacApi *api, MacId object, const char *name,
@@ -252,15 +265,17 @@ static int mac_api_load(MacApi *api, char *error, size_t error_size) {
     *(void **)(&api->register_class_pair) =
         dlsym(api->objc, "objc_registerClassPair");
     *(void **)(&api->rect_fill) = dlsym(api->appkit, "NSRectFill");
-    *(void **)(&api->dispatch_get_main_queue) =
-        dlsym(api->dispatch, "dispatch_get_main_queue");
+    /* dispatch_get_main_queue() is an inline accessor for this object. */
+    api->main_queue = dlsym(api->dispatch, "_dispatch_main_q");
     *(void **)(&api->dispatch_async_f) =
         dlsym(api->dispatch, "dispatch_async_f");
+    *(void **)(&api->dispatch_sync_f) =
+        dlsym(api->dispatch, "dispatch_sync_f");
     if (api->get_class == NULL || api->selector == NULL ||
         api->message == NULL || api->allocate_class_pair == NULL ||
         api->add_method == NULL || api->register_class_pair == NULL ||
-        api->rect_fill == NULL || api->dispatch_get_main_queue == NULL ||
-        api->dispatch_async_f == NULL
+        api->rect_fill == NULL || api->main_queue == NULL ||
+        api->dispatch_async_f == NULL || api->dispatch_sync_f == NULL
 #if defined(__x86_64__)
         || api->message_stret == NULL
 #endif
@@ -445,6 +460,63 @@ static void choose_image(MacWindowState *state, MacControl *control) {
     }
 }
 
+static int mac_command_ui(MacWindowState *state, const char *op, int *status) {
+    MacApi *api = &state->api;
+    MacId window = state->window;
+    if (!window || __atomic_load_n(&state->closing, __ATOMIC_ACQUIRE)) return 0;
+    int minimized = send_bool(api, window, "isMiniaturized");
+    *status = 0;
+    if (!strcmp(op, "isFocused"))
+        *status = send_bool(api, window, "isKeyWindow");
+    else if (!strcmp(op, "isMaximized"))
+        *status = !minimized && send_bool(api, window, "isZoomed");
+    else if (!strcmp(op, "isMinimized"))
+        *status = minimized;
+    else if (!strcmp(op, "close"))
+        send_void(api, window, "close");
+    else if (!strcmp(op, "minimize"))
+        send_void_id(api, window, "miniaturize:", NULL);
+    else if (!strcmp(op, "restore")) {
+        if (minimized) send_void_id(api, window, "deminiaturize:", NULL);
+        else if (send_bool(api, window, "isZoomed"))
+            send_void_id(api, window, "zoom:", NULL);
+    } else if (!strcmp(op, "maximize") || !strcmp(op, "toggleMaximize")) {
+        if (!status_property(design_element(&state->program->window), "scalable", 1)) return 1;
+        if (minimized) send_void_id(api, window, "deminiaturize:", NULL);
+        if ((!minimized && !strcmp(op, "toggleMaximize")) || !send_bool(api, window, "isZoomed"))
+            send_void_id(api, window, "zoom:", NULL);
+    } else return 0;
+    return 1;
+}
+
+typedef struct MacCommandRequest {
+    MacWindowState *state;
+    const char *operation;
+    int *status, result;
+} MacCommandRequest;
+
+static void mac_apply_command(void *data) {
+    MacCommandRequest *request = data;
+    request->result = mac_command_ui(request->state, request->operation, request->status);
+}
+
+static int mac_window_command(void *data, const char *op, int *status,
+                              char *error, size_t error_size) {
+    MacWindowState *state = data;
+    MacCommandRequest request = {state, op, status, 0};
+    if (pthread_main_np()) {
+        mac_apply_command(&request);
+    } else {
+        __atomic_add_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
+        if (!__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE))
+            state->api.dispatch_sync_f(state->api.main_queue, &request, mac_apply_command);
+        __atomic_sub_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
+    }
+    if (request.result) return 1;
+    snprintf(error, error_size, "Window.%s failed or the window is closing", op);
+    return 0;
+}
+
 static void mac_action(MacId target, MacSelector command, MacId sender) {
     MacControl *control;
     (void)target;
@@ -469,6 +541,14 @@ static void mac_action(MacId target, MacSelector command, MacId sender) {
         }
         run_target(active_state, control, "change");
     } else {
+        ZSharpUIProperty *role = property(control->element, "windowControl");
+        ZSharpUIProperty *left = property(control->element, "left");
+        if (role && role->text_value && (!left || !left->text_value || !*left->text_value)) {
+            int ignored;
+            mac_command_ui(control->state, !strcmp(role->text_value, "maximize")
+                ? "toggleMaximize" : role->text_value, &ignored);
+            return;
+        }
         run_target(active_state, control, "left");
     }
 }
@@ -493,14 +573,32 @@ static void mac_window_request_close(void *data) {
     MacWindowState *state = (MacWindowState *)data;
     if (state == NULL) return;
     if (__atomic_exchange_n(&state->closing, 1, __ATOMIC_ACQ_REL)) return;
-    state->api.dispatch_async_f(state->api.dispatch_get_main_queue(), state,
+    state->api.dispatch_async_f(state->api.main_queue, state,
                                 mac_finish_close);
+}
+
+static void mac_reap_tasks(void *data) {
+    MacWindowState *state = data;
+    if (!mac_window_cancelled(state))
+        state->callback(state->callback_data, ZSHARP_WINDOW_TASKS_REAP,
+                        &state->runtime, state->callback_error,
+                        sizeof(state->callback_error));
+    __atomic_sub_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
+}
+
+static void mac_task_finished(void *data) {
+    MacWindowState *state = data;
+    __atomic_add_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
+    if (!mac_window_cancelled(state))
+        state->api.dispatch_async_f(state->api.main_queue, state, mac_reap_tasks);
+    else
+        __atomic_sub_fetch(&state->pending_requests, 1, __ATOMIC_ACQ_REL);
 }
 
 static void mac_finish_close(void *data) {
     MacWindowState *state = (MacWindowState *)data;
     if (__atomic_load_n(&state->pending_requests, __ATOMIC_ACQUIRE) != 0) {
-        state->api.dispatch_async_f(state->api.dispatch_get_main_queue(),
+        state->api.dispatch_async_f(state->api.main_queue,
                                     state, mac_finish_close);
         return;
     }
@@ -669,7 +767,7 @@ static int mac_window_request_quit(void *data, ZSharpApplicationQuitMode mode,
         snprintf(error, error_size, "the application window is closing");
         return 0;
     }
-    state->api.dispatch_async_f(state->api.dispatch_get_main_queue(), request,
+    state->api.dispatch_async_f(state->api.main_queue, request,
                                 mac_apply_tray_request);
     while (!__atomic_load_n(&request->done, __ATOMIC_ACQUIRE))
         nanosleep(&pause, NULL);
@@ -716,7 +814,6 @@ static void mac_draw_background(MacId view, MacSelector command,
     size_t index;
     char ignored_error[128] = {0};
     (void)command;
-    (void)dirty;
     if (state == NULL) return;
     design = design_element(&state->program->window);
     background = design == NULL ? NULL : property(design, "background");
@@ -724,16 +821,18 @@ static void mac_draw_background(MacId view, MacSelector command,
     if (!zsharp_paint_parse(background == NULL ? "#FFFFFF" :
                             background->text_value, &paint,
                             ignored_error, sizeof(ignored_error))) return;
-    bounds = send_rect(&state->api, view, "bounds");
     if (paint.kind == ZSHARP_PAINT_SOLID) {
         char color_text[8];
         sprintf(color_text, "#%06X", (unsigned)paint.colors[0]);
         send_void(&state->api,
                   ns_color(&state->api, color_text, "#FFFFFF"), "setFill");
-        state->api.rect_fill(bounds);
+        state->api.rect_fill(dirty);
         zsharp_paint_free(&paint);
         return;
     }
+    /* Keep gradient coordinates relative to the full view. AppKit clips the
+     * draw to the invalidated regions in the current graphics context. */
+    bounds = send_rect(&state->api, view, "bounds");
     colors = send_id(&state->api,
         (MacId)state->api.get_class("NSMutableArray"), "array");
     for (index = 0; index < paint.color_count; index++) {
@@ -762,6 +861,7 @@ static void mac_draw_background(MacId view, MacSelector command,
                              "drawInRect:relativeCenterPosition:"),
                     bounds, center);
         }
+        send_void(&state->api, gradient, "release");
     }
     zsharp_paint_free(&paint);
 }
@@ -792,6 +892,58 @@ static MacId make_background_view(MacWindowState *state, MacRect frame) {
         view, selector(api, "initWithFrame:"), frame);
     if (view != NULL) send_void_integer(api, view, "setAutoresizingMask:", 2);
     return view;
+}
+
+/* The topmost transparent view accepts only draggable hits. AppKit passes
+ * hitTest: a point in the flipped document's coordinates, even after scroll. */
+static MacId mac_drag_hit(MacId view, MacSelector command, MacPoint point) {
+    MacWindowState *state = active_state;
+    (void)command;
+    if (!state || mac_window_cancelled(state) ||
+        send_id(&state->api, view, "window") != state->window) return NULL;
+    for (size_t i = state->control_count; i > 0; i--) {
+        MacControl *control = &state->controls[i - 1];
+        MacRect r = control->frame;
+        if (control->hidden || point.x < r.origin.x || point.y < r.origin.y ||
+            point.x >= r.origin.x + r.size.width ||
+            point.y >= r.origin.y + r.size.height) continue;
+        return zsharp_window_draggable(&state->program->window, control->element)
+            ? view : NULL;
+    }
+    return NULL;
+}
+
+static void mac_drag_down(MacId view, MacSelector command, MacId event) {
+    MacWindowState *state = active_state;
+    (void)command;
+    if (!state || mac_window_cancelled(state) ||
+        send_id(&state->api, view, "window") != state->window) return;
+    if (send_long(&state->api, event, "clickCount") == 2) {
+        int ignored;
+        mac_command_ui(state, "toggleMaximize", &ignored);
+    } else {
+        send_void_id(&state->api, state->window, "performWindowDragWithEvent:", event);
+    }
+}
+
+static int mac_attach_drag_view(MacWindowState *state) {
+    MacApi *api = &state->api;
+    MacClass cls = api->get_class("ZombieOSZSharpDragView");
+    if (cls == NULL) {
+        cls = api->allocate_class_pair(api->get_class("NSView"), "ZombieOSZSharpDragView", 0);
+        if (!cls) return 0;
+        api->add_method(cls, selector(api, "hitTest:"), (MacImp)mac_drag_hit, "@@:{CGPoint=dd}");
+        api->add_method(cls, selector(api, "mouseDown:"), (MacImp)mac_drag_down, "v@:@");
+        api->register_class_pair(cls);
+    }
+    MacId view = ((MacId (*)(MacId, MacSelector, MacRect))api->message)(
+        send_id(api, (MacId)cls, "alloc"), selector(api, "initWithFrame:"),
+        send_rect(api, state->content, "bounds"));
+    if (!view) return 0;
+    send_void_integer(api, view, "setAutoresizingMask:", 18);
+    send_void_id(api, state->content, "addSubview:", view);
+    send_void(api, view, "release");
+    return 1;
 }
 
 static MacId make_target(MacWindowState *state) {
@@ -849,6 +1001,25 @@ static size_t wrapped_line_count(const char *text, size_t capacity) {
         cursor++;
     }
     return lines;
+}
+
+static int set_control_image(MacWindowState *state, MacControl *control,
+                             const char *file, int keep) {
+    MacApi *api = &state->api;
+    char *path = file == NULL ? NULL : path_join(state->project_root, file);
+    MacId image = path == NULL ? NULL : send_id_id(
+        api, send_id(api, (MacId)api->get_class("NSImage"), "alloc"),
+        "initWithContentsOfFile:", ns_string(api, path));
+    int loaded = image != NULL;
+    free(path);
+    if (loaded) {
+        if (keep) {
+            send_void_id(api, control->widget, "setImage:", image);
+            control->image_loaded = 1;
+        }
+        send_void(api, image, "release");
+    }
+    return loaded;
 }
 
 static void layout_controls(MacWindowState *state) {
@@ -935,15 +1106,37 @@ static void layout_controls(MacWindowState *state) {
         MacControl *control = &state->controls[index];
         ZSharpUIElement *element = control->element;
         ZSharpLayoutRect *r = &rects[element - window->elements];
-        ZSharpUIProperty *opacity = property(element,"opacity");
+        ZSharpUIProperty *opacity_property = property(element, "opacity");
+        double opacity = opacity_property == NULL ? 1.0 :
+            strtod(opacity_property->text_value, NULL);
         MacRect frame;
         frame.origin.x = r->x; frame.origin.y = r->y;
         frame.size.width = r->width; frame.size.height = r->height;
-        ((void (*)(MacId, MacSelector, signed char))state->api.message)(control->widget,
-            selector(&state->api,"setHidden:"), (signed char)r->hidden);
-        ((void (*)(MacId, MacSelector, double))state->api.message)(control->widget,
-            selector(&state->api,"setAlphaValue:"), opacity == NULL ? 1 : strtod(opacity->text_value,NULL));
-        send_void_rect(&state->api, control->widget, "setFrame:", frame);
+        if (element->type == ZUI_IMAGE) {
+            if (r->hidden && control->image_loaded) {
+                send_void_id(&state->api, control->widget, "setImage:", NULL);
+                control->image_loaded = 0;
+            } else if (!r->hidden && !control->image_loaded) {
+                ZSharpUIProperty *file = property(element, "file");
+                (void)set_control_image(state, control,
+                    file == NULL ? NULL : file->text_value, 1);
+            }
+        }
+        if (!control->laid_out || control->hidden != r->hidden)
+            send_void_bool(&state->api, control->widget, "setHidden:", r->hidden);
+        if (!control->laid_out || control->opacity != opacity)
+            ((void (*)(MacId, MacSelector, double))state->api.message)(
+                control->widget, selector(&state->api, "setAlphaValue:"), opacity);
+        if (!control->laid_out ||
+            control->frame.origin.x != frame.origin.x ||
+            control->frame.origin.y != frame.origin.y ||
+            control->frame.size.width != frame.size.width ||
+            control->frame.size.height != frame.size.height)
+            send_void_rect(&state->api, control->widget, "setFrame:", frame);
+        control->laid_out = 1;
+        control->hidden = r->hidden;
+        control->opacity = opacity;
+        control->frame = frame;
         if (!r->hidden && frame.origin.y + frame.size.height > content_bottom)
             content_bottom = frame.origin.y + frame.size.height;
     }
@@ -953,8 +1146,12 @@ static void layout_controls(MacWindowState *state) {
         document_size.width = viewport.size.width;
         document_size.height = content_bottom > viewport.size.height
             ? content_bottom + 16.0 : viewport.size.height;
-        send_void_size(&state->api, state->content, "setFrameSize:",
-                       document_size);
+        if (state->document_size.width != document_size.width ||
+            state->document_size.height != document_size.height) {
+            state->document_size = document_size;
+            send_void_size(&state->api, state->content, "setFrameSize:",
+                           document_size);
+        }
     }
 }
 
@@ -1032,6 +1229,7 @@ static int set_window_property_ui(void *data, const char *path,
             }
             send_void_id(api, state->application, "setApplicationIconImage:",
                          image);
+            send_void(api, image, "release");
         }
     } else {
         control = control_for_element(state, element);
@@ -1106,26 +1304,18 @@ static int set_window_property_ui(void *data, const char *path,
                          ns_color(api, changed->text_value, "#000000"));
         } else if (element->type == ZUI_IMAGE &&
                    strcmp(changed->name, "file") == 0) {
-            char *image_path = path_join(state->project_root,
-                                         changed->text_value);
-            MacId image = image_path == NULL ? NULL : send_id_id(
-                api, send_id(api, (MacId)api->get_class("NSImage"), "alloc"),
-                "initWithContentsOfFile:", ns_string(api, image_path));
-            free(image_path);
-            if (image == NULL) {
+            if (!set_control_image(state, control, changed->text_value,
+                                   !control->hidden)) {
                 snprintf(error, error_size, "could not load image '%s'",
                          changed->text_value);
                 return 0;
             }
-            send_void_id(api, control->widget, "setImage:", image);
-            send_void(api, image, "release");
         }
         if (changed->type == ZUI_PROPERTY_MEASUREMENT ||
             strcmp(changed->name, "anchorX") == 0 ||
             strcmp(changed->name, "anchorY") == 0)
             layout_controls(state);
     }
-    send_void(api, state->window, "displayIfNeeded");
     return 1;
 }
 
@@ -1283,7 +1473,7 @@ static int runtime_set_window_property(void *data, const char *path,
         snprintf(error, error_size, "the window is closing");
         return 0;
     }
-    state->api.dispatch_async_f(state->api.dispatch_get_main_queue(), request,
+    state->api.dispatch_async_f(state->api.main_queue, request,
                                 apply_property_request);
     while (!__atomic_load_n(&request->done, __ATOMIC_ACQUIRE))
         nanosleep(&pause, NULL);
@@ -1324,7 +1514,7 @@ static int runtime_get_window_property(void *data, const char *path,
         snprintf(error, error_size, "the window is closing");
         return 0;
     }
-    state->api.dispatch_async_f(state->api.dispatch_get_main_queue(), request,
+    state->api.dispatch_async_f(state->api.main_queue, request,
                                 apply_read_request);
     while (!__atomic_load_n(&request->done, __ATOMIC_ACQUIRE))
         nanosleep(&pause, NULL);
@@ -1420,7 +1610,18 @@ static int create_controls(MacWindowState *state, MacId content,
         control = &state->controls[state->control_count];
         control->element = element;
         control->state = state;
-        if (element->type == ZUI_TEXT) {
+        if (element->type == ZUI_CONTAINER) {
+            ZSharpUIProperty *fill = property(element, "background");
+            if (!fill) fill = property(element, "backgroundColor");
+            widget = send_id(api, (MacId)api->get_class("NSView"), "new");
+            if (fill) {
+                MacId color = ns_color(api, fill->text_value, "#00000000");
+                send_void_bool(api, widget, "setWantsLayer:", 1);
+                send_void_id(api, send_id(api, widget, "layer"), "setBackgroundColor:",
+                             send_id(api, color, "CGColor"));
+            }
+            send_void(api, widget, "autorelease");
+        } else if (element->type == ZUI_TEXT) {
             ZSharpUIProperty *value = property(element, "content");
             widget = send_id_id(api, (MacId)api->get_class("NSTextField"),
                                 "labelWithString:",
@@ -1462,19 +1663,10 @@ static int create_controls(MacWindowState *state, MacId content,
                 send_void_id(api, widget, "setContentTintColor:", ns_color(api,
                     property(element, "textColor")->text_value, "#000000"));
         } else if (element->type == ZUI_IMAGE) {
-            ZSharpUIProperty *value = property(element, "file");
-            char *path = value == NULL ? NULL : path_join(state->project_root,
-                                                          value->text_value);
-            MacId image = path == NULL ? NULL
-                : send_id_id(api, send_id(api,
-                      (MacId)api->get_class("NSImage"), "alloc"),
-                      "initWithContentsOfFile:", ns_string(api, path));
             widget = ((MacId (*)(MacId, MacSelector, MacRect))api->message)(
                 send_id(api, (MacId)api->get_class("NSImageView"), "alloc"),
                 selector(api, "initWithFrame:"), frame);
-            if (image != NULL) send_void_id(api, widget, "setImage:", image);
             send_void_integer(api, widget, "setImageScaling:", 3);
-            free(path);
         } else if (element->type == ZUI_DROPDOWN) {
             ZSharpUIProperty *options = property(element, "options");
             ZSharpUIProperty *selected = property(element, "selected");
@@ -1626,6 +1818,14 @@ static int create_controls(MacWindowState *state, MacId content,
         }
         state->control_count++;
     }
+    for (index = 0; index < state->control_count; index++) {
+        if (!zsharp_window_draggable(window, state->controls[index].element)) continue;
+        if (!mac_attach_drag_view(state)) {
+            snprintf(error, error_size, "could not create AppKit drag regions");
+            return 0;
+        }
+        break;
+    }
     return 1;
 }
 
@@ -1665,8 +1865,10 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     state.runtime.get_property = runtime_get_window_property;
     state.runtime.wait = wait_with_window_events;
     state.runtime.is_cancelled = mac_window_cancelled;
+    state.runtime.task_finished = mac_task_finished;
     state.runtime.request_close = mac_window_request_close;
     state.runtime.request_quit = mac_window_request_quit;
+    state.runtime.window_command = mac_window_command;
     design = design_element(&program->window);
     if (design == NULL) {
         snprintf(error, error_size, "window bytecode has no design");
@@ -1690,6 +1892,9 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     state.layout_height = window_frame.size.height;
     value = property(design, "scalable");
     if (value != NULL && !value->status_value) style &= ~8u;
+    value = property(design, "titleBar");
+    int custom = value && value->text_value && !strcmp(value->text_value, "custom");
+    if (custom) style |= 1UL << 15; /* NSWindowStyleMaskFullSizeContentView */
     state.window = ((MacId (*)(MacId, MacSelector, MacRect, unsigned long,
                                unsigned long, signed char))api->message)(
         send_id(api, (MacId)api->get_class("NSWindow"), "alloc"),
@@ -1700,6 +1905,18 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
         send_void(api, pool, "drain");
         mac_api_close(api);
         return 0;
+    }
+    if (custom) {
+        /* Retain the titled style for native key focus, zoom, resizing
+         * and shadows while rendering the title area as Z# content. */
+        send_void_integer(api, state.window, "setTitleVisibility:", 1);
+        send_void_bool(api, state.window, "setTitlebarAppearsTransparent:", 1);
+        send_void_bool(api, state.window, "setMovableByWindowBackground:", 0);
+        for (unsigned long i = 0; i < 3; i++) {
+            MacId button = ((MacId (*)(MacId, MacSelector, unsigned long))api->message)(
+                state.window, selector(api, "standardWindowButton:"), i);
+            send_void_bool(api, button, "setHidden:", 1);
+        }
     }
     state.target = make_target(&state);
     if (state.target == NULL) {
@@ -1719,6 +1936,7 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
         send_id(api, (MacId)api->get_class("NSScrollView"), "alloc"),
         selector(api, "initWithFrame:"), send_rect(api, content, "bounds"));
     if (state.scroll_view != NULL) {
+        if (custom) send_void_bool(api, state.scroll_view, "setAutomaticallyAdjustsContentInsets:", 0);
         send_void_bool(api, state.scroll_view, "setHasVerticalScroller:", 1);
         send_void_bool(api, state.scroll_view, "setHasHorizontalScroller:", 0);
         send_void_bool(api, state.scroll_view, "setAutohidesScrollers:", 1);

@@ -19,6 +19,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wincodec.h>
+#include "desktop_paths_windows.h"
 #else
 #if defined(__APPLE__)
 #include <dirent.h>
@@ -123,8 +124,11 @@ static WCHAR *wide_text(const char *text) {
     if (count == 0) return NULL;
     result = (WCHAR *)malloc((size_t)count * sizeof(*result));
     if (result == NULL) return NULL;
-    if (MultiByteToWideChar(CP_UTF8, 0, text, -1, result, count) == 0)
-        MultiByteToWideChar(CP_ACP, 0, text, -1, result, count);
+    if (MultiByteToWideChar(CP_UTF8, 0, text, -1, result, count) == 0 &&
+        MultiByteToWideChar(CP_ACP, 0, text, -1, result, count) == 0) {
+        free(result);
+        return NULL;
+    }
     return result;
 }
 
@@ -140,28 +144,59 @@ static int set_registry_default(HKEY root, const WCHAR *path,
     return result == ERROR_SUCCESS;
 }
 
-static int windows_executable(WCHAR *path, DWORD capacity) {
-    DWORD length = GetModuleFileNameW(NULL, path, capacity);
-    return length != 0 && length < capacity;
+static WCHAR *wide_format(const WCHAR *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int count = _vscwprintf(format, args);
+    va_end(args);
+    if (count < 0 || count >= 65536) return NULL;
+    size_t capacity = (size_t)count + 1;
+    WCHAR *result = (WCHAR *)malloc(capacity * sizeof(*result));
+    if (result == NULL) return NULL;
+    va_start(args, format);
+    int written = vswprintf(result, capacity, format, args);
+    va_end(args);
+    if (written != count) { free(result); return NULL; }
+    return result;
 }
 
-static int windows_desktop(WCHAR *path, DWORD capacity) {
+static WCHAR *windows_shortcut_path(const char *display_name, WCHAR **description,
+                                    char *error, size_t error_size) {
     const char *override = getenv("ZSHARP_DESKTOP_DIRECTORY");
-    WCHAR *wide_override;
-    size_t length;
-    if (override == NULL || override[0] == '\0')
-        return SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL,
-                                SHGFP_TYPE_CURRENT, path) == S_OK;
-    wide_override = wide_text(override);
-    if (wide_override == NULL) return 0;
-    length = wcslen(wide_override);
-    if (length >= capacity) {
-        free(wide_override);
-        return 0;
+    WCHAR desktop[MAX_PATH];
+    WCHAR *wide_override = NULL;
+    if (override != NULL && override[0] != '\0') {
+        wide_override = wide_text(override);
+        if (wide_override == NULL) {
+            desktop_error(error, error_size, "could not resolve the desktop directory");
+            return NULL;
+        }
+    } else if (SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL,
+                               SHGFP_TYPE_CURRENT, desktop) != S_OK) {
+        desktop_error(error, error_size, "could not locate the Windows desktop");
+        return NULL;
     }
-    memcpy(path, wide_override, (length + 1) * sizeof(*path));
+    char *name = safe_name(display_name);
+    WCHAR *wide_name = name == NULL ? NULL : wide_text(name);
+    free(name);
+    WCHAR *path = wide_name == NULL ? NULL : wide_format(
+        L"%ls\\%ls.lnk", wide_override == NULL ? desktop : wide_override, wide_name);
     free(wide_override);
-    return 1;
+    if (path == NULL)
+        desktop_error(error, error_size, "could not resolve the shortcut name");
+    if (description != NULL && path != NULL) *description = wide_name;
+    else free(wide_name);
+    return path;
+}
+
+static WCHAR *windows_shortcut_arguments(const char *package_path) {
+    WCHAR *input = wide_text(package_path);
+    WCHAR *full = windows_absolute_path(input);
+    free(input);
+    WCHAR *arguments = full == NULL ? NULL :
+        wide_format(L"open-desktop \"%ls\"", full);
+    free(full);
+    return arguments;
 }
 
 static void put_u16(unsigned char *bytes, unsigned value) {
@@ -287,16 +322,13 @@ static char *windows_shortcut_icon(const char *project_root,
 }
 
 int zsharp_desktop_install_associations(char *error, size_t error_size) {
-    WCHAR executable[32768];
-    WCHAR command[65536];
-    if (!windows_executable(executable,
-                            (DWORD)(sizeof(executable) / sizeof(executable[0])))) {
+    WCHAR *executable = windows_executable();
+    if (executable == NULL) {
         desktop_error(error, error_size, "could not locate zsharp.exe");
         return 0;
     }
-    swprintf(command, sizeof(command) / sizeof(command[0]),
-             L"\"%ls\" open-desktop \"%%1\"", executable);
-    if (!set_registry_default(HKEY_CURRENT_USER,
+    WCHAR *command = wide_format(L"\"%ls\" open-desktop \"%%1\"", executable);
+    if (command == NULL || !set_registry_default(HKEY_CURRENT_USER,
             L"Software\\Classes\\.zapp", L"ZSharp.Application") ||
         !set_registry_default(HKEY_CURRENT_USER,
             L"Software\\Classes\\.zgame", L"ZSharp.Game") ||
@@ -315,132 +347,53 @@ int zsharp_desktop_install_associations(char *error, size_t error_size) {
         !set_registry_default(HKEY_CURRENT_USER,
             L"Software\\Classes\\ZSharp.Game\\shell\\open\\command",
             command)) {
+        free(command);
+        free(executable);
         desktop_error(error, error_size,
                       "could not register Z# package associations for this user");
         return 0;
     }
+    free(command);
+    free(executable);
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
     return 1;
 }
 
-int zsharp_desktop_create_hub_shortcut(char *error, size_t error_size) {
-    WCHAR desktop[MAX_PATH];
-    WCHAR executable[32768];
-    WCHAR shortcut_path[32768];
+static int windows_save_shortcut(const WCHAR *shortcut_path,
+                                 const WCHAR *arguments,
+                                 const WCHAR *description,
+                                 const char *project_root,
+                                 const char *icon_relative,
+                                 char *error, size_t error_size) {
+    WCHAR *executable = windows_executable();
     IShellLinkW *link = NULL;
     IPersistFile *persist = NULL;
-    HRESULT initialized;
-    HRESULT result;
-    char *icon_path = NULL;
-    WCHAR *wide_icon = NULL;
-    int ok = 0;
-    if (!windows_desktop(desktop,
-                         (DWORD)(sizeof(desktop) / sizeof(desktop[0]))) ||
-        !windows_executable(executable,
-                            (DWORD)(sizeof(executable) / sizeof(executable[0])))) {
-        desktop_error(error, error_size,
-                      "could not locate the Windows desktop or zsharp.exe");
+    HRESULT initialized, result;
+    if (executable == NULL) {
+        desktop_error(error, error_size, "could not locate zsharp.exe");
         return 0;
     }
-    swprintf(shortcut_path,
-             sizeof(shortcut_path) / sizeof(shortcut_path[0]),
-             L"%ls\\Z# Hub.lnk", desktop);
-    icon_path = windows_shortcut_icon(NULL, NULL, error, error_size);
-    wide_icon = icon_path == NULL ? NULL : wide_text(icon_path);
-    if (wide_icon == NULL) { free(icon_path); return 0; }
     initialized = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) {
         desktop_error(error, error_size, "could not initialize shortcut support");
+        free(executable);
+        return 0;
+    }
+    result = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
+                              &IID_IShellLinkW, (void **)&link);
+    if (SUCCEEDED(result)) result = IShellLinkW_SetPath(link, executable);
+    free(executable);
+    if (SUCCEEDED(result)) result = IShellLinkW_SetArguments(link, arguments);
+    if (SUCCEEDED(result)) result = IShellLinkW_SetDescription(link, description);
+    if (SUCCEEDED(result)) {
+        char *icon_path = windows_shortcut_icon(project_root, icon_relative,
+                                                 error, error_size);
+        WCHAR *wide_icon = icon_path == NULL ? NULL : wide_text(icon_path);
+        result = wide_icon == NULL ? E_FAIL :
+            IShellLinkW_SetIconLocation(link, wide_icon, 0);
         free(wide_icon);
         free(icon_path);
-        return 0;
     }
-    result = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
-                              &IID_IShellLinkW, (void **)&link);
-    if (SUCCEEDED(result)) result = IShellLinkW_SetPath(link, executable);
-    if (SUCCEEDED(result)) result = IShellLinkW_SetArguments(link, L"hub");
-    if (SUCCEEDED(result))
-        result = IShellLinkW_SetDescription(
-            link, L"Open the Z# Hub for installed apps and games");
-    if (SUCCEEDED(result))
-        result = IShellLinkW_SetIconLocation(link, wide_icon, 0);
-    if (SUCCEEDED(result))
-        result = IShellLinkW_QueryInterface(link, &IID_IPersistFile,
-                                            (void **)&persist);
-    if (SUCCEEDED(result))
-        result = IPersistFile_Save(persist, shortcut_path, TRUE);
-    if (persist != NULL) IPersistFile_Release(persist);
-    if (link != NULL) IShellLinkW_Release(link);
-    if (SUCCEEDED(initialized)) CoUninitialize();
-    free(wide_icon);
-    free(icon_path);
-    if (FAILED(result)) {
-        desktop_error(error, error_size,
-                      "could not create the Z# Hub desktop shortcut");
-        return 0;
-    }
-    ok = 1;
-    return ok;
-}
-
-int zsharp_desktop_create_shortcut(const char *display_name,
-                                   const char *package_path,
-                                   const char *project_root,
-                                   const char *icon_relative,
-                                   char *error, size_t error_size) {
-    WCHAR desktop[MAX_PATH];
-    WCHAR executable[32768];
-    WCHAR package_absolute[32768];
-    WCHAR arguments[65536];
-    WCHAR shortcut_path[32768];
-    WCHAR *wide_package = NULL;
-    WCHAR *wide_name = NULL;
-    WCHAR *wide_icon = NULL;
-    char *name = NULL;
-    char *icon_path = NULL;
-    IShellLinkW *link = NULL;
-    IPersistFile *persist = NULL;
-    HRESULT initialized;
-    HRESULT result;
-    int ok = 0;
-    if (!windows_desktop(desktop,
-                         (DWORD)(sizeof(desktop) / sizeof(desktop[0]))) ||
-        !windows_executable(executable,
-                            (DWORD)(sizeof(executable) / sizeof(executable[0])))) {
-        desktop_error(error, error_size, "could not locate the Windows desktop");
-        return 0;
-    }
-    wide_package = wide_text(package_path);
-    name = safe_name(display_name);
-    wide_name = name == NULL ? NULL : wide_text(name);
-    if (wide_package == NULL || wide_name == NULL ||
-        GetFullPathNameW(wide_package,
-                         (DWORD)(sizeof(package_absolute) /
-                                 sizeof(package_absolute[0])),
-                         package_absolute, NULL) == 0) {
-        desktop_error(error, error_size, "could not resolve the shortcut paths");
-        goto done;
-    }
-    swprintf(shortcut_path, sizeof(shortcut_path) / sizeof(shortcut_path[0]),
-             L"%ls\\%ls.lnk", desktop, wide_name);
-    swprintf(arguments, sizeof(arguments) / sizeof(arguments[0]),
-             L"open-desktop \"%ls\"", package_absolute);
-    initialized = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) {
-        desktop_error(error, error_size, "could not initialize shortcut support");
-        goto done;
-    }
-    result = CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER,
-                              &IID_IShellLinkW, (void **)&link);
-    if (SUCCEEDED(result)) result = IShellLinkW_SetPath(link, executable);
-    if (SUCCEEDED(result)) result = IShellLinkW_SetArguments(link, arguments);
-    if (SUCCEEDED(result)) result = IShellLinkW_SetDescription(link, wide_name);
-    icon_path = windows_shortcut_icon(project_root, icon_relative, error, error_size);
-    wide_icon = icon_path == NULL ? NULL : wide_text(icon_path);
-    if (wide_icon == NULL && SUCCEEDED(result)) result = E_FAIL;
-    if (SUCCEEDED(result))
-        result = IShellLinkW_SetIconLocation(
-            link, wide_icon, 0);
     if (SUCCEEDED(result))
         result = IShellLinkW_QueryInterface(link, &IID_IPersistFile,
                                             (void **)&persist);
@@ -450,15 +403,38 @@ int zsharp_desktop_create_shortcut(const char *display_name,
     if (SUCCEEDED(initialized)) CoUninitialize();
     if (FAILED(result)) {
         desktop_error(error, error_size, "could not create the desktop shortcut");
-        goto done;
+        return 0;
     }
-    ok = 1;
-done:
-    free(icon_path);
-    free(wide_icon);
-    free(wide_name);
-    free(name);
-    free(wide_package);
+    return 1;
+}
+
+int zsharp_desktop_create_hub_shortcut(char *error, size_t error_size) {
+    WCHAR *path = windows_shortcut_path("Z# Hub", NULL, error, error_size);
+    if (path == NULL) return 0;
+    int ok = windows_save_shortcut(path, L"hub",
+        L"Open the Z# Hub for installed apps and games", NULL, NULL, error, error_size);
+    free(path);
+    return ok;
+}
+
+int zsharp_desktop_create_shortcut(const char *display_name,
+                                   const char *package_path,
+                                   const char *project_root,
+                                   const char *icon_relative,
+                                   char *error, size_t error_size) {
+    WCHAR *description = NULL;
+    WCHAR *path = windows_shortcut_path(display_name, &description, error, error_size);
+    if (path == NULL) return 0;
+    WCHAR *arguments = windows_shortcut_arguments(package_path);
+    int ok = 0;
+    if (arguments == NULL)
+        desktop_error(error, error_size, "could not resolve the shortcut paths");
+    else
+        ok = windows_save_shortcut(path, arguments, description, project_root,
+                                   icon_relative, error, error_size);
+    free(arguments);
+    free(description);
+    free(path);
     return ok;
 }
 
@@ -467,25 +443,10 @@ int zsharp_desktop_refresh_shortcut(const char *display_name,
                                     const char *project_root,
                                     const char *icon_relative,
                                     char *error, size_t error_size) {
-    WCHAR desktop[MAX_PATH];
-    WCHAR shortcut_path[32768];
-    WCHAR *wide_name;
-    char *name = safe_name(display_name);
-    DWORD attributes;
-    if (name == NULL || !windows_desktop(
-            desktop, (DWORD)(sizeof(desktop) / sizeof(desktop[0])))) {
-        free(name);
-        desktop_error(error, error_size, "could not locate the Windows desktop");
-        return 0;
-    }
-    wide_name = wide_text(name);
-    free(name);
-    if (wide_name == NULL) return 0;
-    swprintf(shortcut_path,
-             sizeof(shortcut_path) / sizeof(shortcut_path[0]),
-             L"%ls\\%ls.lnk", desktop, wide_name);
-    free(wide_name);
-    attributes = GetFileAttributesW(shortcut_path);
+    WCHAR *path = windows_shortcut_path(display_name, NULL, error, error_size);
+    if (path == NULL) return 0;
+    DWORD attributes = GetFileAttributesW(path);
+    free(path);
     if (attributes == INVALID_FILE_ATTRIBUTES) return 1;
     return zsharp_desktop_create_shortcut(
         display_name, package_path, project_root, icon_relative,
@@ -494,30 +455,12 @@ int zsharp_desktop_refresh_shortcut(const char *display_name,
 
 int zsharp_desktop_remove_shortcut(const char *display_name,
                                    char *error, size_t error_size) {
-    WCHAR desktop[MAX_PATH];
-    WCHAR path[32768];
-    WCHAR *wide_name;
-    char *name = safe_name(display_name);
-    DWORD failure;
-    if (name == NULL ||
-        !windows_desktop(desktop,
-                         (DWORD)(sizeof(desktop) / sizeof(desktop[0])))) {
-        free(name);
-        desktop_error(error, error_size, "could not locate the Windows desktop");
-        return 0;
-    }
-    wide_name = wide_text(name);
-    free(name);
-    if (wide_name == NULL) {
-        desktop_error(error, error_size, "could not resolve the shortcut name");
-        return 0;
-    }
-    swprintf(path, sizeof(path) / sizeof(path[0]), L"%ls\\%ls.lnk",
-             desktop, wide_name);
-    free(wide_name);
-    if (DeleteFileW(path)) return 1;
-    failure = GetLastError();
-    if (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND)
+    WCHAR *path = windows_shortcut_path(display_name, NULL, error, error_size);
+    if (path == NULL) return 0;
+    DWORD failure = DeleteFileW(path) ? ERROR_SUCCESS : GetLastError();
+    free(path);
+    if (failure == ERROR_SUCCESS || failure == ERROR_FILE_NOT_FOUND ||
+        failure == ERROR_PATH_NOT_FOUND)
         return 1;
     desktop_error(error, error_size, "could not remove the desktop shortcut");
     return 0;

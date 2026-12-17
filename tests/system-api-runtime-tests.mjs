@@ -22,7 +22,7 @@ fs.copyFileSync(path.join(repository, 'native/python/zsharp_speech_input.py'),
 
 const environment = {
   ...process.env,
-  SDL_AUDIODRIVER: 'dummy',
+  SDL_AUDIO_DRIVER: 'dummy',
   ZSHARP_DESKTOP_DISABLE_ACTIONS: '1',
   ZSHARP_SKIP_UPDATE_CHECK: '1',
   ZSHARP_SKIP_DESKTOP_INTEGRATION: '1',
@@ -83,7 +83,7 @@ const write = (name, value) => fs.writeFileSync(path.join(root, name), value);
 const sourcePath = path.join(root, 'Main.zsharp');
 let checks = 0;
 function run(arguments_, env = environment) {
-  assert.equal(env.SDL_AUDIODRIVER, 'dummy', 'physical audio drivers must remain disabled');
+  assert.equal(env.SDL_AUDIO_DRIVER, 'dummy', 'physical audio drivers must remain disabled');
   assert.equal(env.ZSHARP_DESKTOP_DISABLE_ACTIONS, '1', 'real application actions must remain disabled');
   const result = spawnSync(executable, arguments_,
     {cwd: root, env, encoding: 'utf8', timeout: 20000, windowsHide: true});
@@ -149,7 +149,7 @@ function verifyRecording(data, sampleCount = 1600) {
   assert.equal(data.readUInt32LE(40), sampleCount * 2);
 }
 async function observeAtomicRecording(arguments_, filename, previous) {
-  assert.equal(environment.SDL_AUDIODRIVER, 'dummy');
+  assert.equal(environment.SDL_AUDIO_DRIVER, 'dummy');
   const child = spawn(executable, arguments_,
     {cwd: root, env: environment, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']});
   let stdout = '', stderr = '', observationError, observations = 0;
@@ -196,6 +196,7 @@ try {
     ['Speech prepare arity', 'Speech.prepare():', /too few arguments/i],
     ['Speech prepare excessive arity', 'Speech.prepare("a", "b"):', /too many arguments/i],
     ['Microphone setter arity', 'Microphone.setInputDevice("a", "b"):', /too many arguments/i],
+    ['Microphone missing listen duration', 'Print(Microphone.listen()):', /too few arguments/i],
     ['Desktop arity', 'Desktop.closeApp():', /too few arguments/i],
     ['focus arity', 'Desktop.focusWindow():', /too few arguments/i],
     ['type region required', 'Desktop.typeText("Hello"):', /too few arguments/i],
@@ -203,6 +204,13 @@ try {
     ['unknown operation', 'Speech.notAnOperation("x"):', /unknown desktop API operation/i],
     ['record duration unit', 'Microphone.record("none.wav", 5):', /duration requires s or ms/i],
   ]) rejectSyntax(label, body, pattern);
+
+  rejectRuntime('Microphone rejects invalid listen duration before capture',
+    'Print(Microphone.listen(31s)):', /duration must be 0\.05\.\.30/i);
+  rejectRuntime('Microphone rejects string listen duration before capture',
+    'Print(Microphone.listen("four")):', /requires a numeric duration/i);
+  write('Main.zsharp', source('Print(Speech.isSpeaking):'));
+  assert.equal(success('No speech queued', run(['run', sourcePath])).stdout.trim(), 'dead');
 
   write('Main.zsharp', source('Print(Microphone.level):'));
   const initial = success('initial level source', run(['run', sourcePath]));
@@ -389,6 +397,35 @@ noticed room Library[] (
   }
   rejectRuntime('createVoice missing reference', 'Speech.createVoice("Missing.mp3", "Created.zvoice"):', /voice|reference|file|read|path/i);
   assert.ok(!fs.existsSync(path.join(root, 'Created.zvoice')));
+  if (process.platform === 'win32') {
+    const windowProject = path.join(root, 'window-audio');
+    fs.mkdirSync(windowProject);
+    const windowMain = path.join(windowProject, 'Main.zsharp');
+    const windowBytecode = path.join(windowProject, 'Main.zbc');
+    fs.writeFileSync(path.join(windowProject, 'project.zsettings'), normalSettings
+      .replace('system_api_fixture', 'window_audio_fixture')
+      .replace('Dependencies ():', `Dependencies ( zsharpwindow:1.0.0.0 ):\nWindow ( Startup: "Main.zsharp": ):`));
+    fs.writeFileSync(windowMain, `zsharp = type.script:window
+noticed Window Main[] (
+ import ZSharp.Window.Design():
+ noticed design Design[] ( title: "Window audio fixture": )
+)
+`);
+    fs.writeFileSync(path.join(windowProject, 'AudioTask.zsharp'), source(`
+ Speaker.setOutputDevice(""):
+ Microphone.record("WindowAudio.wav", 100ms):
+ Print("window worker recorded dummy audio"):
+`, 'import ZSharp.Speaker():\n import ZSharp.Microphone():'));
+    const windowEnv = {...environment, ZSHARP_WINDOW_AUTOCLOSE_MS: '1200'};
+    success('window audio fixture compilation', run(['compile', windowMain, '-o', windowBytecode], windowEnv));
+    for (const command of [['run', windowMain], ['run-bytecode', windowBytecode]]) {
+      const output = path.join(windowProject, 'WindowAudio.wav');
+      const result = success(`window worker initializes dummy audio: ${command[0]}`, run(command, windowEnv));
+      assert.match(result.stdout, /window worker recorded dummy audio/);
+      verifyRecording(fs.readFileSync(output));
+      fs.unlinkSync(output);
+    }
+  }
   for (const body of ['Desktop.openApp("must-not-open"):', 'Desktop.closeApp(999999):',
     'Desktop.minimizeApp(999999):', 'Desktop.maximizeApp(999999):',
     'Desktop.scaleApp(999999, 640, 480):', 'Desktop.moveApp(999999, 0):',

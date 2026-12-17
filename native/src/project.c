@@ -52,8 +52,13 @@ static int project_file_excluded(const char *path, int directory, char *error,
     return excluded;
 }
 
+static int python_dependency_directory(const char *name) {
+    return strcmp(name, ".zpip") == 0 || strcmp(name, ".zpip.install-lock") == 0;
+}
+
 static int ignored_project_directory(const char *name) {
-    return strcmp(name, ".git") == 0 || strcmp(name, ".gradle") == 0 ||
+    return python_dependency_directory(name) ||
+           strcmp(name, ".git") == 0 || strcmp(name, ".gradle") == 0 ||
            strcmp(name, ".idea") == 0 || strcmp(name, ".vscode") == 0 ||
            strcmp(name, ".ztemp") == 0 || strcmp(name, ".zsharp-bytecode") == 0 ||
            strcmp(name, ".zsharp-targets") == 0 ||
@@ -260,6 +265,7 @@ static void search_directory(const char *directory, SearchState *state) {
         }
         if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             if (strcmp(entry.cFileName, "Dependencies") != 0 &&
+                !python_dependency_directory(entry.cFileName) &&
                 (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
                 !exclude_from_search(state, path, 1)) {
                 search_directory(path, state);
@@ -309,6 +315,7 @@ static void search_directory(const char *directory, SearchState *state) {
         }
         if (S_ISDIR(status.st_mode)) {
             if (strcmp(entry->d_name, "Dependencies") != 0 &&
+                !python_dependency_directory(entry->d_name) &&
                 !exclude_from_search(state, path, 1)) search_directory(path, state);
             free(path);
         } else if (S_ISREG(status.st_mode) &&
@@ -1883,6 +1890,10 @@ static int validate_instruction(const ZSharpProgram *program,
             snprintf(error, error_size, "unknown desktop API operation or invalid arguments");
             return 0;
         }
+        if (!strcmp(operation->family, "Window") && project_version_before(settings, 2, 0, 0, 0)) {
+            snprintf(error, error_size, "%s requires ZSharp: [2.0.0.0]: or newer", operation->name);
+            return 0;
+        }
         snprintf(expected, sizeof(expected), "ZSharp.%s", operation->family);
         for (i = 0; i < room->import_count; i++)
             if (strcmp(room->imports[i].path, expected) == 0) return 1;
@@ -2601,13 +2612,15 @@ static int validate_window_program(const ZSharpProgram *program,
         const ZSharpUIElement *element = &window->elements[element_index];
         const char *required_import =
             element->type == ZUI_DESIGN ? "ZSharp.Window.Design" :
+            element->type == ZUI_CONTAINER ? "ZSharp.Window.Container" :
             element->type == ZUI_TEXT ? "ZSharp.Window.Text" :
             element->type == ZUI_BUTTON ? "ZSharp.Window.Button" :
             element->type == ZUI_IMAGE ? "ZSharp.Window.Image" :
             element->type == ZUI_DROPDOWN ? "ZSharp.Window.Dropdown" :
             "ZSharp.Window.TextInput";
         size_t property_index;
-        if (!window_has_import(window, required_import)) {
+        if (!window_has_import(window, required_import) &&
+            !(element->type == ZUI_CONTAINER && window_has_import(window, "ZSharp.Window.TextInput"))) {
             snprintf(error, error_size,
                      "window element '%s' requires import %s()",
                      element->name, required_import);
@@ -2623,6 +2636,13 @@ static int validate_window_program(const ZSharpProgram *program,
              property_index < element->property_count; property_index++) {
             const ZSharpUIProperty *property =
                 &element->properties[property_index];
+            if ((!strcmp(property->name, "titleBar") || !strcmp(property->name, "draggable") ||
+                 !strcmp(property->name, "windowControl")) &&
+                project_version_before(settings, 2, 0, 0, 0)) {
+                snprintf(error, error_size, "window property '%s' requires ZSharp: [2.0.0.0]: or newer",
+                         property->name);
+                return 0;
+            }
             if ((strcmp(property->name, "fontSize") == 0 ||
                  strcmp(property->name, "maxLength") == 0 ||
                  strcmp(property->name, "textAlign") == 0 ||
@@ -2681,6 +2701,24 @@ int zsharp_project_validate_with_context(const ZSharpProgram *program,
                             ZSharpValidationContext *context, char *error,
                             size_t error_size) {
     size_t room_index;
+    /* Frontend classification is file-wide, even for imports in separate rooms. */
+    int cli = 0, browser = 0;
+    for (room_index = 0; room_index < program->room_count; room_index++) {
+        const ZSharpRoom *room = &program->rooms[room_index];
+        for (size_t i = 0; i < room->import_count; i++) {
+            const char *path = room->imports[i].path;
+            if (!strcmp(path, "ZSharp.CLI")) cli = 1;
+            else if (!strcmp(path, "ZSharp.Browser")) browser = 1;
+        }
+    }
+    if (cli && (browser || program->script_type != ZSCRIPT_NORMAL)) {
+        snprintf(error, error_size, "ZSharp.CLI requires a native console script and is unavailable to browser scripts");
+        return 0;
+    }
+    if (cli && project_version_before(settings, 2, 0, 0, 0)) {
+        snprintf(error, error_size, "ZSharp.CLI requires ZSharp: [2.0.0.0]: or newer");
+        return 0;
+    }
     if (program->script_type == ZSCRIPT_MOD_DEFINITION &&
         project_version_before(settings, 2, 0, 0, 0)) {
         snprintf(error, error_size, "mod definitions require ZSharp: [2.0.0.0]: or newer");
@@ -2825,8 +2863,9 @@ int zsharp_project_validate_with_context(const ZSharpProgram *program,
 int zsharp_project_validate_settings(const ZSharpSettings *settings,
                                      const char *project_root, char *error,
                                      size_t error_size) {
-    const char *names[2] = {"Startup", "Uninstall"};
-    const char *paths[2];
+    const char *names[] = {"Window Startup", "Window Uninstall", "Console Startup"};
+    const char *paths[] = {settings->window_startup, settings->window_uninstall,
+                           settings->console_startup};
     size_t index;
     const ZSharpDependency *game_dependency =
         zsharp_settings_find_dependency(settings, "zsharpgame");
@@ -2885,14 +2924,12 @@ int zsharp_project_validate_settings(const ZSharpSettings *settings,
             return 0;
         }
     }
-    if (!settings->has_window) return 1;
-    paths[0] = settings->window_startup;
-    paths[1] = settings->window_uninstall;
-    for (index = 0; index < 2; index++) {
+    for (index = 0; index < sizeof(paths) / sizeof(*paths); index++) {
         if (paths[index] == NULL) continue;
-        if (window_dependency == NULL) {
+        const int console = paths[index] == settings->console_startup;
+        if (!console && window_dependency == NULL) {
             snprintf(error, error_size,
-                     "Window %s requires zsharpwindow in Dependencies",
+                     "%s requires zsharpwindow in Dependencies",
                      names[index]);
             return 0;
         }
@@ -2910,21 +2947,22 @@ int zsharp_project_validate_settings(const ZSharpSettings *settings,
         if (!ok) {
             if (diagnostic.message[0] != '\0') {
                 snprintf(error, error_size,
-                         "Window %s '%s' is invalid at %u:%u: %s",
+                         "%s '%s' is invalid at %u:%u: %s",
                          names[index], paths[index], diagnostic.line,
                          diagnostic.column, diagnostic.message);
             } else {
                 snprintf(error, error_size,
-                         "Window %s '%s' could not be loaded: %s",
+                         "%s '%s' could not be loaded: %s",
                          names[index], paths[index], parse_error);
             }
             free(full_path);
             return 0;
         }
-        if (program.script_type != ZSCRIPT_WINDOW) {
+        if (program.script_type != (console ? ZSCRIPT_NORMAL : ZSCRIPT_WINDOW) ||
+            (console && program.has_window)) {
             snprintf(error, error_size,
-                     "Window %s '%s' must use zsharp = type.script:window",
-                     names[index], paths[index]);
+                     "%s '%s' must use zsharp = type.script%s",
+                     names[index], paths[index], console ? "" : ":window");
             zsharp_program_free(&program);
             free(full_path);
             return 0;

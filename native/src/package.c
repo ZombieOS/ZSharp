@@ -47,6 +47,8 @@
 #define ADDON_MAX_PID 128u
 #define ADDON_MAX_MANIFEST 256u
 #define SOURCE_ZIP_COMMENT "ZSHARP-UNBYTECODED-1"
+#define PACKAGE_INLINE_READ (4u * 1024u)
+#define PACKAGE_STREAM_READ (64u * 1024u)
 
 typedef struct PackageFile {
     char *relative;
@@ -68,6 +70,7 @@ typedef struct PackageRules {
     ZSharpPackageIgnore ignore;
     ZSharpAttributes attributes;
     unsigned target;
+    int console;
     int source_dependency;
     int universal_source;
 } PackageRules;
@@ -252,20 +255,20 @@ static const char *path_relative_to_root(const char *root, const char *path) {
 
 static int source_excluded_for_target(void *data, const char *path, int directory) {
     const PackageFileScope *scope = data;
-    if (scope->rules->target == 0) return 0;
+    if (scope->rules->target == 0 && !scope->rules->console) return 0;
     const char *relative_path = path_relative_to_root(scope->root, path);
     if (relative_path == NULL) return 0;
     char *relative = copy_text(relative_path);
     if (relative == NULL) return -1;
     for (char *cursor = relative; *cursor != '\0'; cursor++)
         *cursor = normalized_separator(*cursor);
-    int excluded = zsharp_attributes_excludes(&scope->rules->attributes, relative,
-                                              directory, scope->rules->target);
+    int excluded = scope->rules->console ? package_rule_matches(scope->rules, relative, directory)
+        : zsharp_attributes_excludes(&scope->rules->attributes, relative, directory, scope->rules->target);
     for (char *cursor = relative; excluded == 0 && *cursor != '\0'; cursor++) {
         if (*cursor != '/') continue;
         *cursor = '\0';
-        excluded = zsharp_attributes_excludes(&scope->rules->attributes, relative,
-                                               1, scope->rules->target);
+        excluded = scope->rules->console ? package_rule_matches(scope->rules, relative, 1)
+            : zsharp_attributes_excludes(&scope->rules->attributes, relative, 1, scope->rules->target);
         *cursor = '/';
     }
     free(relative);
@@ -359,7 +362,8 @@ static int validate_addon_settings(const ZSharpSettings *settings, char *error, 
         package_error(error, size, "game add-ons require Z# 2 and ZSharp: [2.0.0.0]: or newer");
         return 0;
     }
-    if (settings->has_window || settings->game_start_scene || settings->native_target_count ||
+    if (settings->has_window || settings->console_startup ||
+        settings->game_start_scene || settings->native_target_count ||
         settings->dependency_count || settings->splash_count || settings->has_launch_at_start) {
         package_error(error, size, "game add-ons cannot declare startup, native targets, or dependencies");
         return 0;
@@ -414,9 +418,13 @@ static int is_variant_directory(const char *name) {
 #endif
 }
 
-static int ignored_directory(const char *name) {
+static int ignored_directory(const char *relative, const char *name) {
+    if (strcmp(name, "__pycache__") == 0) return 1;
     if (zsharp_dotenv_name(name)) return 1;
     if (is_variant_directory(name)) return 1;
+    /* Wheel data may contain legitimate directories named "build" or "Packages". */
+    if (strncmp(relative, ".zpip/", 6) == 0)
+        return strcmp(name, ".git") == 0;
 #ifdef _WIN32
     if (_stricmp(name, ".ztemp") == 0 || _stricmp(name, ".zsharp-bytecode") == 0)
         return 1;
@@ -560,7 +568,7 @@ static int collect_files(const char *root, const char *relative,
         int build_rule = !is_directory && preserve_build_rule(rules, relative, entry.cFileName);
         if (strcmp(entry.cFileName, ".") == 0 ||
             strcmp(entry.cFileName, "..") == 0) continue;
-        if (is_directory && ignored_directory(entry.cFileName)) continue;
+        if (is_directory && ignored_directory(relative, entry.cFileName)) continue;
         if (!is_directory && !build_rule &&
             (ignored_file(entry.cFileName) || exclude_native_module(rules, entry.cFileName))) continue;
         if (relative[0] == '\0' && strcmp(entry.cFileName, ".zsharp-dependency-complete") == 0) continue;
@@ -648,7 +656,7 @@ static int collect_files(const char *root, const char *relative,
             }
         }
         if (S_ISDIR(status.st_mode)) {
-            if (!ignored_directory(entry->d_name))
+            if (!ignored_directory(relative, entry->d_name))
                 ok = collect_files(root, child_relative, rules, list, error, error_size);
             free(child_relative);
             free(child_absolute);
@@ -688,6 +696,11 @@ static int collect_package_files(const char *root, const ZSharpSettings *setting
     if (!ok || !require_packaged_file(files, "project.zsettings", error, error_size)) return 0;
     if (settings->has_window && settings->window_startup &&
         !require_packaged_file(files, settings->window_startup, error, error_size)) return 0;
+    /* A console entry can import a dependency on the very first build. Validate
+     * it here after dependency extraction, with build exclusions in effect. */
+    if (settings->console_startup &&
+        (!require_packaged_file(files, settings->console_startup, error, error_size) ||
+         !zsharp_project_validate_settings(settings, root, error, error_size))) return 0;
     if (settings->has_window && settings->window_uninstall &&
         !require_packaged_file(files, settings->window_uninstall, error, error_size)) return 0;
     if (settings->game_start_scene &&
@@ -699,6 +712,7 @@ static int collect_package_files(const char *root, const ZSharpSettings *setting
 
 static int package_rules_load(PackageRules *rules, const char *root,
                               const ZSharpSettings *settings, char *error, size_t error_size) {
+    rules->console = settings->console_startup != NULL;
     if (rules->target == ZSHARP_BUILD_SXR && !settings->xr_allowed) {
         package_error(error, error_size, "SXR packages require XR: true in AllowedDevices");
         return 0;
@@ -1050,7 +1064,9 @@ static int parse_package_import(void *data, const char *path, ZSharpProgram *pro
     int excluded = source_excluded_for_target((void *)cache->scope, path, 0);
     if (excluded != 0) {
         memset(diagnostic, 0, sizeof(*diagnostic));
-        if (excluded > 0)
+        if (excluded > 0 && cache->scope->rules->console)
+            package_error(error, error_size, "required script '%s' is excluded by .zignore", path);
+        else if (excluded > 0)
             package_error(error, error_size, "required script '%s' is excluded by .zattributes for %s", path,
                           cache->scope->rules->target == ZSHARP_BUILD_SXR ? "SXR" : "Android");
         else package_error(error, error_size, "out of memory applying package exclusions");
@@ -1700,6 +1716,7 @@ static int validate_sources(PackageFileList *files,
         const char *absolute = files->items[index].absolute;
         char parse_error[512] = {0};
         int definition = addon_ends_with(relative, ZSHARP_MOD_DEFINITION_EXTENSION);
+        if (strncmp(relative, ".zpip/", 6) == 0) continue;
         if (!definition && !ends_with(relative, ZSHARP_SOURCE_EXTENSION))
             continue;
         if (definition) {
@@ -1900,11 +1917,15 @@ static int append_startup_bytecode(PackageFileList *files,
         ok = 1;
         goto done;
     }
-    free(program.source_name);
-    program.source_name = copy_text(startup_relative);
-    if (program.source_name == NULL) {
-        zsharp_program_free(&program);
-        goto memory_error;
+    /* Console scripts resolve calls to their own private brains by file stem.
+     * Console.Startup already supplies their full project-relative path. */
+    if (!settings->console_startup) {
+        free(program.source_name);
+        program.source_name = copy_text(startup_relative);
+        if (program.source_name == NULL) {
+            zsharp_program_free(&program);
+            goto memory_error;
+        }
     }
     ok = append_program_bytecode(files, &program, settings->project_id,
                                  ZSHARP_PACKAGE_STARTUP_BYTECODE, output_path, error, error_size);
@@ -2421,6 +2442,25 @@ int zsharp_package_check_mod_paths(const char *archive, const char *game_id,
     return matches;
 }
 
+static int package_startup_valid(const ZSharpSettings *settings, ZSharpPackageKind kind,
+                                 unsigned target, char *error, size_t error_size) {
+    if (settings->console_startup && (kind != ZSHARP_PACKAGE_APP || target != 0)) {
+        package_error(error, error_size, "Console requires a desktop app package");
+        return 0;
+    }
+    if (settings->console_startup && !safe_relative_path(settings->console_startup)) {
+        package_error(error, error_size, "Console Startup requires a safe relative script path");
+        return 0;
+    }
+    if (kind == ZSHARP_PACKAGE_APP && !settings->console_startup &&
+        !settings->window_startup && !settings->native_target_count) {
+        package_error(error, error_size,
+                      "app packages require a Window Startup, Console Startup or Native target");
+        return 0;
+    }
+    return 1;
+}
+
 static int create_bytecoded_package(const char *project_path, const char *output_path,
                                      BytecodedBuild build, char *error, size_t error_size) {
     ZSharpPackageKind kind = build.kind;
@@ -2461,17 +2501,9 @@ static int create_bytecoded_package(const char *project_path, const char *output
         return 0;
     }
     if ((addon && !validate_addon_settings(&settings, error, error_size)) ||
-        !zsharp_project_validate_settings(&settings, root, error,
-                                          error_size)) {
-        zsharp_settings_free(&settings);
-        free(root);
-        return 0;
-    }
-    if (kind == ZSHARP_PACKAGE_APP &&
-        ((!settings.has_window || settings.window_startup == NULL) &&
-         settings.native_target_count == 0)) {
-        package_error(error, error_size,
-                      "app packages require a Window Startup entry or Native target");
+        !package_startup_valid(&settings, kind, build.target, error, error_size) ||
+        (!settings.console_startup && !zsharp_project_validate_settings(&settings, root, error,
+                                                                        error_size))) {
         zsharp_settings_free(&settings);
         free(root);
         return 0;
@@ -2524,7 +2556,7 @@ static int create_bytecoded_package(const char *project_path, const char *output
         !append_game_variant(&files, ZSHARP_PACKAGE_ANDROID_VARIANT, build.android_payload,
                              &settings, error, error_size)) goto done;
     if (kind == ZSHARP_PACKAGE_APP && settings.native_target_count == 0)
-        startup_relative = settings.window_startup;
+        startup_relative = settings.console_startup ? settings.console_startup : settings.window_startup;
     qsort(files.items, files.count, sizeof(*files.items), compare_files);
     if (!build.transient && !addon)
         stamp_path = package_stamp_path(&cache, output_path, &files, kind,
@@ -2768,15 +2800,9 @@ static int create_source_zip(const char *project_path,
     cache.scope = &scope;
     previous_cache = zsharp_project_use_source_cache(&cache_scope);
     previous_filter = zsharp_project_use_file_filter(&project_filter);
-    if (!zsharp_project_validate_settings(&settings, root, error,
-                                          error_size)) {
-        goto done;
-    }
-    if (kind == ZSHARP_PACKAGE_APP &&
-        ((!settings.has_window || settings.window_startup == NULL) &&
-         settings.native_target_count == 0)) {
-        package_error(error, error_size,
-                      "app packages require a Window Startup entry or Native target");
+    if (!package_startup_valid(&settings, kind, build_target, error, error_size) ||
+        (!settings.console_startup && !zsharp_project_validate_settings(&settings, root, error,
+                                                                        error_size))) {
         goto done;
     }
     if (!package_rules_load(&rules, root, &settings, error, error_size) ||
@@ -3204,16 +3230,39 @@ static int make_parent_directories(const char *path, char *error,
     return ok;
 }
 
+/* Keep small package reads on a few stack pages. Large reads use bounded
+ * temporary storage and can continue in smaller chunks if allocation fails. */
+static unsigned char *larger_read_buffer(uint64_t size, size_t buffer_count,
+                                         size_t *capacity) {
+    size_t wanted;
+    unsigned char *buffer;
+    if (size <= *capacity) return NULL;
+    wanted = size > PACKAGE_STREAM_READ ? PACKAGE_STREAM_READ : (size_t)size;
+    buffer = (unsigned char *)malloc(wanted * buffer_count);
+    if (buffer != NULL) *capacity = wanted;
+    return buffer;
+}
+
 static int hash_open_package(FILE *file, unsigned char digest[ZSHARP_SHA256_SIZE]) {
     fpos_t position;
     ZSharpSha256 hash;
-    unsigned char buffer[64 * 1024];
+    unsigned char small[2 * PACKAGE_INLINE_READ];
+    unsigned char *large = NULL;
+    unsigned char *buffer = small;
+    size_t capacity = sizeof(small);
     size_t count;
     int ok;
     if (fgetpos(file, &position) != 0 || fseek(file, 0, SEEK_SET) != 0) return 0;
     zsharp_sha256_init(&hash);
-    while ((count = fread(buffer, 1, sizeof(buffer), file)) != 0)
-        zsharp_sha256_update(&hash, buffer, count);
+    count = fread(small, 1, sizeof(small), file);
+    zsharp_sha256_update(&hash, small, count);
+    if (count == sizeof(small)) {
+        large = larger_read_buffer(PACKAGE_STREAM_READ, 1, &capacity);
+        if (large != NULL) buffer = large;
+        while ((count = fread(buffer, 1, capacity, file)) != 0)
+            zsharp_sha256_update(&hash, buffer, count);
+    }
+    free(large);
     ok = !ferror(file);
     if (fsetpos(file, &position) != 0 || !ok) return 0;
     zsharp_sha256_final(&hash, digest);
@@ -3259,20 +3308,23 @@ static int verify_compiled_entry(FILE *package, FILE *cached, FILE *output,
                                 const char *target, uint64_t size,
                                 const unsigned char expected[ZSHARP_SHA256_SIZE],
                                 int verify_hash, int *matches, char *error, size_t error_size) {
-    unsigned char buffer[64 * 1024];
-    unsigned char cached_buffer[64 * 1024];
+    unsigned char small[2 * PACKAGE_INLINE_READ];
+    size_t capacity = PACKAGE_INLINE_READ;
+    unsigned char *large = larger_read_buffer(size, cached != NULL ? 2 : 1, &capacity);
+    unsigned char *buffer = large == NULL ? small : large;
+    unsigned char *cached_buffer = buffer + capacity;
     uint64_t remaining = size;
     unsigned char actual[ZSHARP_SHA256_SIZE];
     ZSharpSha256 hash;
     int same = cached != NULL;
+    int ok = 0;
     if (verify_hash) zsharp_sha256_init(&hash);
     while (remaining > 0) {
-        size_t wanted = remaining > sizeof(buffer) ? sizeof(buffer)
-                                                    : (size_t)remaining;
+        size_t wanted = remaining > capacity ? capacity : (size_t)remaining;
         if (fread(buffer, 1, wanted, package) != wanted ||
             (output != NULL && fwrite(buffer, 1, wanted, output) != wanted)) {
             package_error(error, error_size, "could not read or extract package entry '%s'", target);
-            return 0;
+            goto done;
         }
         if (same && (fread(cached_buffer, 1, wanted, cached) != wanted ||
                      memcmp(buffer, cached_buffer, wanted) != 0)) same = 0;
@@ -3284,12 +3336,15 @@ static int verify_compiled_entry(FILE *package, FILE *cached, FILE *output,
         if (memcmp(actual, expected, ZSHARP_SHA256_SIZE) != 0) {
             package_error(error, error_size,
                           "package entry '%s' failed SHA-256 verification", target);
-            return 0;
+            goto done;
         }
     }
     if (same && (fgetc(cached) != EOF || ferror(cached))) same = 0;
     if (matches != NULL) *matches = same;
-    return 1;
+    ok = 1;
+done:
+    free(large);
+    return ok;
 }
 
 static int write_entry(FILE *package, const char *base, const char *target, uint64_t size,
@@ -3337,19 +3392,22 @@ static int verify_zip_entry(FILE *package, FILE *cached, FILE *output,
                             const char *target, uint32_t size,
                             uint32_t expected_crc, int *matches,
                             char *error, size_t error_size) {
-    unsigned char buffer[64 * 1024];
-    unsigned char cached_buffer[64 * 1024];
+    unsigned char small[2 * PACKAGE_INLINE_READ];
+    size_t capacity = PACKAGE_INLINE_READ;
+    unsigned char *large = larger_read_buffer(size, cached != NULL ? 2 : 1, &capacity);
+    unsigned char *buffer = large == NULL ? small : large;
+    unsigned char *cached_buffer = buffer + capacity;
     uint32_t remaining = size;
     uint32_t actual_crc = 0;
     int same = cached != NULL;
+    int ok = 0;
     while (remaining > 0) {
-        size_t wanted = remaining > sizeof(buffer) ? sizeof(buffer)
-                                                    : (size_t)remaining;
+        size_t wanted = remaining > capacity ? capacity : (size_t)remaining;
         if (fread(buffer, 1, wanted, package) != wanted ||
             (output != NULL && fwrite(buffer, 1, wanted, output) != wanted)) {
             package_error(error, error_size,
                           "unbytecoded package data is truncated");
-            return 0;
+            goto done;
         }
         if (same && (fread(cached_buffer, 1, wanted, cached) != wanted ||
                      memcmp(buffer, cached_buffer, wanted) != 0)) same = 0;
@@ -3360,10 +3418,13 @@ static int verify_zip_entry(FILE *package, FILE *cached, FILE *output,
     if (actual_crc != expected_crc) {
         package_error(error, error_size,
                       "package entry '%s' failed ZIP CRC verification", target);
-        return 0;
+        goto done;
     }
     if (matches != NULL) *matches = same;
-    return 1;
+    ok = 1;
+done:
+    free(large);
+    return ok;
 }
 
 static int write_zip_entry(FILE *package, const char *target, uint32_t size,
@@ -3722,6 +3783,7 @@ static int extract_source_zip(const char *package_path, char **project_root,
         if (strcmp(settings.project_id, info->project_id) != 0 ||
             memcmp(settings.version, info->version,
                    sizeof(info->version)) != 0 ||
+            !package_startup_valid(&settings, info->kind, 0, error, error_size) ||
             !zsharp_project_validate_settings(&settings, root, error,
                                               error_size)) {
             if (error[0] == '\0')
@@ -4256,6 +4318,7 @@ int zsharp_package_extract(const char *package_path, char **project_root,
         if (strcmp(settings.project_id, info->project_id) != 0 ||
             memcmp(settings.version, info->version,
                    sizeof(info->version)) != 0 ||
+            !package_startup_valid(&settings, info->kind, 0, error, error_size) ||
             !zsharp_project_validate_settings(&settings, root, error,
                                               error_size)) {
             if (error[0] == '\0')

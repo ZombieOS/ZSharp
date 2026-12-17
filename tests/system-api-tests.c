@@ -20,6 +20,9 @@ static const char source[] =
     "  text Device = Microphone.getInputDevice:\n"
     "  text Output = Speaker.getOutputDevice:\n"
     "  text Words = Microphone.getInput:\n"
+    "  text Command = Microphone.listen(2500ms):\n"
+    "  text ShortCommand = Microphone.listen(4):\n"
+    "  status Speaking = Speech.isSpeaking:\n"
     "  number Level = Microphone.level:\n"
     "  Microphone.record(\"Recording.wav\", 5s):\n"
     "  Microphone.record(\"Recording2.wav\", 200ms):\n"
@@ -53,7 +56,7 @@ static void check(const ZSharpProgram *program) {
             count++;
         }
     }
-    assert(count == 26);
+    assert(count == 29);
     assert(ZOP_SYSTEM == 73);
 }
 

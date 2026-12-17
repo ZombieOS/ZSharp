@@ -9,6 +9,7 @@
 #define ZSHARP_SETTINGS_FILE "project.zsettings"
 #define ZSHARP_VERSION_PART_COUNT 4
 #define ZSHARP_DEVICE_ANDROID 16u
+#define ZSHARP_CONSOLE_COMMAND_MAX 64
 
 typedef struct ZSharpDependency {
     char *project_id;
@@ -39,6 +40,8 @@ typedef struct ZSharpSettings {
     int has_window;
     char *window_startup;
     char *window_uninstall;
+    char *console_command;
+    char *console_startup;
     char *game_start_scene;
     ZSharpSplash *splashes;
     size_t splash_count;
@@ -53,6 +56,7 @@ typedef struct ZSharpSettings {
 } ZSharpSettings;
 
 void zsharp_settings_init(ZSharpSettings *settings);
+int zsharp_console_command_valid(const char *command);
 int zsharp_settings_host_allowed(const ZSharpSettings *settings, char *error, size_t capacity);
 void zsharp_settings_free(ZSharpSettings *settings);
 

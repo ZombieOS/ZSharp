@@ -6,6 +6,8 @@
 /* All returned paths/identifiers are allocated strings owned by the caller.
  * Paths identify existing PNG files and are absolute. No network is used. */
 char *zsharp_app_icon_default_path(char *error, size_t error_size);
+/* Return the configured default PNG override, if valid. */
+char *zsharp_app_icon_default_override(void);
 char *zsharp_app_icon_resolve(const char *project_root, const char *icon,
                              char *error, size_t error_size);
 /* Project settings Icon > legacy window design icon > embedded official icon.
@@ -14,6 +16,10 @@ char *zsharp_app_icon_for_window(const char *project_root,
                                 const char *project_id,
                                 const char *legacy_icon,
                                 char *error, size_t error_size);
+/* Resolve only the project's settings and legacy window PNG choices. */
+char *zsharp_app_icon_custom_for_window(const char *project_root,
+                                       const char *project_id,
+                                       const char *legacy_icon);
 /* Hub uses "zsharp-hub"; projects use a stable ASCII ID derived from their PID. */
 char *zsharp_app_desktop_id(const char *project_id);
 /* Export this launch's identity to child/hosted runtimes. The icon path must

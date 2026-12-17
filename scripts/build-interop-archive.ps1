@@ -16,6 +16,7 @@ $requiredHelpers = @(
     'csharp/ZSharp.Interop.Worker.runtimeconfig.json',
     'csharp/ZSharp.Interop.dll',
     'python/zsharp_worker.py',
+    'python/zsharp_pip.py',
     'ruby/zsharp.rb',
     'ruby/zsharp_worker.rb',
     'go/go.mod',

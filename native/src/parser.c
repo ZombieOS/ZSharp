@@ -469,11 +469,32 @@ static int has_room_attribute_declaration(Parser *parser) {
     return 0;
 }
 
+/* Match methods only in call position. Window and Path can also name UI
+ * elements, local values and imported modules in existing scripts. */
+static const char *native_call_family(Parser *parser) {
+    const ZSharpToken *token = &parser->current;
+    const char *family = zsharp_token_equals(token, "CLI") ? "CLI" :
+        zsharp_token_equals(token, "Window") ? "Window" :
+        zsharp_token_equals(token, "Path") ? "Path" :
+        zsharp_token_equals(token, "FS") ? "FS" : NULL;
+    ZSharpLexer look = parser->lexer;
+    if (!family || zsharp_lexer_next(&look).type != ZTOKEN_DOT ||
+        zsharp_lexer_next(&look).type != ZTOKEN_IDENTIFIER ||
+        zsharp_lexer_next(&look).type != ZTOKEN_LEFT_PAREN) return NULL;
+    return family;
+}
+
 static int parse_primary(Parser *parser, ZSharpFunction *function) {
     ZSharpToken token = parser->current;
     ZSharpInstruction *instruction;
     size_t syntax_index;
     if (is_dlc_call(parser)) return parse_dlc(parser, function);
+    const char *native_family = native_call_family(parser);
+    if (native_family) {
+        advance_token(parser);
+        return parse_system(parser, function, native_family, 1) &&
+               parse_value_postfix(parser, function);
+    }
     if (is_web_call(parser)) return parse_web(parser, function, 1);
     if(zsharp_token_equals(&parser->current,"Websocket") || zsharp_token_equals(&parser->current,"HTTP"))
         return parse_network(parser,function,1);
@@ -2787,7 +2808,8 @@ static int parse_system(Parser *parser, ZSharpFunction *function,
     size_t i;
     uint32_t count = 0;
     int imported = 0;
-    snprintf(import_path, sizeof(import_path), "ZSharp.%s", family);
+    snprintf(import_path, sizeof(import_path), "ZSharp.%s",
+             !strcmp(family, "FS") || !strcmp(family, "Path") ? "CLI" : family);
     if (parser->member_room != NULL)
         for (i = 0; i < parser->member_room->import_count; i++)
             if (strcmp(parser->member_room->imports[i].path, import_path) == 0)
@@ -2796,14 +2818,15 @@ static int parse_system(Parser *parser, ZSharpFunction *function,
         fail_at(parser, &token, "%s requires import %s()", family, import_path);
         return 0;
     }
-    if (!consume_type(parser, ZTOKEN_DOT, "'.' after the desktop API")) return 0;
-    method = consume_name(parser, "a desktop API operation");
+    if (!consume_type(parser, ZTOKEN_DOT, "'.' after the API name")) return 0;
+    method = consume_name(parser, "an API operation");
     if (method == NULL) return 0;
     snprintf(name, sizeof(name), "%s.%s", family, method);
     free(method);
     operation = zsharp_system_operation(name);
     if (operation == NULL) {
-        fail_at(parser, &token, "unknown desktop API operation '%s'", name);
+        fail_at(parser, &token, "unknown %s API operation '%s'",
+                !strcmp(import_path, "ZSharp.CLI") ? "CLI" : "desktop", name);
         return 0;
     }
     if ((expression && !operation->result) || (!expression && operation->result)) {
@@ -2814,7 +2837,7 @@ static int parse_system(Parser *parser, ZSharpFunction *function,
     }
     if (!operation->property) {
         if (!consume_type(parser, ZTOKEN_LEFT_PAREN,
-                          "'(' after the desktop API operation")) return 0;
+                          "'(' after the API operation")) return 0;
         if (parser->current.type != ZTOKEN_RIGHT_PAREN) {
             do {
                 if (count == operation->maximum_arguments) {
@@ -2836,7 +2859,16 @@ static int parse_system(Parser *parser, ZSharpFunction *function,
                     instruction = emit(parser, function, ZOP_PUSH_NUMBER);
                     if (instruction == NULL || seconds == NULL) { free(seconds); return 0; }
                     instruction->operand = seconds;
-                } else if (!parse_expression(parser, function)) return 0;
+                } else {
+                    if (!parse_expression(parser, function)) return 0;
+                    if (!strcmp(name, "Microphone.listen") && !match_word(parser, "s") &&
+                        match_word(parser, "ms")) {
+                        instruction = emit(parser, function, ZOP_PUSH_NUMBER);
+                        if (instruction == NULL) return 0;
+                        instruction->operand = zsharp_copy_text("1000", 4);
+                        if (instruction->operand == NULL || !emit(parser, function, ZOP_DIVIDE)) return 0;
+                    }
+                }
                 count++;
             } while (match_type(parser, ZTOKEN_COMMA));
         }
@@ -2845,10 +2877,10 @@ static int parse_system(Parser *parser, ZSharpFunction *function,
             return 0;
         }
         if (!consume_type(parser, ZTOKEN_RIGHT_PAREN,
-                          "')' after the desktop API arguments")) return 0;
+                          "')' after the API arguments")) return 0;
     }
     if (!expression && !consume_type(parser, ZTOKEN_COLON,
-                                     "':' after the desktop API statement")) return 0;
+                                     "':' after the API statement")) return 0;
     instruction = emit(parser, function, ZOP_SYSTEM);
     if (instruction == NULL) return 0;
     instruction->operand = zsharp_copy_text(name, strlen(name));
@@ -3169,6 +3201,11 @@ static int parse_mod_feed(Parser *parser, ZSharpFunction *function) {
 }
 
 static int parse_statement_body(Parser *parser, ZSharpFunction *function) {
+    const char *native_family = native_call_family(parser);
+    if (native_family) {
+        advance_token(parser);
+        return parse_system(parser, function, native_family, 0);
+    }
     if (is_mod_call(parser, "feed")) return parse_mod_feed(parser, function);
     if (is_mod_call(parser, "run")) return parse_mod_run(parser, function);
     ZSharpLexer look = parser->lexer;
@@ -4989,7 +5026,16 @@ static int parse_ui_field(Parser *parser, ZSharpUIElement *element) {
         free(name);
         return 0;
     }
-    if (element->type != ZUI_DESIGN &&
+    if (element->type == ZUI_DESIGN && !strcmp(name, "titleBar")) {
+        type = ZUI_PROPERTY_IDENTIFIER;
+        valid = 1;
+    } else if (element->type == ZUI_BUTTON && !strcmp(name, "windowControl")) {
+        type = ZUI_PROPERTY_IDENTIFIER;
+        valid = 1;
+    } else if (element->type != ZUI_DESIGN && !strcmp(name, "draggable")) {
+        type = ZUI_PROPERTY_STATUS;
+        valid = 1;
+    } else if (element->type != ZUI_DESIGN &&
         (strcmp(name, "anchorX") == 0 || strcmp(name, "anchorY") == 0)) {
         type = ZUI_PROPERTY_IDENTIFIER;
         valid = 1;
@@ -5192,6 +5238,11 @@ static int finish_ui_element(Parser *parser, ZSharpUIElement *element) {
         }
     }
     if (element->type == ZUI_DESIGN) {
+        ZSharpUIProperty *bar = find_ui_property(element, "titleBar");
+        if (bar && strcmp(bar->text_value, "custom") && strcmp(bar->text_value, "native")) {
+            fail_at(parser, &parser->current, "titleBar must be custom or native");
+            return 0;
+        }
         return require_ui_field(parser, element, "title");
     }
     if (element->type == ZUI_CONTAINER) return 1;
@@ -5208,6 +5259,18 @@ static int finish_ui_element(Parser *parser, ZSharpUIElement *element) {
         return require_ui_field(parser, element, "content");
     }
     if (element->type == ZUI_BUTTON) {
+        ZSharpUIProperty *role = find_ui_property(element, "windowControl");
+        ZSharpUIProperty *drag = find_ui_property(element, "draggable");
+        if (role && strcmp(role->text_value, "minimize") && strcmp(role->text_value, "maximize") &&
+            strcmp(role->text_value, "toggleMaximize") && strcmp(role->text_value, "restore") &&
+            strcmp(role->text_value, "close")) {
+            fail_at(parser, &parser->current, "windowControl must be minimize, maximize, toggleMaximize, restore or close");
+            return 0;
+        }
+        if (role && drag && drag->status_value) {
+            fail_at(parser, &parser->current, "a windowControl button cannot be draggable");
+            return 0;
+        }
         return require_ui_field(parser, element, "text") &&
                require_ui_field(parser, element, "width") &&
                require_ui_field(parser, element, "height");

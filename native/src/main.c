@@ -3,6 +3,8 @@
 #include "zsharp.h"
 
 #include "bytecode.h"
+#include "cli_fs.h"
+#include "cli_launcher.h"
 #include "compileccpp.h"
 #include "app_icon.h"
 #include "audio_api.h"
@@ -56,6 +58,16 @@ static void prepare_audio_for_run(void) {
 #endif
 }
 
+static void prepare_audio_for_program(const ZSharpProgram *program) {
+#ifdef _WIN32
+    /* Windows window programs initialize audio on their UI thread on demand. */
+    if (program->script_type == ZSCRIPT_WINDOW) return;
+#else
+    (void)program;
+#endif
+    prepare_audio_for_run();
+}
+
 static void finish_audio_for_run(void) {
 #if !defined(__ANDROID__)
     if (package_launch_depth == 0) {
@@ -82,6 +94,7 @@ static void print_help(void) {
     puts("  zsharp check-bytecode <file.zbc>");
     puts("  zsharp compile <file.zsharp|file.zsmod> -o <output.zbc>");
     puts("  zsharp compileccpp <project> \"<source.c>,<source.cpp>,<source.kt>\" [--target SXR]");
+    puts("  zsharp pip <install|list|show|freeze|uninstall> [arguments]  (project Python packages)");
     puts("  zsharp package <app|game> <project> <filename> [--target SXR|Android|universal] [--unbytecode]");
     puts("  zsharp package pack <project> <filename> (source-only dependency)");
     puts("  zsharp package <mod|dlc> <project> <filename>");
@@ -97,6 +110,9 @@ static void print_help(void) {
     puts("  zsharp publish [repository]");
     puts("  zsharp project <project-directory|project.zsettings>");
     puts("  zsharp run <file.zsharp|file.zapp|file.zgame> [options]...");
+    puts("  zsharp run <file.zsharp> [--provider Project=library]... -- [script arguments]...");
+    puts("  zsharp cli install <file.zapp>     register its console command");
+    puts("  zsharp cli uninstall <file.zapp>   remove its registered command");
     puts("  zsharp run <file.zsharp> --headless [--provider Project=library]...");
     puts("  zsharp run-bytecode <file.zbc> [--provider Project=library]...");
     puts("  zsharp call <file.zsharp|file.zbc> Room:Function --result-file <json>");
@@ -575,6 +591,7 @@ static int prepare_run_dependencies(const char *root, int argc, char **argv,
     int option, ok;
     if (!ids) { snprintf(error, error_size, "out of memory"); return 0; }
     for (option = first_option; option + 1 < argc; option++) {
+        if (strcmp(argv[option], "--") == 0) break;
         if (strcmp(argv[option], "--provider") == 0) {
             const char *equal = strchr(argv[++option], '=');
             if (equal) {
@@ -846,27 +863,81 @@ done:
     return ok ? 0 : exit_code;
 }
 
+typedef struct PackageLaunch {
+    const char *path;
+    const char *name;
+    int new_install;
+    ZSharpConsole *console;
+} PackageLaunch;
+
+/* Options are already validated by load_providers. Keep the caller's argv
+ * separate from runtime flags, even when a tool accepts the same flags. */
+static int execute_entry(ZSharpProgram *program, const char *root,
+                         const ZSharpProviderBinding *providers, size_t count,
+                         int argc, char **argv, int first, const PackageLaunch *package,
+                         int *exit_code, char *error, size_t error_size) {
+    prepare_audio_for_program(program);
+    if (package && package->console) {
+        int ok = zsharp_vm_run_console(program, root, providers, count, package->console,
+                                       error, error_size);
+        *exit_code = package->console->exit_code;
+        return ok;
+    }
+    if (program->script_type != ZSCRIPT_NORMAL || package) {
+        return zsharp_vm_run_with_providers(program, root, providers, count, error, error_size);
+    }
+    int start = first;
+    while (start < argc && strcmp(argv[start], "--")) start += 2;
+    if (start < argc) start++;
+    ZSharpConsole console = {0};
+    console.argc = argc - start;
+    char *cwd = zsharp_cli_cwd(error, error_size);
+    if (!cwd) return 0;
+    console.cwd = cwd;
+#ifdef _WIN32
+    char **utf8 = NULL;
+    if (console.argc && !zsharp_cli_windows_args(console.argc, &utf8, error, error_size)) {
+        free(cwd);
+        return 0;
+    }
+    console.argv = (const char *const *)utf8;
+#else
+    console.argv = (const char *const *)(argv + start);
+#endif
+    int ok = zsharp_vm_run_console(program, root, providers, count, &console, error, error_size);
+    *exit_code = console.exit_code;
+#ifdef _WIN32
+    for (int i = 0; i < console.argc; i++) free(utf8[i]);
+    free(utf8);
+#endif
+    free(cwd);
+    return ok;
+}
+
+static void register_package_desktop(const PackageLaunch *package,
+                                     const ZSharpSettings *settings,
+                                     const char *root,
+                                     const ZSharpProgram *program);
+
+static const char *window_design_icon(const ZSharpProgram *program) {
+    if (program == NULL || !program->has_window) return NULL;
+    for (size_t i = 0; i < program->window.element_count; i++) {
+        const ZSharpUIElement *element = &program->window.elements[i];
+        if (element->type != ZUI_DESIGN) continue;
+        for (size_t j = 0; j < element->property_count; j++) {
+            const ZSharpUIProperty *property = &element->properties[j];
+            if (strcmp(property->name, "icon") == 0) return property->text_value;
+        }
+    }
+    return NULL;
+}
+
 static void register_application_icon(const ZSharpSettings *settings,
                                       const char *project_root,
                                       const char *entry_path, int entry_kind,
-                                      const ZSharpProgram *program,
                                       const char *legacy_icon) {
     char *icon;
     char icon_error[512] = {0};
-    size_t index, property_index;
-    if (program != NULL) {
-        for (index = 0; index < program->window.element_count; index++) {
-            const ZSharpUIElement *element = &program->window.elements[index];
-            if (element->type != ZUI_DESIGN) continue;
-            for (property_index = 0; property_index < element->property_count;
-                 property_index++) {
-                const ZSharpUIProperty *property =
-                    &element->properties[property_index];
-                if (strcmp(property->name, "icon") == 0)
-                    legacy_icon = property->text_value;
-            }
-        }
-    }
     icon = zsharp_app_icon_for_window(project_root, settings->project_id,
                                       legacy_icon, icon_error,
                                       sizeof(icon_error));
@@ -883,7 +954,8 @@ static void register_application_icon(const ZSharpSettings *settings,
 }
 
 static int run_source_command(const char *source_path, int argc, char **argv,
-                              int first_option, int force_game, int headless) {
+                              int first_option, int force_game, int headless,
+                              const PackageLaunch *package) {
     ZSharpProgram program = {0};
     ZSharpLoadedProvider *loaded = NULL;
     ZSharpProviderBinding *bindings = NULL;
@@ -961,13 +1033,15 @@ static int run_source_command(const char *source_path, int argc, char **argv,
         fprintf(stderr, "runtime error: out of memory\n");
         return 1;
     }
-    if (!headless && package_launch_depth == 0) {
+    if (package != NULL) {
+        if (!package->console) register_package_desktop(package, &settings, project_root, &program);
+    } else if (!headless) {
         char startup_error[512] = {0};
         if (program.script_type == ZSCRIPT_WINDOW ||
             program.script_type == ZSCRIPT_GAME ||
             program.script_type == ZSCRIPT_LEGACY_GAME)
             register_application_icon(&settings, project_root, source_path,
-                                        ZDESKTOP_APP_SOURCE, &program, NULL);
+                                        ZDESKTOP_APP_SOURCE, window_design_icon(&program));
         if (!zsharp_desktop_apply_startup(&settings, source_path, 0,
                                            startup_error, sizeof(startup_error)))
             fprintf(stderr, "startup warning: %s\n", startup_error);
@@ -981,14 +1055,14 @@ static int run_source_command(const char *source_path, int argc, char **argv,
         fprintf(stderr, "runtime error: %s\n", error);
         return 1;
     }
+    int exit_code = 0;
     zsharp_runtime_report_begin(program.project_id, source_path);
     if (headless) {
         ok = zsharp_vm_run_headless_with_providers(&program, project_root,
             bindings, provider_count, error, sizeof(error));
     } else {
-        prepare_audio_for_run();
-        ok = zsharp_vm_run_with_providers(&program, project_root, bindings,
-                                         provider_count, error, sizeof(error));
+        ok = execute_entry(&program, project_root, bindings, provider_count, argc,
+                           argv, first_option, package, &exit_code, error, sizeof(error));
     }
     zsharp_runtime_report_end(ok ? NULL : error);
     finish_audio_for_run();
@@ -1001,12 +1075,12 @@ static int run_source_command(const char *source_path, int argc, char **argv,
         fprintf(stderr, "runtime error: %s\n", error);
         return 1;
     }
-    return 0;
+    return exit_code;
 }
 
 static int run_bytecode_command(const char *bytecode_path, int argc,
                                 char **argv, int first_option,
-                                int force_game) {
+                                int force_game, const PackageLaunch *package) {
     ZSharpProgram program;
     ZSharpLoadedProvider *loaded = NULL;
     ZSharpProviderBinding *bindings = NULL;
@@ -1060,13 +1134,15 @@ static int run_bytecode_command(const char *bytecode_path, int argc,
         fprintf(stderr, "compile error: %s\n", error);
         return 1;
     }
-    if (package_launch_depth == 0) {
+    if (package != NULL) {
+        if (!package->console) register_package_desktop(package, &settings, project_root, &program);
+    } else {
         char startup_error[512] = {0};
         if (program.script_type == ZSCRIPT_WINDOW ||
             program.script_type == ZSCRIPT_GAME ||
             program.script_type == ZSCRIPT_LEGACY_GAME)
             register_application_icon(&settings, project_root, bytecode_path,
-                                        ZDESKTOP_APP_BYTECODE, &program, NULL);
+                                        ZDESKTOP_APP_BYTECODE, window_design_icon(&program));
         if (!zsharp_desktop_apply_startup(&settings, bytecode_path,
                                           ZDESKTOP_ENTRY_BYTECODE,
                                           startup_error, sizeof(startup_error)))
@@ -1081,10 +1157,10 @@ static int run_bytecode_command(const char *bytecode_path, int argc,
         fprintf(stderr, "runtime error: %s\n", error);
         return 1;
     }
+    int exit_code = 0;
     zsharp_runtime_report_begin(program.project_id, bytecode_path);
-    prepare_audio_for_run();
-    ok = zsharp_vm_run_with_providers(&program, project_root, bindings,
-                                      provider_count, error, sizeof(error));
+    ok = execute_entry(&program, project_root, bindings, provider_count, argc,
+                       argv, first_option, package, &exit_code, error, sizeof(error));
     zsharp_runtime_report_end(ok ? NULL : error);
     finish_audio_for_run();
     unload_providers(loaded, provider_count);
@@ -1096,7 +1172,7 @@ static int run_bytecode_command(const char *bytecode_path, int argc,
         fprintf(stderr, "runtime error: %s\n", error);
         return 1;
     }
-    return 0;
+    return exit_code;
 }
 
 static int project_command(const char *project_path) {
@@ -1259,75 +1335,41 @@ static void show_outdated_version(
     show_hub_message("Outdated Z# Version!", reason);
 }
 
-static char *startup_window_icon(const char *startup_path) {
-    ZSharpProgram program;
-    ZSharpDiagnostic diagnostic;
-    char error[256] = {0};
-    char *result = NULL;
-    size_t element_index;
-    if (!zsharp_project_parse_file(startup_path, &program, &diagnostic,
-                                   error, sizeof(error))) return NULL;
-    if (program.has_window) {
-        for (element_index = 0;
-             element_index < program.window.element_count; element_index++) {
-            ZSharpUIElement *element = &program.window.elements[element_index];
-            size_t property_index;
-            if (element->type != ZUI_DESIGN) continue;
-            for (property_index = 0;
-                 property_index < element->property_count; property_index++) {
-                ZSharpUIProperty *property = &element->properties[property_index];
-                if (strcmp(property->name, "icon") == 0 &&
-                    property->text_value != NULL)
-                    result = zsharp_copy_text(property->text_value,
-                                               strlen(property->text_value));
-            }
-        }
-    }
-    zsharp_program_free(&program);
-    return result;
-}
-
-static void offer_desktop_shortcut(const char *app_name,
-                                   const char *package_path,
-                                   const char *project_root,
-                                   const char *startup_path,
-                                   const char *project_icon) {
-    char answer[32];
+/* Read the design icon from the program we are about to execute. Parsing
+ * the startup source again for the launcher and shortcut is unnecessary,
+ * especially for bytecode packages. The icon is borrowed until we return. */
+static void register_package_desktop(const PackageLaunch *package,
+                                     const ZSharpSettings *settings,
+                                     const char *root,
+                                     const ZSharpProgram *program) {
+    if (getenv("ZSHARP_SKIP_DESKTOP_INTEGRATION") != NULL) return;
+    const char *legacy = settings->icon == NULL ? window_design_icon(program) : NULL;
+    const char *icon = settings->icon != NULL ? settings->icon : legacy;
     char error[512] = {0};
-    char *icon;
-    printf("Add %s to your desktop? [y/N]: ", app_name);
-    fflush(stdout);
-    if (fgets(answer, sizeof(answer), stdin) == NULL ||
-        (strcmp(answer, "y\n") != 0 && strcmp(answer, "y\r\n") != 0 &&
-         strcmp(answer, "yes\n") != 0 && strcmp(answer, "yes\r\n") != 0)) {
-        puts("Desktop shortcut skipped.");
+    register_application_icon(settings, root, package->path, ZDESKTOP_APP_PACKAGE, legacy);
+    if (package->new_install) {
+        char answer[32];
+        if (getenv("ZSHARP_SKIP_ASSOCIATION_INSTALL") == NULL &&
+            !zsharp_desktop_install_associations(error, sizeof(error)))
+            fprintf(stderr, "association warning: %s\n", error);
+        printf("Add %s to your desktop? [y/N]: ", package->name);
+        fflush(stdout);
+        if (fgets(answer, sizeof(answer), stdin) == NULL ||
+            (strcmp(answer, "y\n") && strcmp(answer, "y\r\n") &&
+             strcmp(answer, "yes\n") && strcmp(answer, "yes\r\n"))) {
+            puts("Desktop shortcut skipped.");
+            return;
+        }
+        if (zsharp_desktop_create_shortcut(package->name, package->path, root,
+                                           icon, error, sizeof(error))) {
+            puts("Desktop shortcut created.");
+            return;
+        }
+    } else if (zsharp_desktop_refresh_shortcut(package->name, package->path,
+                                                root, icon, error, sizeof(error))) {
         return;
     }
-    icon = project_icon == NULL
-        ? startup_window_icon(startup_path)
-        : zsharp_copy_text(project_icon, strlen(project_icon));
-    if (!zsharp_desktop_create_shortcut(app_name, package_path, project_root,
-                                        icon, error, sizeof(error)))
-        fprintf(stderr, "shortcut warning: %s\n", error);
-    else
-        puts("Desktop shortcut created.");
-    free(icon);
-}
-
-static void refresh_desktop_shortcut(const char *app_name,
-                                     const char *package_path,
-                                     const char *project_root,
-                                     const char *startup_path,
-                                     const char *project_icon) {
-    char error[512] = {0};
-    char *icon = project_icon == NULL
-        ? startup_window_icon(startup_path)
-        : zsharp_copy_text(project_icon, strlen(project_icon));
-    if (!zsharp_desktop_refresh_shortcut(
-            app_name, package_path, project_root, icon,
-            error, sizeof(error)))
-        fprintf(stderr, "shortcut warning: %s\n", error);
-    free(icon);
+    fprintf(stderr, "shortcut warning: %s\n", error);
 }
 
 static char *find_game_startup_path(const char *project_root, char *error,
@@ -1375,6 +1417,109 @@ static char *find_game_startup_path(const char *project_root, char *error,
     snprintf(error, error_size,
              "the game package has no zsharp = type.script startup script");
     return NULL;
+}
+
+static int register_console(const char *path, const ZSharpSettings *settings, int install) {
+    char error[1024] = {0};
+    int ok = install
+        ? zsharp_cli_install(settings->console_command, settings->project_id, path, error, sizeof(error))
+        : zsharp_cli_uninstall(settings->console_command, settings->project_id, path, error, sizeof(error));
+    if (!ok) {
+        fprintf(stderr, "cli error: %s\n", error);
+        return 1;
+    }
+    if (!install && !zsharp_package_uninstall(path, 0, error, sizeof(error))) {
+        fprintf(stderr, "cli error: command removed, cache cleanup failed: %s\n", error);
+        return 1;
+    }
+    printf("%s command '%s'.\n", install ? "Registered" : "Removed", settings->console_command);
+    return 0;
+}
+
+static int offer_console_install(const char *path, const ZSharpSettings *settings) {
+    char prompt[512];
+    snprintf(prompt, sizeof(prompt),
+             "Register the command '%s' for this account?\n"
+             "Only install tools you trust. They can read and create files as you.",
+             settings->console_command);
+#ifdef _WIN32
+    if (!getenv("ZSHARP_HUB_CONSOLE_ONLY") && !GetConsoleWindow()) {
+        if (MessageBoxA(NULL, prompt, "Z# Console", MB_YESNO | MB_ICONQUESTION |
+                        MB_DEFBUTTON2) != IDYES) return 0;
+        int result = register_console(path, settings, 1);
+        MessageBoxA(NULL, result ? "Could not register this command. Try zsharp cli install in a terminal for details."
+                                 : "Command registered. You can run it from a terminal.",
+                    "Z# Console", MB_OK | (result ? MB_ICONERROR : MB_ICONINFORMATION));
+        return result;
+    }
+#endif
+    char answer[32];
+    printf("%s\nType yes to continue: ", prompt);
+    fflush(stdout);
+    if (!fgets(answer, sizeof(answer), stdin) || (strcmp(answer, "yes\n") && strcmp(answer, "yes\r\n")))
+        return 0;
+    return register_console(path, settings, 1);
+}
+
+enum ConsoleAction { CONSOLE_INSTALL, CONSOLE_UNINSTALL, CONSOLE_LAUNCH };
+
+static int console_package(const char *path, enum ConsoleAction action,
+                           const char *pid, const char *command, int count,
+                           const char *const *args) {
+    ZSharpPackageInfo info = {0};
+    ZSharpSettings settings = {0};
+    int new_install = 0, result = 1;
+    char error[1024] = {0};
+    char *root = NULL, *startup = NULL, *cwd = NULL;
+    if (action == CONSOLE_LAUNCH && !(cwd = zsharp_cli_cwd(error, sizeof(error)))) goto done;
+    if (!zsharp_package_extract(path, &root, &info, &new_install, error, sizeof(error))) goto done;
+    /* Extraction validated the project and startup. Read the metadata again
+     * without compiling the program a second time. */
+    if (!load_project_settings(root, &settings, 0)) goto done;
+    if (info.kind != ZSHARP_PACKAGE_APP || !settings.console_command || !settings.console_startup) {
+        snprintf(error, sizeof(error), "expected a .zapp with a Console entry");
+        goto release;
+    }
+    if (action != CONSOLE_UNINSTALL) {
+        if (!zsharp_settings_host_allowed(&settings, error, sizeof(error))) goto release;
+        if (version_is_newer_than_runtime(settings.zsharp_version)) {
+            snprintf(error, sizeof(error), "this console app requires a newer version of Z#");
+            goto release;
+        }
+    }
+    if (action != CONSOLE_LAUNCH) {
+        result = register_console(path, &settings, action == CONSOLE_INSTALL);
+        goto release;
+    }
+    if (strcmp(command, settings.console_command) || strcmp(pid, settings.project_id)) {
+        snprintf(error, sizeof(error), "registered command does not match this package");
+        goto release;
+    }
+    startup = join_project_path(root, info.source_package ? settings.console_startup
+                                                          : ZSHARP_PACKAGE_STARTUP_BYTECODE);
+    if (!startup) {
+        snprintf(error, sizeof(error), "out of memory");
+        goto release;
+    }
+    ZSharpConsole console = {count, args, cwd, 0, 0};
+    PackageLaunch package = {path, command, 0, &console};
+    result = info.source_package
+        ? run_source_command(startup, 0, NULL, 0, 0, 0, &package)
+        : run_bytecode_command(startup, 0, NULL, 0, 0, &package);
+release:
+    zsharp_settings_free(&settings);
+done:
+    if (*error) fprintf(stderr, "cli error: %s\n", error);
+    zsharp_package_info_free(&info);
+    free(startup);
+    free(root);
+    free(cwd);
+    return result;
+}
+
+static int launch_console_package(const char *path, const char *pid, const char *command,
+                                  int count, const char *const *args) {
+    return console_package(path, CONSOLE_LAUNCH, pid, command, count, args);
 }
 
 static int open_package_command(const char *package_path, int argc,
@@ -1455,6 +1600,18 @@ static int open_package_command(const char *package_path, int argc,
         free(app_name);
         return 1;
     }
+    if (package_kind == ZSHARP_PACKAGE_APP && settings.console_command) {
+        if (argc > first_option) {
+            fprintf(stderr, "Install with 'zsharp cli install <file.zapp>', then run '%s' with your arguments.\n",
+                    settings.console_command);
+            result = 2;
+        } else result = offer_console_install(package_path, &settings);
+        zsharp_settings_free(&settings);
+        zsharp_package_info_free(&info);
+        free(root);
+        free(app_name);
+        return result;
+    }
     if (package_kind == ZSHARP_PACKAGE_APP &&
         ((!settings.has_window || settings.window_startup == NULL) &&
          settings.native_target_count == 0)) {
@@ -1518,26 +1675,8 @@ static int open_package_command(const char *package_path, int argc,
                                               sizeof(registry_error)))
             fprintf(stderr, "Hub warning: %s\n", registry_error);
     }
-    if (getenv("ZSHARP_SKIP_DESKTOP_INTEGRATION") == NULL) {
-        char *legacy_icon = !native_startup && package_kind != ZSHARP_PACKAGE_GAME && settings.icon == NULL
-            ? startup_window_icon(startup) : NULL;
-        register_application_icon(&settings, root, package_path,
-                                    ZDESKTOP_APP_PACKAGE, NULL, legacy_icon);
-        free(legacy_icon);
-        if (new_install) {
-            char association_error[512] = {0};
-            if (getenv("ZSHARP_SKIP_ASSOCIATION_INSTALL") == NULL &&
-                !zsharp_desktop_install_associations(
-                    association_error, sizeof(association_error)))
-                fprintf(stderr, "association warning: %s\n",
-                        association_error);
-            offer_desktop_shortcut(app_name, package_path, root, startup,
-                                   settings.icon);
-        } else {
-            refresh_desktop_shortcut(app_name, package_path, root, startup,
-                                     settings.icon);
-        }
-    }
+    PackageLaunch package = {package_path, app_name, new_install, NULL};
+    if (native_startup) register_package_desktop(&package, &settings, root, NULL);
     {
         char startup_error[512] = {0};
         if (!zsharp_desktop_apply_startup(&settings, package_path, 1,
@@ -1553,9 +1692,14 @@ static int open_package_command(const char *package_path, int argc,
             fprintf(stderr, "terminal warning: %s\n", terminal_error);
     }
     play_started = time(NULL);
+#ifndef _WIN32
     prepare_audio_for_run();
+#endif
     package_launch_depth++;
     if (native_startup) {
+#ifdef _WIN32
+        prepare_audio_for_run();
+#endif
         puts("running native startup");
         zsharp_runtime_report_begin(info.project_id, startup);
         result = run_native_startup(startup, argc, argv, first_option);
@@ -1564,11 +1708,11 @@ static int open_package_command(const char *package_path, int argc,
         puts("running bytecoded startup");
         result = run_bytecode_command(startup_bytecode, argc, argv,
                                       first_option,
-                                      package_kind == ZSHARP_PACKAGE_GAME);
+                                      package_kind == ZSHARP_PACKAGE_GAME, &package);
     } else {
         puts("running unbytecoded source startup");
         result = run_source_command(startup, argc, argv, first_option,
-                                    package_kind == ZSHARP_PACKAGE_GAME, 0);
+                                    package_kind == ZSHARP_PACKAGE_GAME, 0, &package);
     }
     package_launch_depth--;
     finish_audio_for_run();
@@ -1670,6 +1814,33 @@ static int uninstall_package_command(const char *package_path) {
         zsharp_package_info_free(&info);
         return 0;
     }
+    /* A console command owns a separate installed copy. Inspect the verified
+     * settings before deleting the selected archive, after confirmation. */
+    if (info.kind == ZSHARP_PACKAGE_APP) {
+        ZSharpPackageInfo app = {0};
+        char *root = NULL;
+        int installed = 0;
+        if (!zsharp_package_extract(package_path, &root, &app, &installed, error, sizeof(error))) {
+            fprintf(stderr, "uninstall error: %s\n", error);
+            zsharp_package_info_free(&info);
+            return 1;
+        }
+        ZSharpSettings settings;
+        int ok = load_project_settings(root, &settings, 0);
+        if (ok) {
+            if (settings.console_command)
+                ok = zsharp_cli_uninstall(settings.console_command, settings.project_id, package_path,
+                                          error, sizeof(error));
+            zsharp_settings_free(&settings);
+        }
+        free(root);
+        zsharp_package_info_free(&app);
+        if (!ok) {
+            if (*error) fprintf(stderr, "uninstall error: %s\n", error);
+            zsharp_package_info_free(&info);
+            return 1;
+        }
+    }
     if (!zsharp_package_uninstall(package_path, 1, error, sizeof(error))) {
         fprintf(stderr, "uninstall error: %s\n", error);
         zsharp_package_info_free(&info);
@@ -1701,10 +1872,47 @@ static int headless_run_option(int argc, char **argv) {
     return 0;
 }
 
+static int pip_command(int count, char **args) {
+    char python[4096], helper[4096], error[4096] = {0};
+    if (!zsharp_vm_pip_paths(python, sizeof(python), helper, sizeof(helper), error, sizeof(error))) {
+        fprintf(stderr, "pip error: %s\n", error);
+        return 1;
+    }
+    /* Pass arguments directly, including version specifiers containing < and >. */
+    const char **command = calloc((size_t)count + 5, sizeof(*command));
+    if (!command) {
+        fputs("pip error: out of memory\n", stderr);
+        return 1;
+    }
+    command[0] = python;
+    command[1] = "-I";
+    command[2] = "-B";
+    command[3] = helper;
+    for (int i = 0; i < count; ++i) command[i + 4] = args[i];
+    int result = zsharp_run_tool(command, NULL, error, sizeof(error));
+    free(command);
+    if (result == -1) fprintf(stderr, "pip error: cannot find Python interpreter '%s'\n", python);
+    else if (result < 0) fprintf(stderr, "pip error: %s\n", error);
+    return result < 0 ? 1 : result;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
+#endif
+    int launched = zsharp_cli_launcher(argc, argv, launch_console_package);
+    if (launched >= 0) return launched;
+    if (argc > 1 && !strcmp(argv[1], "cli")) {
+        if (argc != 4 || (strcmp(argv[2], "install") && strcmp(argv[2], "uninstall")) ||
+            !strrchr(argv[3], '.') || strcmp(strrchr(argv[3], '.'), ".zapp")) {
+            fputs("usage: zsharp cli <install|uninstall> <file.zapp>\n", stderr);
+            return 2;
+        }
+        return console_package(argv[3], !strcmp(argv[2], "install") ? CONSOLE_INSTALL
+                               : CONSOLE_UNINSTALL, NULL, NULL, 0, NULL);
+    }
+#ifdef _WIN32
     if (argc == 1) {
         DWORD console_processes[2];
         DWORD count = GetConsoleProcessList(console_processes, 2);
@@ -1728,6 +1936,8 @@ int main(int argc, char **argv) {
         }
     }
 #endif
+    if (argc > 1 && strcmp(argv[1], "pip") == 0)
+        return pip_command(argc - 2, argv + 2);
     int headless_option = headless_run_option(argc, argv);
     if (headless_option != 0) {
         if (!has_source_extension(argv[2])) {
@@ -1738,7 +1948,7 @@ int main(int argc, char **argv) {
         /* Treat the remaining arguments exactly as regular run options. */
         memmove(&argv[headless_option], &argv[headless_option + 1],
                 (size_t)(argc - headless_option) * sizeof(*argv));
-        return run_source_command(argv[2], argc - 1, argv, 3, 0, 1);
+        return run_source_command(argv[2], argc - 1, argv, 3, 0, 1, NULL);
     }
     if (!(argc > 1 && (strcmp(argv[1], "associate") == 0 ||
                        strcmp(argv[1], "update") == 0 ||
@@ -1979,14 +2189,14 @@ int main(int argc, char **argv) {
                   stderr);
             return 2;
         }
-        return run_source_command(argv[2], argc, argv, 3, 0, 0);
+        return run_source_command(argv[2], argc, argv, 3, 0, 0, NULL);
     }
     if (strcmp(argv[1], "run-bytecode") == 0) {
         if (argc < 3) {
             fputs("error: use 'zsharp run-bytecode <file.zbc>'\n", stderr);
             return 2;
         }
-        return run_bytecode_command(argv[2], argc, argv, 3, 0);
+        return run_bytecode_command(argv[2], argc, argv, 3, 0, NULL);
     }
     fprintf(stderr, "error: unknown command '%s'\n", argv[1]);
     print_help();

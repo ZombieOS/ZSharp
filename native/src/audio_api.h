@@ -50,7 +50,8 @@ int zsharp_audio_record(const char *project_root, const char *relative_path,
  * 20 ms energy windows, keeps 200 ms before speech onset, and ends after 400 ms
  * of trailing silence. The initial idle wait is at most 5 seconds; seconds is
  * the utterance bound (up to 30 s), not a mandatory fixed recording duration.
- * On success the caller owns the path and must remove it after transcription. */
+ * On success an empty path means no utterance was detected. Otherwise the
+ * caller owns the WAV path and must remove it after transcription. */
 int zsharp_audio_capture_temp(double seconds, ZSharpAudioCancelled cancelled,
                               void *context, char *output_path,
                               size_t output_capacity, char *error,

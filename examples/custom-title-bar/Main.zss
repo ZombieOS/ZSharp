@@ -1,0 +1,9 @@
+.Main Bar { width: 100%; }
+.Main Minimize { border: none; font-size: 18px; }
+.Main Maximize { border: none; font-size: 18px; }
+.Main Close { border: none; font-size: 20px; }
+.Main Minimize:hover { background: #404049; }
+.Main Maximize:hover { background: #404049; }
+.Main Close:hover { background: #C42B42; }
+.Main Inspect { border: none; border-radius: 8px; }
+.Main Inspect:hover { background: #CFC7FF; }

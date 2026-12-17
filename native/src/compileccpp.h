@@ -14,4 +14,9 @@ int zsharp_compile_ccpp_run(const char *const *argv, char *error, size_t error_s
 int zsharp_compile_ccpp_run_in(const char *const *argv, const char *directory,
                               char *error, size_t error_size);
 
+/* A CLI helper reports its own errors. Preserve its exit status, and return
+ * -1 (missing) or -2 (launch/wait failure) if the tool could not run. */
+int zsharp_run_tool(const char *const *argv, const char *directory,
+                    char *error, size_t error_size);
+
 #endif

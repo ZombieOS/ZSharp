@@ -18,6 +18,7 @@ typedef struct ZSharpAudioEndpoint {
     unsigned window_samples;
     unsigned candidate_frames;
     unsigned candidate_gaps;
+    unsigned voice_run;
     double window_squares;
     double noise_floor;
     double candidate_low;

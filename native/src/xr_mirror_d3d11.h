@@ -23,7 +23,7 @@ class XRMirrorBlit {
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
 
 public:
-    explicit XRMirrorBlit(ID3D11Device *device) {
+    XRMirrorBlit(ID3D11Device *device, decltype(&D3DCompile) compile_shader) {
         static constexpr char shader[] = R"(
 Texture2D Eye : register(t0);
 SamplerState EyeSampler : register(s0);
@@ -38,9 +38,9 @@ float4 ps(Vertex input) : SV_Target {
     return float4(Eye.Sample(EyeSampler, input.uv).rgb, 1);
 })";
         Microsoft::WRL::ComPtr<ID3DBlob> vs, ps;
-        if (FAILED(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr,
+        if (FAILED(compile_shader(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr,
                               "vs", "vs_5_0", 0, 0, &vs, nullptr)) ||
-            FAILED(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr,
+            FAILED(compile_shader(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr,
                               "ps", "ps_5_0", 0, 0, &ps, nullptr)) ||
             FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex)) ||
             FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel)))

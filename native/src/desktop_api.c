@@ -20,6 +20,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <tlhelp32.h>
+#include "desktop_paths_windows.h"
 #else
 #include <fcntl.h>
 #include <poll.h>
@@ -189,17 +190,21 @@ static char *desktop_utf8(const WCHAR *value) {
     return out;
 }
 static char *desktop_absolute(const char *path) {
-    WCHAR *wide = desktop_wide(path), resolved[32768];
-    DWORD n = wide ? GetFullPathNameW(wide, 32768, resolved, NULL) : 0;
-    DWORD attributes = n && n < 32768 ? GetFileAttributesW(resolved) : INVALID_FILE_ATTRIBUTES;
+    WCHAR *wide = desktop_wide(path);
+    WCHAR *resolved = windows_absolute_path(wide);
     free(wide);
-    return attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)
+    if (!resolved) return NULL;
+    DWORD attributes = GetFileAttributesW(resolved);
+    char *result = attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)
         ? NULL : desktop_utf8(resolved);
+    free(resolved);
+    return result;
 }
 static char *desktop_executable(void) {
-    WCHAR path[32768];
-    DWORD n = GetModuleFileNameW(NULL, path, 32768);
-    return n && n < 32768 ? desktop_utf8(path) : NULL;
+    WCHAR *path = windows_executable();
+    char *result = path ? desktop_utf8(path) : NULL;
+    free(path);
+    return result;
 }
 #else
 static char *desktop_absolute(const char *path) { return realpath(path, NULL); }

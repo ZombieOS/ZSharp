@@ -10,6 +10,9 @@
 #include "game_runtime.h"
 #include "time_api.h"
 #include "system_ops.h"
+#if !defined(ZSHARP_PLAYER_ONLY) && !defined(__ANDROID__)
+#include "cli_fs.h"
+#endif
 #include "audio_api.h"
 #include "speech_api.h"
 #include "speech_input.h"
@@ -178,6 +181,7 @@ typedef struct RuntimeSpeechService {
 } RuntimeSpeechService;
 
 typedef struct RuntimeModuleCache {
+    ZSharpConsole *console;
 #ifdef ZSHARP_NATIVE_WEB
     ZSharpWebServer *web_server;
     ZSharpWebServer **shared_server;
@@ -190,6 +194,8 @@ typedef struct RuntimeModuleCache {
     RuntimeForeignScope *foreign_scopes;
     size_t foreign_scope_count;
     const ZSharpWindowRuntime *window_runtime;
+    const ZSharpWindowRuntime *window_audio_runtime;
+    int window_audio_on_main;
     const ZSharpActivePlacement *placement;
     ZSharpSettings callback_settings;
     int callback_settings_loaded;
@@ -3383,22 +3389,42 @@ static int load_runtime_module(const char *path, ZSharpProgram *program,
 #endif
 }
 
+static int read_runtime_module(const char *path, ZSharpProgram *program,
+                               char *error, size_t error_size) {
+    ZSharpDiagnostic diagnostic;
+    char load_error[512] = {0};
+    if (load_runtime_module(path, program, &diagnostic,
+                            load_error, sizeof(load_error))) return 1;
+    if (diagnostic.message[0] != '\0')
+        snprintf(error, error_size, "%s:%u:%u: %s", path,
+                 diagnostic.line, diagnostic.column, diagnostic.message);
+    else
+        snprintf(error, error_size, "%s", load_error);
+    return 0;
+}
+
+static ZSharpProgram *find_project_module(RuntimeModuleCache *cache,
+                                          const char *source_path) {
+    for (size_t index = 0; index < cache->module_count; index++)
+        if (strcmp(cache->modules[index].source_path, source_path) == 0)
+            return cache->modules[index].program;
+    return NULL;
+}
+
 static ZSharpProgram *load_project_module_path(
     RuntimeModuleCache *cache, char *source_path, RuntimeHeap *heap,
     const char *project_root, const ZSharpProviderBinding *providers,
-    size_t provider_count, unsigned depth, char *error, size_t error_size) {
-    size_t index;
+    size_t provider_count, unsigned depth, ZSharpProgram *parsed,
+    char *error, size_t error_size) {
     RuntimeModule *resized;
     RuntimeModule *module;
     ZSharpDiagnostic diagnostic;
-    char load_error[512] = {0};
     ZSharpProgram *loaded_program;
     (void)project_root;
-    for (index = 0; index < cache->module_count; index++) {
-        if (strcmp(cache->modules[index].source_path, source_path) == 0) {
-            free(source_path);
-            return cache->modules[index].program;
-        }
+    loaded_program = find_project_module(cache, source_path);
+    if (loaded_program != NULL) {
+        free(source_path);
+        return loaded_program;
     }
     resized = (RuntimeModule *)realloc(
         cache->modules,
@@ -3419,14 +3445,10 @@ static ZSharpProgram *load_project_module_path(
         snprintf(error, error_size, "out of memory");
         return NULL;
     }
-    if (!load_runtime_module(source_path, module->program, &diagnostic,
-                                   load_error, sizeof(load_error))) {
-        if (diagnostic.message[0] != '\0') {
-            snprintf(error, error_size, "%s:%u:%u: %s", source_path,
-                     diagnostic.line, diagnostic.column, diagnostic.message);
-        } else {
-            snprintf(error, error_size, "%s", load_error);
-        }
+    if (parsed != NULL) {
+        *module->program = *parsed;
+        memset(parsed, 0, sizeof(*parsed));
+    } else if (!read_runtime_module(source_path, module->program, error, error_size)) {
         return NULL;
     }
 #ifndef ZSHARP_PLAYER_ONLY
@@ -3461,7 +3483,7 @@ static ZSharpProgram *load_project_module(
     }
     return load_project_module_path(
         cache, source_path, heap, project_root, providers, provider_count,
-        depth, error, error_size);
+        depth, NULL, error, error_size);
 }
 
 static int resolve_room_variable(ZSharpProgram *target_program,
@@ -3500,6 +3522,19 @@ static int resolve_room_variable(ZSharpProgram *target_program,
 }
 
 #include "interop_vm.inc"
+
+int zsharp_vm_pip_paths(char *python, size_t python_size, char *helper,
+                        size_t helper_size, char *error, size_t error_size) {
+    char bridge[4096] = {0};
+    if (!interop_helper("python/zsharp_pip.py", helper, helper_size, error, error_size))
+        return 0;
+    python[0] = '\0';
+    if (!python_runtime_paths(python, python_size, bridge, sizeof(bridge), error, error_size)) {
+        if (!error[0]) snprintf(error, error_size, "Python runtime is not installed");
+        return 0;
+    }
+    return 1;
+}
 
 /* A qualified JSON value starts with Room.Value or File.Room.Value.
  * Only JSON values opt in, leaving other qualified paths unchanged. */
@@ -4230,6 +4265,16 @@ static int system_cancelled(void *context) {
         cache->window_runtime->is_cancelled(cache->window_runtime->state);
 }
 
+static int system_prepare_window_audio(RuntimeModuleCache *cache, char *error,
+                                       size_t error_size) {
+    const ZSharpWindowRuntime *runtime = cache->window_audio_runtime;
+    if (runtime != NULL && runtime->prepare_audio != NULL)
+        return runtime->prepare_audio(runtime->state, error, error_size);
+    /* Constructors before the window opens and Shutdown hooks run on the owner. */
+    if (cache->window_audio_on_main) return zsharp_audio_prepare(error, error_size);
+    return 1;
+}
+
 static int system_python_paths(const char *filename, char *python,
                                 size_t python_size, char *helper,
                                 size_t helper_size, char *error,
@@ -4481,7 +4526,7 @@ static int system_temp_file(char *path, size_t capacity, char *error,
     return 1;
 }
 
-static int system_microphone_input(RuntimeModuleCache *cache, RuntimeHeap *heap,
+static int system_microphone_input(RuntimeModuleCache *cache, RuntimeHeap *heap, double seconds,
                                     RuntimeValue *result, char *error,
                                     size_t error_size) {
     char python[2048], helper[2300], recording[4096] = {0}, output[4096] = {0};
@@ -4496,8 +4541,14 @@ static int system_microphone_input(RuntimeModuleCache *cache, RuntimeHeap *heap,
         !zsharp_speech_input_run(python, helper, preflight, 1, 30000,
                                   system_cancelled, cache, error, error_size)) return 0;
     /* Never open the microphone before checking the offline recognizer/model. */
-    if (!zsharp_audio_capture_temp(30.0, system_cancelled, cache, recording,
+    if (!system_prepare_window_audio(cache, error, error_size) ||
+        !zsharp_audio_capture_temp(seconds, system_cancelled, cache, recording,
                                    sizeof(recording), error, error_size)) return 0;
+    if (recording[0] == '\0') {
+        result->type = ZVALUE_TEXT;
+        result->text = "";
+        return 1;
+    }
     if (!system_temp_file(output, sizeof(output), error, error_size)) goto done;
     transcribe[0] = "transcribe";
     transcribe[1] = recording;
@@ -4527,6 +4578,83 @@ done:
 }
 
 
+static int cli_instruction(const ZSharpSystemOperation *op,
+                           const RuntimeValue *args, RuntimeHeap *heap,
+                           ZSharpConsole *console, RuntimeValue *result,
+                           char *error, size_t error_size) {
+#if defined(ZSHARP_PLAYER_ONLY) || defined(__ANDROID__)
+    (void)op; (void)args; (void)heap; (void)console; (void)result;
+    snprintf(error, error_size, "ZSharp.CLI is unavailable in players");
+    return 0;
+#else
+    if (!console) {
+        snprintf(error, error_size, "%s requires a native console script", op->name);
+        return 0;
+    }
+    result->type = op->result;
+    if (!strcmp(op->name, "CLI.exit")) {
+        int32_t code;
+        if (args[0].type != ZVALUE_NUMBER || !args[0].number_text ||
+            !zsharp_decimal_to_int32(args[0].number_text, &code) || code < 0 || code > 255) {
+            snprintf(error, error_size, "CLI.exit requires an integer from 0 to 255");
+            return 0;
+        }
+        console->exit_code = code;
+        console->exit_requests++;
+        return 1;
+    }
+    if (!strcmp(op->name, "CLI.args")) {
+        ZSharpVariable *array = calloc(1, sizeof(*array));
+        if (!array) goto oom;
+        array->type = ZVALUE_TEXT_ARRAY;
+        array->name = "CLI.args";
+        if (console->argc) {
+            array->text_items = calloc((size_t)console->argc, sizeof(*array->text_items));
+            if (!array->text_items) { free_runtime_array(array); goto oom; }
+        }
+        for (int i = 0; i < console->argc; i++) {
+            const char *arg = console->argv[i];
+            array->text_items[i] = zsharp_copy_text(arg, strlen(arg));
+            if (!array->text_items[i]) { free_runtime_array(array); goto oom; }
+            array->text_item_count++;
+        }
+        result->array = heap_add_array(heap, array);
+        if (!result->array) goto oom;
+        return 1;
+    }
+    if (!strcmp(op->name, "CLI.cwd")) {
+        result->text = console->cwd;
+        return 1;
+    }
+    for (unsigned i = 0; i < op->minimum_arguments; i++) {
+        if (args[i].type != ZVALUE_TEXT) {
+            snprintf(error, error_size, "%s argument %u requires text", op->name, i + 1);
+            return 0;
+        }
+    }
+    if (!strcmp(op->name, "CLI.error")) {
+        if (fprintf(stderr, "%s\n", args[0].text) < 0 || fflush(stderr) != 0) {
+            snprintf(error, error_size, "CLI.error could not write to stderr");
+            return 0;
+        }
+        return 1;
+    }
+    char *text = NULL;
+    int status = 0;
+    if (!zsharp_cli_fs(op->name, console->cwd, args[0].text,
+                       op->minimum_arguments == 2 ? args[1].text : NULL,
+                       &text, &status, error, error_size)) return 0;
+    if (op->result == ZVALUE_TEXT) {
+        result->text = heap_add_text(heap, text);
+        if (!result->text) goto oom;
+    } else result->number = status;
+    return 1;
+oom:
+    snprintf(error, error_size, "out of memory in %s", op->name);
+    return 0;
+#endif
+}
+
 static int system_instruction(const ZSharpInstruction *instruction,
                                const RuntimeValue *arguments, RuntimeHeap *heap,
                                const char *root, RuntimeModuleCache *cache,
@@ -4537,22 +4665,37 @@ static int system_instruction(const ZSharpInstruction *instruction,
     size_t i;
     int desktop_numbers = operation && !strcmp(operation->family, "Desktop") &&
         strcmp(operation->name, "Desktop.typeText") && strcmp(operation->name, "Desktop.sendKeys");
+    int listen = operation && !strcmp(operation->name, "Microphone.listen");
     char *name;
     if (operation == NULL || instruction->argument_count < operation->minimum_arguments ||
         instruction->argument_count > operation->maximum_arguments || instruction->argument_count > 3) {
-        snprintf(error, error_size, "invalid desktop API instruction");
+        snprintf(error, error_size, "invalid system API instruction");
         return 0;
     }
     memset(result, 0, sizeof(*result));
+    if (!strcmp(operation->family, "CLI"))
+        return cli_instruction(operation, arguments, heap, cache->console, result, error, error_size);
+    if (!strcmp(operation->family, "Window")) {
+        const ZSharpWindowRuntime *runtime = cache->window_runtime;
+        int status = 0;
+        if (!runtime || !runtime->window_command) {
+            snprintf(error, error_size, "%s requires a running native desktop window", operation->name);
+            return 0;
+        }
+        if (!runtime->window_command(runtime->state, operation->name + sizeof("Window.") - 1,
+                                     &status, error, error_size)) return 0;
+        result->type = operation->result;
+        result->number = status != 0;
+        return 1;
+    }
     for (i = 0; i < instruction->argument_count; i++) {
-        if (!strcmp(operation->name, "Microphone.record") && i == 1 &&
-            arguments[i].type != ZVALUE_NUMBER) {
-            snprintf(error, error_size, "Microphone.record requires a duration in s or ms");
+        int duration = listen || (!strcmp(operation->name, "Microphone.record") && i == 1);
+        if (duration && arguments[i].type != ZVALUE_NUMBER) {
+            snprintf(error, error_size, "%s requires a numeric duration", operation->name);
             return 0;
         }
         if (arguments[i].type == ZVALUE_TEXT) text[i] = arguments[i].text;
-        else if ((desktop_numbers ||
-                  (!strcmp(operation->name, "Microphone.record") && i == 1)) &&
+        else if ((desktop_numbers || duration) &&
                  arguments[i].type == ZVALUE_NUMBER)
             text[i] = arguments[i].number_text;
         else {
@@ -4571,6 +4714,11 @@ static int system_instruction(const ZSharpInstruction *instruction,
     }
     if (!strcmp(operation->name, "Speech.speak")) {
         ZSharpSpeechService *service = system_speech(cache, root, error, error_size);
+        if (service != NULL && text[0][0] != '\0') {
+            char ignored[512] = {0};
+            /* Playback runs on the speech worker. Preserve asynchronous errors. */
+            (void)system_prepare_window_audio(cache, ignored, sizeof(ignored));
+        }
         return service != NULL && zsharp_speech_speak(service, text[0],
             instruction->argument_count > 1 ? text[1] : "", error, error_size);
     }
@@ -4579,12 +4727,33 @@ static int system_instruction(const ZSharpInstruction *instruction,
         return service != NULL && zsharp_speech_prepare(service, text[0],
             system_cancelled, cache, error, error_size);
     }
+    if (!strcmp(operation->name, "Speech.isSpeaking")) {
+        int active = 0;
+        for (i = 0; i < cache->speech_count; i++) {
+            if (strcmp(cache->speech[i].root, root) == 0 &&
+                !zsharp_speech_poll(cache->speech[i].service, &active, error, error_size)) return 0;
+        }
+        result->type = ZVALUE_STATUS;
+        result->number = active;
+        return 1;
+    }
     if (!strcmp(operation->name, "Microphone.setInputDevice"))
-        return zsharp_audio_select_input(text[0], error, error_size);
+        return system_prepare_window_audio(cache, error, error_size) &&
+            zsharp_audio_select_input(text[0], error, error_size);
     if (!strcmp(operation->name, "Speaker.setOutputDevice"))
-        return zsharp_audio_select_output(text[0], error, error_size);
+        return system_prepare_window_audio(cache, error, error_size) &&
+            zsharp_audio_select_output(text[0], error, error_size);
     if (!strcmp(operation->name, "Microphone.getInput"))
-        return system_microphone_input(cache, heap, result, error, error_size);
+        return system_microphone_input(cache, heap, 30.0, result, error, error_size);
+    if (listen) {
+        char *end = NULL;
+        double seconds = strtod(text[0], &end);
+        if (end == text[0] || *end != '\0' || !isfinite(seconds) || seconds < 0.05 || seconds > 30.0) {
+            snprintf(error, error_size, "Microphone.listen duration must be 0.05..30 seconds");
+            return 0;
+        }
+        return system_microphone_input(cache, heap, seconds, result, error, error_size);
+    }
     if (!strcmp(operation->name, "Microphone.record")) {
         char *end = NULL;
         double seconds = strtod(text[1], &end);
@@ -4592,8 +4761,9 @@ static int system_instruction(const ZSharpInstruction *instruction,
             snprintf(error, error_size, "Microphone.record requires a duration in s or ms");
             return 0;
         }
-        return zsharp_audio_record(root, text[0], seconds, system_cancelled,
-                                   cache, error, error_size);
+        return system_prepare_window_audio(cache, error, error_size) &&
+            zsharp_audio_record(root, text[0], seconds, system_cancelled,
+                                cache, error, error_size);
     }
     if (!strcmp(operation->name, "Microphone.level")) {
         char level[64];
@@ -4606,6 +4776,7 @@ static int system_instruction(const ZSharpInstruction *instruction,
     }
     if (!strcmp(operation->name, "Microphone.getInputDevice") ||
         !strcmp(operation->name, "Speaker.getOutputDevice")) {
+        if (!system_prepare_window_audio(cache, error, error_size)) return 0;
         name = !strcmp(operation->family, "Microphone") ?
             zsharp_audio_selected_input(error, error_size) :
             zsharp_audio_selected_output(error, error_size);
@@ -4656,6 +4827,7 @@ typedef struct WebDispatch {
     const ZSharpProviderBinding *providers;
     size_t count;
     char *root;
+    const ZSharpWindowRuntime *window_audio_runtime;
 } WebDispatch;
 
 static int run_web_handler(void *context, const char *name, ZSharpWebRequest *request,
@@ -4724,6 +4896,7 @@ static int runtime_web_call(RuntimeModuleCache *cache, const char *root,
             dispatch->server = server;
             dispatch->providers = providers;
             dispatch->count = provider_count;
+            dispatch->window_audio_runtime = cache->window_audio_runtime;
             cache->web_dispatch = dispatch;
         }
         ok = zsharp_server_call(server, cache->web_request, root, name, text, count,
@@ -4854,7 +5027,8 @@ static int run_mod_feed(const char *game_id, const char *project_root,
         char *owned_path = path;
         path = NULL;
         definition = load_project_module_path(cache, owned_path, heap, project_root,
-                                              providers, provider_count, depth, error, error_size);
+                                              providers, provider_count, depth, NULL,
+                                              error, error_size);
     }
     if (!definition || !zsharp_mod_definition_valid(definition, error, error_size)) goto done;
     handler = find_function(&definition->rooms[0], feed->name);
@@ -4960,6 +5134,7 @@ static int execute_function(ZSharpProgram *program, ZSharpRoom *room,
     enum { TRY_CONTINUE, TRY_ERROR, TRY_RETURN, TRY_JUMP };
     int action = TRY_CONTINUE, cancelling = 0;
     unsigned cleanup_budget = 10000;
+    unsigned exit_requests = module_cache->console ? module_cache->console->exit_requests : 0;
     InteropVMFrame interop_frame;
     InteropVMFrame *previous_interop_frame;
 
@@ -7713,6 +7888,8 @@ source_dependency_loaded:
                 ok = 0;
                 goto done;
         }
+        if (module_cache->console && module_cache->console->exit_requests != exit_requests)
+            goto done;
         instruction_index++;
     }
     if (function->return_type != ZRETURN_VOID) {
@@ -7724,6 +7901,14 @@ source_dependency_loaded:
     }
 
 done:
+    /* A nested CLI.exit also unwinds typed callers without requiring feed.
+     * Consume it once per frame so finally bodies run to completion. */
+    if (module_cache->console && module_cache->console->exit_requests != exit_requests) {
+        exit_requests = module_cache->console->exit_requests;
+        *did_return = 0;
+        if (error_size) error[0] = 0;
+        ok = 1;
+    }
     error_instruction = instruction_index;
     action = ok ? TRY_RETURN : TRY_ERROR;
 unwind_try:
@@ -7940,6 +8125,7 @@ static int run_web_handler(void *context, const char *name, ZSharpWebRequest *re
         *slot = runtime;
         runtime->cache.shared_server = dispatch->server;
         runtime->cache.web_request = request;
+        runtime->cache.window_audio_runtime = dispatch->window_audio_runtime;
     }
     if (!zsharp_call_target_decode(name, &target, storage, sizeof(storage), error, error_size) ||
         (target.operand && *target.operand) || target.call_outcome) return 0;
@@ -8321,6 +8507,7 @@ typedef struct WindowTask {
     char *source_path;
     char *room_name;
     char *function_name;
+    ZSharpProgram *loaded_program;
     WindowRoomState *room_state;
     ZSharpActivePlacement placement;
     _Atomic int finished;
@@ -8484,10 +8671,17 @@ static void run_window_task(WindowTask *task) {
     memset(&heap, 0, sizeof(heap));
     memset(&module_cache, 0, sizeof(module_cache));
     module_cache.window_runtime = task->runtime;
+    module_cache.window_audio_runtime = task->runtime;
+    module_cache.window_audio_on_main = task->runtime == NULL &&
+        task->context->module_cache->window_audio_on_main;
     if (task->placement.script != NULL) module_cache.placement = &task->placement;
     module_cache.interop_owner = task->context->module_cache;
     if (window_task_cancelled(task)) goto done;
-    if (!load_runtime_module(task->source_path, &program, &diagnostic,
+    if (task->loaded_program != NULL) {
+        program = *task->loaded_program;
+        free(task->loaded_program);
+        task->loaded_program = NULL;
+    } else if (!load_runtime_module(task->source_path, &program, &diagnostic,
                                    parse_error, sizeof(parse_error))) {
         if (diagnostic.message[0] != '\0') {
             snprintf(task->error, sizeof(task->error), "%s:%u:%u: %s",
@@ -8555,23 +8749,31 @@ done:
     heap_free(&heap);
 }
 
-#ifdef _WIN32
-static DWORD WINAPI window_task_entry(LPVOID data) {
-    WindowTask *task = data;
+static void execute_window_task(WindowTask *task) {
+    const ZSharpWindowRuntime *runtime = task->runtime;
     run_window_task(task);
     atomic_store(&task->finished, 1);
+    if (runtime != NULL && runtime->task_finished != NULL)
+        runtime->task_finished(runtime->state);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI window_task_entry(LPVOID data) {
+    execute_window_task(data);
     return 0;
 }
 #else
 static void *window_task_entry(void *data) {
-    WindowTask *task = data;
-    run_window_task(task);
-    atomic_store(&task->finished, 1);
+    execute_window_task(data);
     return NULL;
 }
 #endif
 
 static void free_window_task(WindowTask *task) {
+    if (task->loaded_program != NULL) {
+        zsharp_program_free(task->loaded_program);
+        free(task->loaded_program);
+    }
     free(task->source_path);
     free(task->room_name);
     free(task->function_name);
@@ -8582,6 +8784,7 @@ static int start_window_task_instance(WindowExecutionContext *context,
                              const ZSharpWindowRuntime *runtime,
                              const char *source_path, const char *room_name,
                              const char *function_name, const ZSharpActivePlacement *placement,
+                             ZSharpProgram *loaded_program,
                              char *error,
                              size_t error_size) {
     WindowTask *task;
@@ -8610,6 +8813,16 @@ static int start_window_task_instance(WindowExecutionContext *context,
         free_window_task(task);
         snprintf(error, error_size, "out of memory");
         return 0;
+    }
+    if (loaded_program != NULL) {
+        task->loaded_program = malloc(sizeof(*task->loaded_program));
+        if (task->loaded_program == NULL) {
+            free_window_task(task);
+            snprintf(error, error_size, "out of memory");
+            return 0;
+        }
+        *task->loaded_program = *loaded_program;
+        memset(loaded_program, 0, sizeof(*loaded_program));
     }
     resized = (WindowTask **)realloc(
         context->tasks, (context->task_count + 1) * sizeof(*context->tasks));
@@ -8640,7 +8853,7 @@ static int start_window_task(WindowExecutionContext *context,
                              const char *function_name, char *error,
                              size_t error_size) {
     return start_window_task_instance(context, runtime, source_path, room_name,
-                                      function_name, NULL, error, error_size);
+                                      function_name, NULL, NULL, error, error_size);
 }
 
 static void join_window_task(WindowTask *task) {
@@ -8650,6 +8863,27 @@ static void join_window_task(WindowTask *task) {
 #else
     pthread_join(task->thread, NULL);
 #endif
+}
+
+static void reap_window_tasks(WindowExecutionContext *context) {
+    size_t remaining = 0;
+    for (size_t index = 0; index < context->task_count; index++) {
+        WindowTask *task = context->tasks[index];
+        /* Keep failures for ordered reporting at shutdown. An active placement
+         * keeps its entry even after Start returns so it starts only once. */
+        if (atomic_load(&task->finished) && !task->failed &&
+            (task->placement.script == NULL || window_task_cancelled(task))) {
+            join_window_task(task);
+            free_window_task(task);
+        } else {
+            context->tasks[remaining++] = task;
+        }
+    }
+    context->task_count = remaining;
+    if (remaining == 0) {
+        free(context->tasks);
+        context->tasks = NULL;
+    }
 }
 
 static int execute_project_shutdowns(WindowExecutionContext *context,
@@ -8771,6 +9005,45 @@ static int split_window_target(const char *target, char **storage,
     return 1;
 }
 
+static int needs_startup_module(const ZSharpProgram *program) {
+    if (is_placement_script(program)) return 0;
+    for (size_t r = 0; r < program->room_count; r++) {
+        const ZSharpRoom *room = &program->rooms[r];
+        for (size_t v = 0; v < room->variable_count; v++) {
+            ZSharpValueType type = room->variables[v].type;
+            if (type == ZVALUE_OBJECT || type == ZVALUE_OBJECT_ARRAY) return 1;
+        }
+        for (size_t f = 0; f < room->function_count; f++) {
+            const char *name = room->functions[f].name;
+            if (strcmp(name, ZSHARP_TEXT_INITIALIZER_NAME) == 0 ||
+                strncmp(name, "__zsharp_c_init_", 16) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static ZSharpProgram *load_window_discovery_program(WindowExecutionContext *context,
+                                                     const char *source_path,
+                                                     ZSharpProgram *discovery,
+                                                     char *error, size_t error_size) {
+    ZSharpProgram *program = find_project_module(context->module_cache, source_path);
+    char *owned_path;
+    if (program != NULL) return program;
+    if (!read_runtime_module(source_path, discovery, error, error_size)) return NULL;
+    /* Callback workers load their own executable code and preserve room fields
+     * separately. Only retain startup modules whose initialization may produce
+     * application-owned state or side effects. */
+    if (!needs_startup_module(discovery)) return discovery;
+    owned_path = zsharp_copy_text(source_path, strlen(source_path));
+    if (owned_path == NULL) {
+        snprintf(error, error_size, "out of memory");
+        return NULL;
+    }
+    return load_project_module_path(context->module_cache, owned_path, context->heap,
+        context->project_root, context->providers, context->provider_count, 1,
+        discovery, error, error_size);
+}
+
 static int execute_project_starts(WindowExecutionContext *context,
                                   const ZSharpWindowRuntime *runtime,
                                   char *error, size_t error_size) {
@@ -8781,53 +9054,29 @@ static int execute_project_starts(WindowExecutionContext *context,
                                      error, error_size)) return 0;
     for (source_index = 0; ok && source_index < sources.count;
          source_index++) {
-        char *source_path = sources.items[source_index];
-        const char *task_source_path = NULL;
-        ZSharpProgram *program;
-        size_t room_index, module_index;
-        sources.items[source_index] = NULL;
-        program = load_project_module_path(
-            context->module_cache, source_path, context->heap,
-            context->project_root, context->providers,
-            context->provider_count, 1, error, error_size);
+        const char *source_path = sources.items[source_index];
+        ZSharpProgram discovery = {0};
+        ZSharpProgram *program = load_window_discovery_program(
+            context, source_path, &discovery, error, error_size);
         if (program == NULL) {
             ok = 0;
-            break;
-        }
-        /* The loader consumes source_path, including freeing it on a cache
-           hit. Use its retained canonical module path to identify/start tasks,
-           never the possibly freed incoming allocation. */
-        for (module_index = 0; module_index < context->module_cache->module_count;
-             module_index++)
-            if (context->module_cache->modules[module_index].program == program) {
-                task_source_path = context->module_cache->modules[module_index].source_path;
-                break;
-            }
-        if (task_source_path == NULL) {
-            snprintf(error, error_size, "could not resolve loaded startup module");
-            ok = 0;
-            break;
-        }
-        if (program->script_type == ZSCRIPT_WINDOW || is_placement_script(program)) continue;
-        for (room_index = 0; ok && room_index < program->room_count;
-             room_index++) {
-            ZSharpRoom *room = &program->rooms[room_index];
-            size_t function_index;
-            for (function_index = 0;
-                 function_index < room->function_count; function_index++) {
-                ZSharpFunction *function = &room->functions[function_index];
-                if (strcmp(function->name, "Start") != 0 ||
-                    function->disable_auto_run || function->parameter_count != 0) continue;
-                if (!start_window_task(
-                        context, runtime, task_source_path,
-                        room->qualified_name == NULL ? room->name
-                                                     : room->qualified_name,
-                        function->name, error, error_size)) {
-                    ok = 0;
-                    break;
+        } else if (program->script_type != ZSCRIPT_WINDOW && !is_placement_script(program)) {
+            for (size_t r = 0; ok && r < program->room_count; r++) {
+                const ZSharpRoom *room = &program->rooms[r];
+                for (size_t f = 0; f < room->function_count; f++) {
+                    const ZSharpFunction *function = &room->functions[f];
+                    if (strcmp(function->name, "Start") != 0 ||
+                        function->disable_auto_run || function->parameter_count != 0) continue;
+                    if (!start_window_task(context, runtime, source_path,
+                            room->qualified_name == NULL ? room->name : room->qualified_name,
+                            function->name, error, error_size)) {
+                        ok = 0;
+                        break;
+                    }
                 }
             }
         }
+        zsharp_program_free(&discovery);
     }
     zsharp_project_source_list_free(&sources);
     return ok;
@@ -8857,7 +9106,8 @@ static int start_placement(WindowExecutionContext *context, const ZSharpWindowRu
             goto done;
         }
         programs[source_index] = load_project_module_path(context->module_cache, source_path, context->heap,
-            context->project_root, context->providers, context->provider_count, 1, error, error_size);
+            context->project_root, context->providers, context->provider_count, 1,
+            NULL, error, error_size);
         if (programs[source_index] == NULL) goto done;
     }
     if (!zsharp_project_validate_placement_scripts(attachment, programs, error, error_size)) goto done;
@@ -8872,7 +9122,7 @@ static int start_placement(WindowExecutionContext *context, const ZSharpWindowRu
             if (start == NULL || start->disable_auto_run || start->parameter_count != 0) continue;
             if (!start_window_task_instance(context, runtime, attachment->sources[source_index].script,
                 room->qualified_name != NULL ? room->qualified_name : room->name,
-                start->name, placement, error, error_size)) goto done;
+                start->name, placement, NULL, error, error_size)) goto done;
         }
     }
     ok = 1;
@@ -8920,15 +9170,19 @@ static int execute_window_callback(void *user_data, const char *target,
                                    char *error, size_t error_size) {
     WindowExecutionContext *context = (WindowExecutionContext *)user_data;
     char *storage = NULL;
+    char *source_path = NULL;
     char *parts[4] = {0};
     size_t count = 0;
     const char *file;
     const char *room_name;
     const char *function_name;
+    ZSharpProgram discovery = {0};
     ZSharpProgram *target_program;
     ZSharpRoom *room;
     ZSharpFunction *function;
     int ok;
+    reap_window_tasks(context);
+    if (strcmp(target, ZSHARP_WINDOW_TASKS_REAP) == 0) return 1;
     if (strcmp(target, ZSHARP_WINDOW_PROJECT_STARTS) == 0) {
         return execute_project_starts(context, runtime, error, error_size);
     }
@@ -8963,40 +9217,31 @@ static int execute_window_callback(void *user_data, const char *target,
     file = parts[count - 3];
     room_name = parts[count - 2];
     function_name = parts[count - 1];
-    target_program = load_project_module(
-        context->module_cache, file, context->heap, context->project_root,
-        context->providers, context->provider_count, 1, error, error_size);
-    if (target_program == NULL) {
-        free(storage);
-        return 0;
-    }
+    ok = 0;
+    if (!zsharp_project_find_source(context->project_root, file, &source_path,
+                                    error, error_size)) goto local_done;
+    target_program = load_window_discovery_program(context, source_path,
+        &discovery, error, error_size);
+    if (target_program == NULL) goto local_done;
     room = find_room(target_program, room_name);
     function = room == NULL ? NULL : find_function(room, function_name);
     if (room == NULL || function == NULL) {
         snprintf(error, error_size,
                  "window callback could not resolve '%s'", target);
-        free(storage);
-        return 0;
+        goto local_done;
     }
     if (function->parameter_count != 0) {
         snprintf(error, error_size,
                  "window callback '%s' must not require arguments", target);
-        free(storage);
-        return 0;
+        goto local_done;
     }
-    {
-        char *source_path = NULL;
-        if (!zsharp_project_find_source(context->project_root, file,
-                                        &source_path, error, error_size)) {
-            free(storage);
-            return 0;
-        }
-        ok = start_window_task(
-            context, runtime, source_path,
-            room->qualified_name == NULL ? room->name : room->qualified_name,
-            function->name, error, error_size);
-        free(source_path);
-    }
+    ok = start_window_task_instance(context, runtime, source_path,
+        room->qualified_name == NULL ? room->name : room->qualified_name,
+        function->name, NULL, target_program == &discovery ? &discovery : NULL,
+        error, error_size);
+local_done:
+    zsharp_program_free(&discovery);
+    free(source_path);
     free(storage);
     return ok;
 }
@@ -9004,7 +9249,7 @@ static int execute_window_callback(void *user_data, const char *target,
 static int run_with_providers(
     ZSharpProgram *program, const char *project_root,
     const ZSharpProviderBinding *providers, size_t provider_count,
-    int headless, char *error, size_t error_size) {
+    int headless, ZSharpConsole *console, char *error, size_t error_size) {
     size_t room_index;
     RuntimeHeap heap;
     RuntimeModuleCache module_cache;
@@ -9023,6 +9268,10 @@ static int run_with_providers(
     memset(&heap, 0, sizeof(heap));
     memset(&module_cache, 0, sizeof(module_cache));
     module_cache.headless = headless;
+    module_cache.console = console;
+#ifdef _WIN32
+    module_cache.window_audio_on_main = program->script_type == ZSCRIPT_WINDOW;
+#endif
     if (program->script_type == ZSCRIPT_NORMAL && is_placement_script(program)) {
         snprintf(error, error_size, "placement scripts run when attached to a game scene object");
         return 0;
@@ -9084,10 +9333,12 @@ static int run_with_providers(
                     ok = 0;
                     goto done;
                 }
+                if (console && console->exit_requests) goto done;
             }
         }
     }
-    while (ok && (module_cache.service_count || module_cache.network_count || module_cache.speech ||
+    while (ok && !(console && console->exit_requests) &&
+           (module_cache.service_count || module_cache.network_count || module_cache.speech ||
 #ifdef ZSHARP_NATIVE_WEB
                   module_cache.web_server ||
 #endif
@@ -9128,11 +9379,24 @@ done:
     return ok;
 }
 
+int zsharp_vm_run_console(ZSharpProgram *program, const char *project_root,
+    const ZSharpProviderBinding *providers, size_t provider_count,
+    ZSharpConsole *console, char *error, size_t error_size) {
+    if (!console || program->script_type != ZSCRIPT_NORMAL) {
+        snprintf(error, error_size, "console startup requires a normal Z# script");
+        return 0;
+    }
+    console->exit_requests = 0;
+    console->exit_code = 0;
+    return run_with_providers(program, project_root, providers, provider_count,
+                              0, console, error, error_size);
+}
+
 int zsharp_vm_run_with_providers(
     ZSharpProgram *program, const char *project_root,
     const ZSharpProviderBinding *providers, size_t provider_count,
     char *error, size_t error_size) {
-    return run_with_providers(program, project_root, providers, provider_count, 0, error, error_size);
+    return run_with_providers(program, project_root, providers, provider_count, 0, NULL, error, error_size);
 }
 
 int zsharp_vm_run_headless_with_providers(
@@ -9143,7 +9407,7 @@ int zsharp_vm_run_headless_with_providers(
         snprintf(error, error_size, "headless mode requires a normal Z# script");
         return 0;
     }
-    return run_with_providers(program, project_root, providers, provider_count, 1, error, error_size);
+    return run_with_providers(program, project_root, providers, provider_count, 1, NULL, error, error_size);
 }
 
 int zsharp_vm_run(ZSharpProgram *program, const char *project_root,

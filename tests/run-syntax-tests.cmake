@@ -52,7 +52,8 @@ if(DEFINED TEST_C_PROJECT AND NOT TEST_C_PROJECT STREQUAL "")
         message(FATAL_ERROR "C expression bytecode execution failed: ${c_output}\n${c_error}")
     endif()
 endif()
-set(WINDOW_DIR "${PROJECT_ROOT}/tests/window")
+get_filename_component(WINDOW_DIR "${TEST_OUTPUT}" DIRECTORY)
+file(COPY "${PROJECT_ROOT}/tests/window/" DESTINATION "${WINDOW_DIR}")
 execute_process(COMMAND "${ZSHARP_BIN}" run "${PROJECT_ROOT}/tests/else-if.zsharp"
     RESULT_VARIABLE elseif_result OUTPUT_VARIABLE elseif_output ERROR_VARIABLE elseif_error)
 if(NOT elseif_result EQUAL 0 OR NOT elseif_output MATCHES "SECOND[\r\n]+FIRST[\r\n]+FALLBACK[\r\n]+CONTINUES[\r\n]+CONSOLE SHUTDOWN" OR elseif_output MATCHES "WRONG")
@@ -273,7 +274,7 @@ file(REMOVE_RECURSE "${native_app_project}")
 file(MAKE_DIRECTORY "${native_app_project}/Engine")
 file(COPY_FILE "${ZSHARP_BIN}" "${native_app_project}/Engine/native.exe")
 file(WRITE "${native_app_project}/project.zsettings"
-"zsharp = type.settings\n\nProject: \"Native App\":\nPID: \"native_app\":\nVersion: [1.1.3.1]:\nAuthors: [\"Z# Tests\"]:\nDescription: \"Native startup test.\":\nZSharp: [1.1.3.1]:\n\nDependencies (\n):\n\nNative[JSON] (\n [\n  {\n   \"platform\": \"windows-x86_64\",\n   \"start\": \"Engine/native.exe\"\n  }\n ]\n):\n")
+"zsharp = type.settings\n\nProject: \"Native App\":\nPID: \"native_app\":\nVersion: [1.1.3.1]:\nAuthors: [\"Z# Tests\"]:\nDescription: \"Native startup test.\":\nZSharp: [1.1.3.1]:\n\nDependencies (\n):\n\nNative[JSON] (\n [\n  {\n   \"platform\": \"${TEST_PLATFORM}\",\n   \"start\": \"Engine/native.exe\"\n  }\n ]\n):\n")
 expect_success("native startup packaging" "${PROJECT_ROOT}"
                package app "${native_app_project}" NativeApp)
 execute_process(
@@ -509,7 +510,7 @@ execute_process(
 )
 if(javascript_failure_result EQUAL 0 OR
    NOT javascript_failure_error MATCHES "intentional JavaScript regression failure" OR
-   NOT javascript_failure_error MATCHES "Failure.Failure.Start")
+   NOT javascript_failure_error MATCHES "at Failure[.]Start [(]Failure[.]zsharp:[0-9]+:[0-9]+[)]")
     message(FATAL_ERROR
         "JavaScript diagnostic test failed (${javascript_failure_result})\n"
         "stdout: ${javascript_failure_output}\nstderr: ${javascript_failure_error}")
@@ -543,7 +544,7 @@ execute_process(
 )
 if(lua_failure_result EQUAL 0 OR
    NOT lua_failure_error MATCHES "intentional Lua regression failure" OR
-   NOT lua_failure_error MATCHES "Failure.Failure.Start")
+   NOT lua_failure_error MATCHES "at Failure[.]Start [(]Failure[.]zsharp:[0-9]+:[0-9]+[)]")
     message(FATAL_ERROR
         "Lua diagnostic test failed (${lua_failure_result})\n"
         "stdout: ${lua_failure_output}\nstderr: ${lua_failure_error}")
@@ -673,6 +674,7 @@ if(WIN32)
     )
     if(NOT auto_start_result EQUAL 0 OR
        NOT auto_start_output MATCHES "automatic start ran" OR
+       NOT auto_start_output MATCHES "constructor-only module initialized" OR
        auto_start_output MATCHES "DR start ran")
         message(FATAL_ERROR
             "automatic project Start test failed (${auto_start_result})\n"

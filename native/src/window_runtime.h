@@ -3,12 +3,21 @@
 
 #include "window.h"
 
+int zsharp_window_draggable(const ZSharpWindow *window, const ZSharpUIElement *element);
+
 int zsharp_window_model_set(ZSharpProgram *program, const char *path,
                             ZSharpWindowValueType value_type,
                             const char *text_value, ZSharpUIUnit unit,
                             ZSharpUIElement **element_output,
                             ZSharpUIProperty **property_output,
                             char *error, size_t error_size);
+
+int zsharp_window_model_set_tracked(ZSharpProgram *program, const char *path,
+                                    ZSharpWindowValueType value_type,
+                                    const char *text_value, ZSharpUIUnit unit,
+                                    ZSharpUIElement **element_output,
+                                    ZSharpUIProperty **property_output,
+                                    int *changed, char *error, size_t error_size);
 
 typedef enum ZSharpWindowInputField {
     ZWINDOW_INPUT_CONTENTS = 1,

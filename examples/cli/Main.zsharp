@@ -1,0 +1,33 @@
+zsharp = type.script
+
+noticed room Greeting[] (
+    import ZSharp.CLI():
+
+    noticed brain Start[] (
+        text() Args = CLI.args():
+        text Usage = "Usage: mytool greet <name> [--loud]":
+        if[Args.Length == 1] (
+            if[Args[0] == "--help"] (
+                Print(Usage):
+                CLI.exit(0):
+            ) else ()
+        ) else ()
+        if[Args.Length < 2 or Args.Length > 3] (
+            CLI.error(Usage):
+            CLI.exit(2):
+        ) else ()
+        if[Args[0] != "greet" or Args[1] == ""] (
+            CLI.error(Usage):
+            CLI.exit(2):
+        ) else ()
+        if[Args.Length == 3] (
+            if[Args[2] != "--loud"] (
+                CLI.error("Unknown option: " + Args[2]):
+                CLI.exit(2):
+            ) else ()
+            Print("HELLO, " + Args[1] + "!"):
+        ) else (
+            Print("Hello, " + Args[1] + "."):
+        )
+    )
+)

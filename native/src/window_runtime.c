@@ -1,10 +1,31 @@
 #include "window_runtime.h"
+#include "window_layout.h"
 
 #include "paint.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+int zsharp_window_draggable(const ZSharpWindow *window, const ZSharpUIElement *element) {
+    /* Keep interactive children usable over a draggable background. An
+     * explicit value on the nearest element wins, including draggable: dead. */
+    if (!window || !element) return 0;
+    size_t limit = window->element_count + 1;
+    while (element->type != ZUI_DESIGN) {
+        for (size_t i = 0; i < element->property_count; i++) {
+            const ZSharpUIProperty *p = &element->properties[i];
+            if (!strcmp(p->name, "draggable")) return p->status_value != 0;
+        }
+        if (element->type == ZUI_BUTTON || element->type == ZUI_TEXT_INPUT ||
+            element->type == ZUI_DROPDOWN) return 0;
+        size_t parent = zsharp_window_parent(element);
+        if (!parent || parent >= limit) return 0;
+        element = &window->elements[parent - 1];
+        limit = parent;
+    }
+    return 0;
+}
 
 static const char *source_stem(const char *source, size_t *length) {
     const char *name = source == NULL ? "" : source;
@@ -262,12 +283,12 @@ static const char *type_name(ZSharpUIPropertyType type) {
     }
 }
 
-int zsharp_window_model_set(ZSharpProgram *program, const char *path,
-                            ZSharpWindowValueType value_type,
-                            const char *text_value, ZSharpUIUnit unit,
-                            ZSharpUIElement **element_output,
-                            ZSharpUIProperty **property_output,
-                            char *error, size_t error_size) {
+int zsharp_window_model_set_tracked(ZSharpProgram *program, const char *path,
+                                    ZSharpWindowValueType value_type,
+                                    const char *text_value, ZSharpUIUnit unit,
+                                    ZSharpUIElement **element_output,
+                                    ZSharpUIProperty **property_output,
+                                    int *changed, char *error, size_t error_size) {
     char *copy;
     char *parts[3] = {0};
     size_t count = 1;
@@ -402,6 +423,17 @@ int zsharp_window_model_set(ZSharpProgram *program, const char *path,
             break;
         }
     }
+    if (changed != NULL) {
+        *changed = property == NULL || property->text_value == NULL ||
+            property->unit != unit ||
+            strcmp(property->text_value, text_value == NULL ? "" : text_value) != 0;
+        if (!*changed) {
+            if (element_output != NULL) *element_output = element;
+            if (property_output != NULL) *property_output = property;
+            free(copy);
+            return 1;
+        }
+    }
     if (property == NULL) {
         property = zsharp_ui_element_add_property(element);
         if (property == NULL) {
@@ -433,4 +465,14 @@ int zsharp_window_model_set(ZSharpProgram *program, const char *path,
     if (property_output != NULL) *property_output = property;
     free(copy);
     return 1;
+}
+
+int zsharp_window_model_set(ZSharpProgram *program, const char *path,
+                            ZSharpWindowValueType value_type,
+                            const char *text_value, ZSharpUIUnit unit,
+                            ZSharpUIElement **element_output,
+                            ZSharpUIProperty **property_output,
+                            char *error, size_t error_size) {
+    return zsharp_window_model_set_tracked(program, path, value_type, text_value,
+        unit, element_output, property_output, NULL, error, error_size);
 }

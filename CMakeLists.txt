@@ -71,6 +71,22 @@ file(WRITE "${ZSHARP_GENERATED_INCLUDE}/zsharp_default_icon.h"
 unset(ZSHARP_DEFAULT_ICON_HEX)
 unset(ZSHARP_DEFAULT_ICON_BYTES)
 
+if(WIN32)
+    # Embed pre-sized Windows icon images so the default can bypass PNG decoding.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/assets/zsharp.ico")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/native/assets/zsharp.ico"
+        ZSHARP_WINDOWS_ICON_HEX HEX)
+    string(REGEX REPLACE "(................................)" "\\1\n"
+        ZSHARP_WINDOWS_ICON_HEX "${ZSHARP_WINDOWS_ICON_HEX}")
+    string(REGEX REPLACE "([0-9a-fA-F][0-9a-fA-F])" "0x\\1,"
+        ZSHARP_WINDOWS_ICON_BYTES "${ZSHARP_WINDOWS_ICON_HEX}")
+    file(WRITE "${ZSHARP_GENERATED_INCLUDE}/zsharp_windows_icon.h"
+        "/* Generated from native/assets/zsharp.ico. */\nalignas(4) static const unsigned char zsharp_windows_icon[] = {\n${ZSHARP_WINDOWS_ICON_BYTES}\n};\n")
+    unset(ZSHARP_WINDOWS_ICON_HEX)
+    unset(ZSHARP_WINDOWS_ICON_BYTES)
+endif()
+
 set(QJS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 set(QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(QJS_BUILD_LIBC OFF CACHE BOOL "" FORCE)
@@ -177,6 +193,8 @@ add_executable(zsharp
     native/src/game_projection.c
     native/src/game_vulkan.c
     native/src/main.c
+    native/src/cli_fs.c
+    native/src/cli_launcher.c
     native/src/compileccpp.c
     native/src/compilekotlin.c
     native/src/package.c
@@ -402,6 +420,19 @@ if(ZSHARP_UPDATE_VERSION)
 endif()
 target_include_directories(zsharp_installer PRIVATE native/src)
 zsharp_enable_c23(zsharp)
+if(WIN32)
+    add_executable(zsharp_cli_stub native/src/cli_launcher.c)
+    target_compile_definitions(zsharp_cli_stub PRIVATE ZSHARP_CLI_STUB=1)
+    zsharp_enable_c23(zsharp_cli_stub)
+    target_link_libraries(zsharp_cli_stub PRIVATE shell32)
+    set(cli_stub_header "${CMAKE_CURRENT_BINARY_DIR}/generated-cli/cli_launcher_stub.h")
+    add_custom_command(OUTPUT "${cli_stub_header}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT=$<TARGET_FILE:zsharp_cli_stub>"
+                "-DOUTPUT=${cli_stub_header}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed-cli-stub.cmake"
+        DEPENDS zsharp_cli_stub tools/embed-cli-stub.cmake VERBATIM)
+    target_sources(zsharp PRIVATE "${cli_stub_header}")
+    target_include_directories(zsharp PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated-cli")
+endif()
 zsharp_enable_c23(zsharp_installer)
 target_link_libraries(zsharp PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 target_link_libraries(zsharp PRIVATE zsharp_language_core)
@@ -498,12 +529,7 @@ if(ZSHARP_BUILD_GAME_RUNTIME)
         target_sources(zsharp PRIVATE native/src/game_xr.cpp)
         target_compile_features(zsharp PRIVATE cxx_std_17)
         target_compile_definitions(zsharp PRIVATE ZSHARP_HAS_OPENXR=1)
-        if(MINGW)
-            set(zsharp_d3dcompiler d3dcompiler_47)
-        else()
-            set(zsharp_d3dcompiler d3dcompiler)
-        endif()
-        target_link_libraries(zsharp PRIVATE OpenXR::openxr_loader d3d11 dxgi ${zsharp_d3dcompiler})
+        target_link_libraries(zsharp PRIVATE OpenXR::openxr_loader)
         install(FILES "${openxrsdk_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME OPENXR-LICENSE.txt)
     endif()
     target_compile_definitions(zsharp PRIVATE ZSHARP_HAS_GAME_RUNTIME=1)
@@ -563,8 +589,8 @@ if(APPLE)
 endif()
 
 if(WIN32)
-    target_link_libraries(zsharp PRIVATE user32 gdi32 msimg32 comdlg32 ole32 windowscodecs
-                                            shell32 advapi32 uuid winhttp sapi oleaut32 ws2_32)
+    target_link_libraries(zsharp PRIVATE user32 gdi32 ole32 windowscodecs
+                                            shell32 advapi32 uuid sapi oleaut32 ws2_32)
     target_link_libraries(zsharp_installer PRIVATE winhttp advapi32 user32 shell32)
 endif()
 
@@ -699,7 +725,6 @@ if(BUILD_TESTING)
     if(WIN32 AND TARGET openxr_loader)
         add_executable(zsharp_test_xr_d3d11 tests/xr-d3d11-tests.cpp)
         target_include_directories(zsharp_test_xr_d3d11 PRIVATE native/src)
-        target_link_libraries(zsharp_test_xr_d3d11 PRIVATE d3d11 d3dcompiler)
         add_test(NAME zsharp_xr_d3d11 COMMAND zsharp_test_xr_d3d11)
         # MR/passthrough is deferred; retain the experiment but do not build it.
         # add_executable(zsharp_test_xr_passthrough tests/xr-passthrough-tests.cpp)
@@ -926,6 +951,10 @@ if(BUILD_TESTING)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         if(NOT ANDROID AND NOT CMAKE_CROSSCOMPILING)
+            add_test(NAME zsharp_pip
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/zpip_tests.py"
+                        "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_pip PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
             add_test(NAME zsharp_http_worker
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/http-worker-tests.py"
                         "$<TARGET_FILE:zsharp>")
@@ -939,6 +968,20 @@ if(BUILD_TESTING)
             add_test(NAME zsharp_runtime_locations COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime-location-tests.py" "$<TARGET_FILE:zsharp>")
             set_tests_properties(zsharp_runtime_locations PROPERTIES TIMEOUT 45)
+            add_test(NAME zsharp_cli COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli-tests.py" "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_cli PROPERTIES TIMEOUT 90)
+            add_test(NAME zsharp_window_chrome COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/window-chrome-tests.py" "$<TARGET_FILE:zsharp>")
+            set_tests_properties(zsharp_window_chrome PROPERTIES TIMEOUT 60)
+            if(WIN32)
+                add_executable(zsharp_test_window_chrome tests/window-chrome-win.c)
+                zsharp_enable_c23(zsharp_test_window_chrome)
+                target_link_libraries(zsharp_test_window_chrome PRIVATE user32 psapi)
+                add_test(NAME zsharp_window_chrome_win COMMAND zsharp_test_window_chrome
+                    "$<TARGET_FILE:zsharp>" "${CMAKE_CURRENT_SOURCE_DIR}/examples/custom-title-bar/Main.zsharp")
+                set_tests_properties(zsharp_window_chrome_win PROPERTIES TIMEOUT 30)
+            endif()
             add_test(NAME zsharp_native_web COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-web-tests.py" "$<TARGET_FILE:zsharp>")
             set_tests_properties(zsharp_native_web PROPERTIES TIMEOUT 90)
@@ -1214,12 +1257,32 @@ if(BUILD_TESTING)
     else()
         target_compile_options(zsharp_test_zip PRIVATE -Wall -Wextra -Wpedantic)
     endif()
+    if(WIN32)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+            set(ZSHARP_TEST_PLATFORM "windows-aarch64")
+        else()
+            set(ZSHARP_TEST_PLATFORM "windows-x86_64")
+        endif()
+    elseif(APPLE)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+            set(ZSHARP_TEST_PLATFORM "macos-aarch64")
+        else()
+            set(ZSHARP_TEST_PLATFORM "macos-x86_64")
+        endif()
+    else()
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+            set(ZSHARP_TEST_PLATFORM "linux-aarch64")
+        else()
+            set(ZSHARP_TEST_PLATFORM "linux-x86_64")
+        endif()
+    endif()
     add_test(
         NAME zsharp_syntax_regressions
         COMMAND ${CMAKE_COMMAND}
             "-DZSHARP_BIN=$<TARGET_FILE:zsharp>"
             "-DPROJECT_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
-            "-DTEST_OUTPUT=${CMAKE_CURRENT_SOURCE_DIR}/tests/window/Main.zbc"
+            "-DTEST_PLATFORM=${ZSHARP_TEST_PLATFORM}"
+            "-DTEST_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/window-syntax/Main.zbc"
             "-DTEST_PACKAGE_PROJECT=${CMAKE_CURRENT_BINARY_DIR}/package-project"
             "-DTEST_GAME_PROJECT=${CMAKE_CURRENT_BINARY_DIR}/game-project"
             "-DTEST_3D_GAME_PROJECT=${CMAKE_CURRENT_BINARY_DIR}/game-3d-project"
@@ -1282,25 +1345,6 @@ if(BUILD_TESTING)
     target_link_libraries(zsharp_test_vm_blocking_state PRIVATE Threads::Threads)
     add_test(NAME zsharp_vm_blocking_state COMMAND zsharp_test_vm_blocking_state)
     set_tests_properties(zsharp_vm_blocking_state PROPERTIES TIMEOUT 15)
-    if(WIN32)
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
-            set(ZSHARP_TEST_PLATFORM "windows-aarch64")
-        else()
-            set(ZSHARP_TEST_PLATFORM "windows-x86_64")
-        endif()
-    elseif(APPLE)
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
-            set(ZSHARP_TEST_PLATFORM "macos-aarch64")
-        else()
-            set(ZSHARP_TEST_PLATFORM "macos-x86_64")
-        endif()
-    else()
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
-            set(ZSHARP_TEST_PLATFORM "linux-aarch64")
-        else()
-            set(ZSHARP_TEST_PLATFORM "linux-x86_64")
-        endif()
-    endif()
     add_test(
         NAME zsharp_installer_regressions
         COMMAND ${CMAKE_COMMAND}

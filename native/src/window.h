@@ -65,6 +65,12 @@ typedef struct ZSharpWindowRuntime {
     int (*set_placement_property)(void *state, const ZSharpActivePlacement *placement,
                                   const char *field, ZSharpWindowValueType type, const char *value,
                                   char *error, size_t error_size);
+    int (*prepare_audio)(void *state, char *error, size_t error_size);
+    /* Called on the script thread after task resources have been released. */
+    void (*task_finished)(void *state);
+    /* Commands are scoped to the native window that owns this script task. */
+    int (*window_command)(void *state, const char *operation, int *status,
+                          char *error, size_t error_size);
 } ZSharpWindowRuntime;
 
 typedef int (*ZSharpWindowCallback)(void *user_data, const char *target,
@@ -74,6 +80,7 @@ typedef int (*ZSharpWindowCallback)(void *user_data, const char *target,
 #define ZSHARP_WINDOW_PROJECT_STARTS "@zsharp-project-starts"
 #define ZSHARP_WINDOW_PLACEMENT_STARTS "@zsharp-placement-starts"
 #define ZSHARP_WINDOW_TASKS_STOP "@zsharp-tasks-stop"
+#define ZSHARP_WINDOW_TASKS_REAP "@zsharp-tasks-reap"
 
 int zsharp_window_run(ZSharpProgram *program, const char *project_root,
                       ZSharpWindowCallback callback, void *user_data,

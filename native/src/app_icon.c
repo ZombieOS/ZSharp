@@ -269,11 +269,14 @@ done:
     return ok;
 }
 
+char *zsharp_app_icon_default_override(void) {
+    return candidate_path(".", getenv("ZSHARP_HUB_DEFAULT_ICON"));
+}
+
 char *zsharp_app_icon_default_path(char *error, size_t error_size) {
-    const char *override = getenv("ZSHARP_HUB_DEFAULT_ICON");
     char *path, *directory, *absolute;
     icon_error(error, error_size, "");
-    absolute = candidate_path(".", override);
+    absolute = zsharp_app_icon_default_override();
     if (absolute != NULL) return absolute;
     directory = cache_directory();
     if (directory == NULL || !make_directories(directory)) {
@@ -302,11 +305,10 @@ char *zsharp_app_icon_resolve(const char *root, const char *icon,
     return path != NULL ? path : zsharp_app_icon_default_path(error, error_size);
 }
 
-char *zsharp_app_icon_for_window(const char *root, const char *project_id,
-                                const char *legacy_icon,
-                                char *error, size_t error_size) {
+char *zsharp_app_icon_custom_for_window(const char *root,
+                                       const char *project_id,
+                                       const char *legacy_icon) {
     char *path = NULL;
-    icon_error(error, error_size, "");
     if (root != NULL && project_id != NULL && project_id[0] != '\0' && strcmp(project_id, "zsharp-hub")) {
         ZSharpSettings settings;
         ZSharpDiagnostic diagnostic;
@@ -318,7 +320,15 @@ char *zsharp_app_icon_for_window(const char *root, const char *project_id,
         zsharp_settings_free(&settings);
     }
     if (path != NULL) return path;
-    return zsharp_app_icon_resolve(root, legacy_icon, error, error_size);
+    return candidate_path(root, legacy_icon);
+}
+
+char *zsharp_app_icon_for_window(const char *root, const char *project_id,
+                                const char *legacy_icon,
+                                char *error, size_t error_size) {
+    char *path = zsharp_app_icon_custom_for_window(root, project_id, legacy_icon);
+    icon_error(error, error_size, "");
+    return path != NULL ? path : zsharp_app_icon_default_path(error, error_size);
 }
 
 char *zsharp_app_desktop_id(const char *project_id) {

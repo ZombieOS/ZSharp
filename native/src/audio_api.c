@@ -126,9 +126,17 @@ static void endpoint_window(ZSharpAudioEndpoint *endpoint) {
     double offset = fmax(0.00035, endpoint->noise_floor * 1.65 + 0.00005);
     size_t window_start = endpoint->total_samples - endpoint->window_samples;
     if (endpoint->speaking) {
-        if (rms >= offset) endpoint->last_voice = endpoint->total_samples;
-        else endpoint_noise(endpoint, rms);
-        if (endpoint->total_samples - endpoint->last_voice >= AUDIO_RATE * 4u / 10u)
+        /* Require a sustained return of energy before a transient can extend
+         * an utterance. A window or two of clatter is still a speech pause. */
+        if (rms >= offset) {
+            if (endpoint->voice_run < 3) endpoint->voice_run++;
+            if (endpoint->voice_run == 3) endpoint->last_voice = endpoint->total_samples;
+        } else {
+            endpoint->voice_run = 0;
+            endpoint_noise(endpoint, rms);
+        }
+        if (!endpoint->voice_run &&
+            endpoint->total_samples - endpoint->last_voice >= AUDIO_RATE * 4u / 10u)
             endpoint->done = 1;
     } else if (rms >= onset) {
         if (endpoint->candidate_frames == 0) {
@@ -139,10 +147,11 @@ static void endpoint_window(ZSharpAudioEndpoint *endpoint) {
         if (rms > endpoint->candidate_high) endpoint->candidate_high = rms;
         endpoint->candidate_frames++;
         endpoint->candidate_gaps = 0;
+        if (endpoint->voice_run < 3) endpoint->voice_run++;
         /* Require 100 ms of above-floor energy and an evolving envelope.
          * A constant fan/hum present when recording opens must not count as
          * speech merely because it exceeds a fixed absolute threshold. */
-        if (endpoint->candidate_frames >= 5 &&
+        if (endpoint->candidate_frames >= 5 && endpoint->voice_run == 3 &&
             endpoint->candidate_high >= endpoint->candidate_low * 1.25) {
             endpoint->speaking = 1;
             endpoint->capture_start = endpoint->candidate_start > AUDIO_RATE / 5u
@@ -153,6 +162,7 @@ static void endpoint_window(ZSharpAudioEndpoint *endpoint) {
             endpoint->candidate_frames = 0;
         }
     } else {
+        endpoint->voice_run = 0;
         endpoint_noise(endpoint, rms);
         if (++endpoint->candidate_gaps >= 3) endpoint->candidate_frames = 0;
     }
@@ -800,7 +810,11 @@ static int record_to_destination(AudioDestination *destination, double seconds,
         audio_error(error, error_size,
             "the microphone stalled before the speech recording completed"); goto done;
     }
-    if (utterance && endpoint.speaking) first = endpoint.capture_start;
+    if (utterance && !endpoint.speaking) {
+        result = 2; /* The device supplied audio, but no utterance was detected. */
+        goto done;
+    }
+    if (utterance) first = endpoint.capture_start;
     /* Close the capture device before disk I/O/transcription. */
     SDL_DestroyAudioStream(stream); stream = NULL;
     result = destination_write_wav(destination, samples + first, count - first,
@@ -1159,11 +1173,12 @@ int zsharp_audio_capture_temp(double seconds, ZSharpAudioCancelled cancelled,
         result = 0;
     }
 #endif
-    if (record_mode_path(path, seconds, 1, cancelled, context, error, error_size)) {
+    result = record_mode_path(path, seconds, 1, cancelled, context, error, error_size);
+    if (result == 1) {
         size_t length = strlen(path) + 1;
-        if (length <= output_capacity) {memcpy(output_path, path, length); result = 1;}
-        else audio_error(error, error_size, "speech recording temporary path exceeds the output buffer");
+        if (length <= output_capacity) memcpy(output_path, path, length);
+        else result = audio_error(error, error_size, "speech recording temporary path exceeds the output buffer");
     }
-    if (!result) audio_remove_file(path);
-    free(path); return result;
+    if (output_path[0] == '\0') audio_remove_file(path);
+    free(path); return result != 0;
 }

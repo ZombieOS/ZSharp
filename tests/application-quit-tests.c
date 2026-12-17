@@ -155,15 +155,30 @@ static void roundtrip(const char *path, ZSharpProgram *program, unsigned minor) 
         FILE *file = fopen(path, "r+b");
         assert(file != NULL);
         assert(fseek(file, 6, SEEK_SET) == 0);
-        assert(fgetc(file) == 30 && fgetc(file) == 0);
-        if (minor != 30) {
-            /* This fixture has no JSON schemas, multiplayer operations, or
-               room attributes, so its legacy envelopes differ only in the header. */
+        assert(fgetc(file) == 34 && fgetc(file) == 0);
+        if (minor < 34) {
+            /* This single-function fixture uses no version-specific fields.
+               Remove the 0.34 source map before changing the legacy header.
+               ZSL1, path length and bytes, line, count, then three u32s per location. */
+            const long map_size = 16L + (program->source_path ? (long)strlen(program->source_path) : 0L)
+                                  + 12L * (long)before->location_count;
             const long hash_offset = 12L +
                 (long)strlen("application_quit_tests") + ZSHARP_SHA256_SIZE;
-            assert(minor >= 23 && minor <= 29);
-            assert(fseek(file, 6, SEEK_SET) == 0);
-            assert(fputc((int)minor, file) != EOF && fputc(0, file) != EOF);
+            char magic[4];
+            assert(minor >= 23 && fseek(file, -map_size, SEEK_END) == 0);
+            long body_size = ftell(file);
+            assert(body_size >= hash_offset + (long)sizeof(hash));
+            assert(fread(magic, 1, sizeof(magic), file) == sizeof(magic));
+            assert(!memcmp(magic, "ZSL1", sizeof(magic)));
+            unsigned char *body = malloc((size_t)body_size);
+            assert(body != NULL && fseek(file, 0, SEEK_SET) == 0);
+            assert(fread(body, 1, (size_t)body_size, file) == (size_t)body_size);
+            assert(fclose(file) == 0);
+            body[6] = (unsigned char)minor;
+            file = fopen(path, "wb");
+            assert(file != NULL);
+            assert(fwrite(body, 1, (size_t)body_size, file) == (size_t)body_size);
+            free(body);
             assert(fclose(file) == 0);
             assert(zsharp_sha256_file_except(path, hash_offset, sizeof(hash), hash));
             file = fopen(path, "r+b");
@@ -180,6 +195,7 @@ static void roundtrip(const char *path, ZSharpProgram *program, unsigned minor) 
     assert(remove(path) == 0);
     after = startup(&read);
     assert(before->instruction_count == after->instruction_count);
+    assert(after->location_count == (minor == 34 ? before->location_count : 0));
     assert(!strcmp(read.project_id, "application_quit_tests"));
     assert(!memcmp(read.project_identity, identity, sizeof(identity)));
     assert(!memcmp(read.build_hash, hash, sizeof(hash)));
@@ -199,13 +215,11 @@ static void test_bytecode_contract(const char *path) {
     ZSharpFunction *function;
     size_t old_count;
     mode_program("Application.Quit(\"regular\"): Print(\"after regular\"):", &program);
-    roundtrip(path, &program, 30);
-    roundtrip(path, &program, 29);
-    roundtrip(path, &program, 28);
-    roundtrip(path, &program, 27);
-    roundtrip(path, &program, 26);
+    for (unsigned minor = 26; minor <= 34; minor++)
+        roundtrip(path, &program, minor);
     zsharp_program_free(&program);
     mode_program("Application.Quit(\"tray\"): Print(\"after tray\"):", &program);
+    roundtrip(path, &program, 34);
     roundtrip(path, &program, 29);
     zsharp_program_free(&program);
 
@@ -220,13 +234,8 @@ static void test_bytecode_contract(const char *path) {
             old_count * sizeof(function->instructions[0]));
     memset(&function->instructions[0], 0, sizeof(function->instructions[0]));
     function->instructions[0].op = ZOP_APPLICATION_QUIT;
-    roundtrip(path, &program, 29);
-    roundtrip(path, &program, 28);
-    roundtrip(path, &program, 27);
-    roundtrip(path, &program, 26);
-    roundtrip(path, &program, 25);
-    roundtrip(path, &program, 24);
-    roundtrip(path, &program, 23);
+    for (unsigned minor = 23; minor <= 34; minor++)
+        roundtrip(path, &program, minor);
     assert(function->instructions[0].op == 60);
     assert(function->instructions[1].op == ZOP_PUSH_TEXT);
     zsharp_program_free(&program);

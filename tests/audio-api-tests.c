@@ -38,6 +38,16 @@ static void endpoint_signal(int16_t *samples, size_t frames, double amplitude,
     }
 }
 
+static void endpoint_clatter(int16_t *samples, size_t frames) {
+    size_t index;
+    for (index = 0; index < frames; index++) {
+        double decay = 0.18 * exp(-5.0 * (double)index / (double)frames);
+        double phase = (double)index * 6.283185307179586 / 16000.0;
+        samples[index] = (int16_t)(32767.0 * decay *
+            (0.65 * sin(1350.0 * phase) + 0.35 * sin(2210.0 * phase)));
+    }
+}
+
 static void endpoint_tests(void) {
     const size_t rate = 16000;
     int16_t *samples = (int16_t *)calloc(rate * 36, sizeof(*samples));
@@ -78,6 +88,21 @@ static void endpoint_tests(void) {
     zsharp_audio_endpoint_init(&endpoint, rate * 30);
     used = zsharp_audio_endpoint_feed(&endpoint, samples, rate * 4);
     assert(endpoint.speaking && endpoint.done == 1 && used == rate * 24 / 10);
+    /* Several brief clinks close together still do not start an utterance. */
+    memset(samples, 0, rate * 36 * sizeof(*samples));
+    for (size_t clink = 0; clink < 8; clink++)
+        endpoint_clatter(samples + rate / 2 + clink * rate * 8 / 100, rate * 4 / 100);
+    zsharp_audio_endpoint_init(&endpoint, rate * 30);
+    used = zsharp_audio_endpoint_feed(&endpoint, samples, rate * 6);
+    assert(!endpoint.speaking && endpoint.done == 2 && used == rate * 5);
+    /* A loud bowl/utensil clink in the trailing pause does not hold it open. */
+    memset(samples, 0, rate * 36 * sizeof(*samples));
+    endpoint_signal(samples + rate / 2, rate, 0.003, 1);
+    endpoint_clatter(samples + rate * 160 / 100, rate * 4 / 100);
+    endpoint_clatter(samples + rate * 184 / 100, rate * 4 / 100);
+    zsharp_audio_endpoint_init(&endpoint, rate * 30);
+    used = zsharp_audio_endpoint_feed(&endpoint, samples, rate * 3);
+    assert(endpoint.speaking && endpoint.done == 1 && used == rate * 19 / 10);
     /* No speech is bounded at five seconds rather than a busy retry loop. */
     memset(samples, 0, rate * 36 * sizeof(*samples));
     zsharp_audio_endpoint_init(&endpoint, rate * 30);
@@ -98,6 +123,12 @@ static void endpoint_tests(void) {
     memset(samples, 0, rate * sizeof(*samples));
     used = zsharp_audio_endpoint_feed(&endpoint, samples, rate);
     assert(endpoint.done == 2 && used == rate / 20);
+    /* The caller's shorter utterance cap also bounds sustained loud input. */
+    endpoint_signal(samples + rate / 2, rate * 4, 0.024, 1);
+    zsharp_audio_endpoint_init(&endpoint, rate * 2);
+    used = zsharp_audio_endpoint_feed(&endpoint, samples, rate * 5);
+    assert(endpoint.speaking && endpoint.done == 3);
+    assert(used - endpoint.capture_start == rate * 2);
     free(samples);
 }
 

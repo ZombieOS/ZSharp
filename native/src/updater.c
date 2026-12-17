@@ -329,6 +329,49 @@ static WCHAR *wide_text(const char *text) {
     return result;
 }
 
+/* Windows runs the update agent separately. Keep WinHTTP out of ordinary
+ * app processes. Each synchronous operation owns its module reference. */
+typedef struct UpdateHttp {
+    HMODULE library;
+    typeof(&WinHttpOpen) Open;
+    typeof(&WinHttpSetTimeouts) SetTimeouts;
+    typeof(&WinHttpConnect) Connect;
+    typeof(&WinHttpOpenRequest) OpenRequest;
+    typeof(&WinHttpSendRequest) SendRequest;
+    typeof(&WinHttpReceiveResponse) ReceiveResponse;
+    typeof(&WinHttpQueryHeaders) QueryHeaders;
+    typeof(&WinHttpQueryDataAvailable) QueryDataAvailable;
+    typeof(&WinHttpReadData) ReadData;
+    typeof(&WinHttpCloseHandle) CloseHandle;
+    typeof(&WinHttpCrackUrl) CrackUrl;
+} UpdateHttp;
+
+static int load_update_http(UpdateHttp *http) {
+    http->library = LoadLibraryExW(L"winhttp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!http->library) return 0;
+#define RESOLVE(name) do { \
+    http->name = (typeof(http->name))GetProcAddress(http->library, "WinHttp" #name); \
+    if (!http->name) goto missing; \
+} while (0)
+    RESOLVE(Open);
+    RESOLVE(SetTimeouts);
+    RESOLVE(Connect);
+    RESOLVE(OpenRequest);
+    RESOLVE(SendRequest);
+    RESOLVE(ReceiveResponse);
+    RESOLVE(QueryHeaders);
+    RESOLVE(QueryDataAvailable);
+    RESOLVE(ReadData);
+    RESOLVE(CloseHandle);
+    RESOLVE(CrackUrl);
+#undef RESOLVE
+    return 1;
+missing:
+    FreeLibrary(http->library);
+    http->library = NULL;
+    return 0;
+}
+
 static int fetch_latest_version(ZSharpUpdateRelease *release, int beta) {
     HINTERNET session = NULL;
     HINTERNET connection = NULL;
@@ -344,24 +387,26 @@ static int fetch_latest_version(ZSharpUpdateRelease *release, int beta) {
     if (swprintf(path, sizeof(path) / sizeof(path[0]),
                  beta ? L"/beta.js?v=%hs-windows"
                       : L"/update.js?v=%hs-windows", installed) < 0) return 0;
-    session = WinHttpOpen(L"ZSharp Update Agent/1.0",
+    UpdateHttp http;
+    if (!load_update_http(&http)) return 0;
+    session = http.Open(L"ZSharp Update Agent/1.0",
                           WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                           WINHTTP_NO_PROXY_NAME,
                           WINHTTP_NO_PROXY_BYPASS, 0);
     if (session == NULL) goto done;
-    WinHttpSetTimeouts(session, 5000, 5000, 10000, 10000);
-    connection = WinHttpConnect(session, L"zsharp.zombieos.com",
+    http.SetTimeouts(session, 5000, 5000, 10000, 10000);
+    connection = http.Connect(session, L"zsharp.zombieos.com",
                                 INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (connection == NULL) goto done;
-    request = WinHttpOpenRequest(connection, L"GET", path, NULL,
+    request = http.OpenRequest(connection, L"GET", path, NULL,
                                  WINHTTP_NO_REFERER,
                                  WINHTTP_DEFAULT_ACCEPT_TYPES,
                                  WINHTTP_FLAG_SECURE);
     if (request == NULL ||
-        !WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+        !http.SendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request, NULL) ||
-        !WinHttpQueryHeaders(request,
+        !http.ReceiveResponse(request, NULL) ||
+        !http.QueryHeaders(request,
                             WINHTTP_QUERY_STATUS_CODE |
                                 WINHTTP_QUERY_FLAG_NUMBER,
                             WINHTTP_HEADER_NAME_BY_INDEX, &status,
@@ -374,14 +419,14 @@ static int fetch_latest_version(ZSharpUpdateRelease *release, int beta) {
         DWORD available = 0;
         DWORD read = 0;
         char *grown;
-        if (!WinHttpQueryDataAvailable(request, &available)) goto done;
+        if (!http.QueryDataAvailable(request, &available)) goto done;
         if (available == 0) break;
         if (length + (size_t)available > ZSHARP_UPDATE_MANIFEST_LIMIT)
             goto done;
         grown = (char *)realloc(manifest, length + (size_t)available + 1);
         if (grown == NULL) goto done;
         manifest = grown;
-        if (!WinHttpReadData(request, manifest + length, available, &read) ||
+        if (!http.ReadData(request, manifest + length, available, &read) ||
             read == 0) goto done;
         length += (size_t)read;
         manifest[length] = '\0';
@@ -389,9 +434,10 @@ static int fetch_latest_version(ZSharpUpdateRelease *release, int beta) {
     ok = zsharp_update_release(manifest, release);
 done:
     free(manifest);
-    if (request != NULL) WinHttpCloseHandle(request);
-    if (connection != NULL) WinHttpCloseHandle(connection);
-    if (session != NULL) WinHttpCloseHandle(session);
+    if (request != NULL) http.CloseHandle(request);
+    if (connection != NULL) http.CloseHandle(connection);
+    if (session != NULL) http.CloseHandle(session);
+    if (http.library != NULL) FreeLibrary(http.library);
     return ok;
 }
 
@@ -740,14 +786,15 @@ int zsharp_update_download_component(const char *url, const char *destination,
     DWORD status_size = sizeof(status);
     size_t total = 0;
     int ok = 0;
-    if (wide_url == NULL) goto done;
+    UpdateHttp http = {0};
+    if (wide_url == NULL || !load_update_http(&http)) goto done;
     memset(&parts, 0, sizeof(parts));
     parts.dwStructSize = sizeof(parts);
     parts.dwSchemeLength = (DWORD)-1;
     parts.dwHostNameLength = (DWORD)-1;
     parts.dwUrlPathLength = (DWORD)-1;
     parts.dwExtraInfoLength = (DWORD)-1;
-    if (!WinHttpCrackUrl(wide_url, 0, 0, &parts) ||
+    if (!http.CrackUrl(wide_url, 0, 0, &parts) ||
         parts.nScheme != INTERNET_SCHEME_HTTPS || parts.dwHostNameLength == 0)
         goto done;
     host = (WCHAR *)calloc((size_t)parts.dwHostNameLength + 1,
@@ -763,22 +810,22 @@ int zsharp_update_download_component(const char *url, const char *destination,
     if (parts.dwExtraInfoLength != 0)
         memcpy(path + parts.dwUrlPathLength, parts.lpszExtraInfo,
                (size_t)parts.dwExtraInfoLength * sizeof(*path));
-    session = WinHttpOpen(L"ZSharp Component Bootstrap/1.0",
+    session = http.Open(L"ZSharp Component Bootstrap/1.0",
                           WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (session == NULL) goto done;
-    WinHttpSetTimeouts(session, 20000, 20000, 20000, 600000);
-    connection = WinHttpConnect(session, host, parts.nPort, 0);
+    http.SetTimeouts(session, 20000, 20000, 20000, 600000);
+    connection = http.Connect(session, host, parts.nPort, 0);
     if (connection == NULL) goto done;
-    request = WinHttpOpenRequest(connection, L"GET", path, NULL,
+    request = http.OpenRequest(connection, L"GET", path, NULL,
                                  WINHTTP_NO_REFERER,
                                  WINHTTP_DEFAULT_ACCEPT_TYPES,
                                  WINHTTP_FLAG_SECURE);
-    if (request == NULL || !WinHttpSendRequest(
+    if (request == NULL || !http.SendRequest(
             request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request, NULL) ||
-        !WinHttpQueryHeaders(request,
+        !http.ReceiveResponse(request, NULL) ||
+        !http.QueryHeaders(request,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
             WINHTTP_NO_HEADER_INDEX) || status < 200 || status >= 300)
@@ -788,7 +835,7 @@ int zsharp_update_download_component(const char *url, const char *destination,
     for (;;) {
         unsigned char buffer[64 * 1024];
         DWORD received = 0;
-        if (!WinHttpReadData(request, buffer, sizeof(buffer), &received))
+        if (!http.ReadData(request, buffer, sizeof(buffer), &received))
             goto done;
         if (received == 0) break;
         total += received;
@@ -800,9 +847,10 @@ int zsharp_update_download_component(const char *url, const char *destination,
     ok = 1;
 done:
     if (output != NULL) fclose(output);
-    if (request != NULL) WinHttpCloseHandle(request);
-    if (connection != NULL) WinHttpCloseHandle(connection);
-    if (session != NULL) WinHttpCloseHandle(session);
+    if (request != NULL) http.CloseHandle(request);
+    if (connection != NULL) http.CloseHandle(connection);
+    if (session != NULL) http.CloseHandle(session);
+    if (http.library != NULL) FreeLibrary(http.library);
     free(path); free(host); free(wide_url);
     if (!ok) remove(destination);
 #else

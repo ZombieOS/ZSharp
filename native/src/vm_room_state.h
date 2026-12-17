@@ -56,6 +56,7 @@ static void unlock_window_room_state(WindowRoomState *state) {
 static int system_operation_blocks(const ZSharpSystemOperation *operation) {
     return !strcmp(operation->name, "Microphone.record") ||
         !strcmp(operation->name, "Microphone.getInput") ||
+        !strcmp(operation->name, "Microphone.listen") ||
         !strcmp(operation->name, "Speech.createVoice") ||
         !strcmp(operation->name, "Speech.prepare") ||
         !strcmp(operation->name, "Desktop.typeText") ||

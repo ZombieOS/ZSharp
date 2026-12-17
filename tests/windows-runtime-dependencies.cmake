@@ -36,4 +36,14 @@ if(dependency_output MATCHES
         "${inspection_output}")
 endif()
 
-message(STATUS "PASS: Windows runtime has no Visual C++ runtime DLL imports: ${RUNTIME}")
+# Keep optional libraries off the startup path for ordinary desktop apps.
+# This checks direct imports only. Windows itself can still load a module
+# indirectly for a particular theme, shell extension, or input method.
+if(dependency_output MATCHES
+   "(^|\n)[ \t]*(comdlg32|winhttp|msimg32|d3d11|dxgi|d3dcompiler_47)\\.dll[ \t]*(\n|$)")
+    message(FATAL_ERROR
+        "Windows runtime eagerly imports an optional library: ${CMAKE_MATCH_2}.dll\n"
+        "${inspection_output}")
+endif()
+
+message(STATUS "PASS: Windows runtime dependency checks: ${RUNTIME}")
