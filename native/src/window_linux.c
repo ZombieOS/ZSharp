@@ -2636,7 +2636,9 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
                  "could not create the responsive window layout");
         return 0;
     }
-    state.api.scrolled_window_set_policy(state.scrolled, custom ? 1 : 2, 1);
+    /* A NEVER policy pins the minimum window width to the widest previous
+     * allocation of the fixed document, preventing restore after maximize. */
+    state.api.scrolled_window_set_policy(state.scrolled, 1, 1);
     state.api.widget_set_name(state.fixed, "zsharp-window-background");
     state.api.signal_connect_data(state.fixed, "draw",
         (void *)draw_fixed_background, &state.api, NULL, 0);
@@ -2655,7 +2657,7 @@ int zsharp_window_run(ZSharpProgram *program, const char *project_root,
     }
     state.api.signal_connect_data(state.window, "destroy",
                                   (void *)window_destroyed, &state, NULL, 0);
-    state.api.signal_connect_data(custom ? state.scrolled : state.window, "size-allocate",
+    state.api.signal_connect_data(state.scrolled, "size-allocate",
                                   (void *)window_allocated, &state, NULL, 0);
     if (!create_controls(&state, width, height, error, error_size)) {
         state.api.widget_destroy(state.window);
