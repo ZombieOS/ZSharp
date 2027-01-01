@@ -171,8 +171,14 @@ jobs:
           } elseif ("${{ matrix.platform }}".StartsWith("macos-")) {
             $llvm = brew --prefix llvm@18
             $sdk = xcrun --show-sdk-path
+            # Keep the C23 compiler, but use Apple's archive format even
+            # when a library contains no enabled functions on this target.
+            $ar = xcrun --find ar
+            $ranlib = xcrun --find ranlib
+            if (!$ar -or !$ranlib) { throw "Missing Apple archive tools" }
             $arguments += "-DCMAKE_C_COMPILER=$llvm/bin/clang",
                           "-DCMAKE_CXX_COMPILER=$llvm/bin/clang++",
+                          "-DCMAKE_AR=$ar", "-DCMAKE_RANLIB=$ranlib",
                           "-DCMAKE_OSX_SYSROOT=$sdk",
                           "-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0"
           }
@@ -182,6 +188,7 @@ jobs:
         shell: pwsh
         run: |
           cmake --build build-native --config Release --parallel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --install build-native --config Release --prefix stage
 
       - name: Verify the game runtime
