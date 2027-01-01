@@ -72,9 +72,15 @@ typedef struct ZSharpGameState {
 #endif
 } ZSharpGameState;
 
-static thread_local ZSharpMouseCursor mouse_cursor;
-static thread_local ZSharpXRCursor xr_cursor;
-static thread_local ZSharpGamepadCursor gamepad_cursor;
+#ifdef _MSC_VER
+#define ZSHARP_INPUT_TLS __declspec(thread)
+#else
+#define ZSHARP_INPUT_TLS thread_local
+#endif
+static ZSHARP_INPUT_TLS ZSharpMouseCursor mouse_cursor;
+static ZSHARP_INPUT_TLS ZSharpXRCursor xr_cursor;
+static ZSHARP_INPUT_TLS ZSharpGamepadCursor gamepad_cursor;
+#undef ZSHARP_INPUT_TLS
 
 static void game_begin_task(void *state) {
     ZSharpGameState *game = (ZSharpGameState *)state;

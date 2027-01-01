@@ -643,6 +643,10 @@ if(NOT WIN32)
 endif()
 
 if(APPLE)
+    # The Darwin SDK hides O_NOFOLLOW and mkdtemp in strict POSIX mode.
+    set_property(SOURCE native/src/cli/cli_fs.c native/src/cli/cli_list.c
+                        native/src/interop/compilekotlin.c
+                 APPEND PROPERTY COMPILE_DEFINITIONS _DARWIN_C_SOURCE=1)
     # The command-line ZVM also needs a usage description for macOS TCC; it is
     # not necessarily launched from an .app bundle with an external Info.plist.
     configure_file(native/macos/Info.plist.in

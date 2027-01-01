@@ -3264,17 +3264,17 @@ static unsigned char *larger_read_buffer(uint64_t size, size_t buffer_count,
 static int hash_open_package(FILE *file, unsigned char digest[ZSHARP_SHA256_SIZE]) {
     fpos_t position;
     ZSharpSha256 hash;
-    unsigned char small[2 * PACKAGE_INLINE_READ];
+    unsigned char inline_buffer[2 * PACKAGE_INLINE_READ];
     unsigned char *large = NULL;
-    unsigned char *buffer = small;
-    size_t capacity = sizeof(small);
+    unsigned char *buffer = inline_buffer;
+    size_t capacity = sizeof(inline_buffer);
     size_t count;
     int ok;
     if (fgetpos(file, &position) != 0 || fseek(file, 0, SEEK_SET) != 0) return 0;
     zsharp_sha256_init(&hash);
-    count = fread(small, 1, sizeof(small), file);
-    zsharp_sha256_update(&hash, small, count);
-    if (count == sizeof(small)) {
+    count = fread(inline_buffer, 1, sizeof(inline_buffer), file);
+    zsharp_sha256_update(&hash, inline_buffer, count);
+    if (count == sizeof(inline_buffer)) {
         large = larger_read_buffer(PACKAGE_STREAM_READ, 1, &capacity);
         if (large != NULL) buffer = large;
         while ((count = fread(buffer, 1, capacity, file)) != 0)
@@ -3326,10 +3326,10 @@ static int verify_compiled_entry(FILE *package, FILE *cached, FILE *output,
                                 const char *target, uint64_t size,
                                 const unsigned char expected[ZSHARP_SHA256_SIZE],
                                 int verify_hash, int *matches, char *error, size_t error_size) {
-    unsigned char small[2 * PACKAGE_INLINE_READ];
+    unsigned char inline_buffer[2 * PACKAGE_INLINE_READ];
     size_t capacity = PACKAGE_INLINE_READ;
     unsigned char *large = larger_read_buffer(size, cached != NULL ? 2 : 1, &capacity);
-    unsigned char *buffer = large == NULL ? small : large;
+    unsigned char *buffer = large == NULL ? inline_buffer : large;
     unsigned char *cached_buffer = buffer + capacity;
     uint64_t remaining = size;
     unsigned char actual[ZSHARP_SHA256_SIZE];
@@ -3410,10 +3410,10 @@ static int verify_zip_entry(FILE *package, FILE *cached, FILE *output,
                             const char *target, uint32_t size,
                             uint32_t expected_crc, int *matches,
                             char *error, size_t error_size) {
-    unsigned char small[2 * PACKAGE_INLINE_READ];
+    unsigned char inline_buffer[2 * PACKAGE_INLINE_READ];
     size_t capacity = PACKAGE_INLINE_READ;
     unsigned char *large = larger_read_buffer(size, cached != NULL ? 2 : 1, &capacity);
-    unsigned char *buffer = large == NULL ? small : large;
+    unsigned char *buffer = large == NULL ? inline_buffer : large;
     unsigned char *cached_buffer = buffer + capacity;
     uint32_t remaining = size;
     uint32_t actual_crc = 0;
