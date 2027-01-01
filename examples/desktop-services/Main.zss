@@ -1,0 +1,15 @@
+.Main Heading { font-family: Segoe UI Semibold; }
+.Main Wifi { border: none; border-radius: 7px; }
+.Main Wifi:hover { background: #394B68; }
+.Main Bluetooth { border: none; border-radius: 7px; }
+.Main Bluetooth:hover { background: #394B68; }
+.Main Tray { border: none; border-radius: 7px; }
+.Main Tray:hover { background: #394B68; }
+.Main Keyboard { border: none; border-radius: 7px; }
+.Main Keyboard:hover { background: #394B68; }
+.Main Speed { border: none; border-radius: 7px; }
+.Main Speed:hover { background: #394B68; }
+.Main Toggle { border: none; border-radius: 7px; }
+.Main Toggle:hover { background: #A0F0DD; }
+.Main Quit { border: none; border-radius: 7px; }
+.Main Quit:hover { background: #693C50; }

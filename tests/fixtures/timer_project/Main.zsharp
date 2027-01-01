@@ -1,0 +1,13 @@
+zsharp = type.script:window
+noticed Window Main[] (
+    import ZSharp.Window.*():
+    import timer_test.Controls():
+    noticed design Design[] (
+        title: "Timer test":
+        width: 420px: height: 140px:
+    )
+    noticed text State[] (
+        content: "Waiting":
+        width: 220px: height: 24px:
+    )
+)

@@ -1,0 +1,7 @@
+zsharp = type.script
+
+noticed room Numbers[] (
+ noticed u64 Identity[u64 Value] (
+  feed(Value):
+ )
+)

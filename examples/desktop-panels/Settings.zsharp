@@ -1,0 +1,49 @@
+zsharp = type.script:window
+
+noticed Window Settings[] (
+    import ZSharp.Window.*():
+    import panel_studio.Controls():
+
+    noticed design Design[] (
+        title: "Panel Studio":
+        width: 500px: height: 330px:
+        background: #191B23:
+        scalable: alive:
+        monitor: 1:
+    )
+    noticed text[header] Heading[] (
+        content: "Panel Studio":
+        textAlign: center: fontSize: 28px: color: #F5F6FA:
+        width: 430px: height: 44px: locationY: 112px:
+    )
+    noticed text Display[] (
+        content: "Reading display settings":
+        textAlign: center: fontSize: 14px: color: #B0B7CB:
+        width: 470px: height: 28px: locationY: 73px:
+    )
+    noticed text Counter[] (
+        content: "Count  0":
+        textAlign: center: fontSize: 22px: color: #8DE6CD:
+        width: 330px: height: 36px: locationY: 14px:
+    )
+    noticed button Add[] (
+        text: "Add one": textColor: #112822: buttonColor: #8DE6CD:
+        width: 126px: height: 38px: locationX: -140px: locationY: -39px:
+        Click[left: [Controls:Actions:Add]: right: []:]:
+    )
+    noticed button Toggle[] (
+        text: "Toggle toolbar": textColor: #F5F6FA: buttonColor: #323746:
+        width: 138px: height: 38px: locationY: -39px:
+        Click[left: [Controls:Actions:ToggleToolbar]: right: []:]:
+    )
+    noticed button Hide[] (
+        text: "Hide settings": textColor: #F5F6FA: buttonColor: #323746:
+        width: 126px: height: 38px: locationX: 140px: locationY: -39px:
+        Click[left: [Controls:Actions:HideSettings]: right: []:]:
+    )
+    noticed text Hint[] (
+        content: "Use the bottom panel to show Settings or quit all windows.":
+        textAlign: center: fontSize: 13px: color: #B0B7CB:
+        width: 464px: height: 30px: locationY: -108px:
+    )
+)

@@ -1,0 +1,25 @@
+zsharp = type.script:window
+
+noticed Window Main[] (
+    import ZSharp.Window.*():
+    import fullscreen_test.Controls():
+
+    noticed design Design[] (
+        title: "Fullscreen test":
+        titleBar: custom: scalable: dead:
+        alwaysOnTop: alive: noActivate: alive:
+        showInTaskbar: dead: showInAltTab: dead:
+        monitor: 1: edge: top:
+        width: 480px: height: 96px:
+    )
+    noticed text State[] (
+        content: "Waiting":
+        width: 220px: height: 24px: locationX: -65px:
+        fontSize: 14px: textAlign: center:
+    )
+    noticed button Stop[] (
+        text: "Stop":
+        width: 80px: height: 32px: locationX: 143px:
+        Click[left: [Controls:Actions:Stop]: right: []:]:
+    )
+)

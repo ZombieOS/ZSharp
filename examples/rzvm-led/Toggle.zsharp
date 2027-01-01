@@ -1,0 +1,11 @@
+zsharp = type.script
+
+noticed room Light[] (
+    import rzvm.GPIO():
+
+    noticed brain Start[] (
+        rzvm.GPIO.Pins.LED.Toggle[17]:
+        wait(1s):
+        rzvm.GPIO.Pins.LED.Toggle[17]:
+    )
+)

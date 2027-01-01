@@ -1,0 +1,15 @@
+zsharp = type.script
+
+noticed room Main[] (
+    import ryp:rype_example.Rype.Utilities():
+
+    noticed brain Start[] (
+        number Total = Function.call(ryp:Rype.Utilities:Add[20, 22]):
+        text Message = Function.call(ryp:Rype.Utilities:Greeting["Z#"]):
+        Print(Total):
+        Print(Message):
+        if[Function.call(ryp:Rype.Utilities:Divide[Total, 0]) == null] (
+            Print("Cannot divide by zero"):
+        )
+    )
+)

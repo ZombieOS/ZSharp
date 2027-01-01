@@ -1,0 +1,45 @@
+zsharp = type.script
+
+noticed room Actions[] (
+    import timer_test.Main():
+    import ZSharp.Timer():
+
+    silent number Count = 0:
+    silent number Started = 0:
+
+    noticed brain Start[] (
+        try (
+            Timer.scheduleMs(0, "Controls:Actions:WrongSignature"):
+            Count = 999:
+        ) catch[Failure] (
+            Count = 1:
+        )
+        Timer.scheduleMs(20, "Controls:Actions:Stale"):
+        Timer.cancel():
+        Timer.afterMs(70):
+        Timer.scheduleMs(100, "Controls:Actions:Stale"):
+        Started = Timer.monotonicMs():
+        Timer.scheduleMs(15.5, "Controls:Actions:Tick"):
+        // The callback must see the saved Count while this task is waiting.
+        Timer.afterMs(400):
+        if[Count == 3] (
+            Timer.scheduleMs(60000, "Controls:Actions:Stale"):
+            Main.State.content.set: "Timer passed":
+            Main.Design.title.set: "Timer passed":
+            // Closing the window interrupts both the wait and pending callback.
+            Timer.afterMs(60000):
+        ) else (
+            Main.State.content.set: ("Unexpected count " + Count):
+        )
+    )
+
+    noticed brain Stale[] ( Count = 999: )
+    noticed brain WrongSignature[text Arg] ( Count = 999: )
+
+    noticed brain Tick[] (
+        if[Timer.monotonicMs() - Started < 15.5] ( Count = 999: ) else ()
+        Count = Count + 1:
+        if[Count == 2] ( Timer.scheduleMs(5, [Controls:Actions:Again]): ) else ()
+    )
+    noticed brain Again[] ( Count = Count + 1: )
+)

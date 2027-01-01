@@ -1,0 +1,11 @@
+zsharp = type.settings
+
+Project: "RYPE calls":
+PID: "rype_example":
+Version: [1.0.0.0]:
+Authors: ["Z#"]:
+Description: "Call a RYPE library from a Z# script.":
+ZSharp: [2.0.0.0]:
+
+Dependencies (
+):

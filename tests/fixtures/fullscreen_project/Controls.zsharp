@@ -1,0 +1,34 @@
+zsharp = type.script
+
+noticed room Actions[] (
+    import ZSharp.Window():
+    import fullscreen_test.Main():
+
+    silent number Changes = 0:
+
+    noticed brain Start[] (
+        Window.watchFullscreen("Main", [Controls:Actions:Covered]):
+    )
+
+    noticed brain Covered[text Panel, status CoveredNow] (
+        Changes = Changes + 1:
+        if[Window.isFullscreenCovered(Panel) == CoveredNow] (
+            Main.State.content.set: "Updating":
+            if[CoveredNow] (
+                Window.hidePreservingWorkArea(Panel):
+                Main.State.content.set: (Panel + " covered " + Changes):
+            ) else (
+                Main.State.content.set: (Panel + " clear " + Changes):
+                Window.show(Panel):
+            )
+        ) else (
+            Main.State.content.set: "Coverage mismatch":
+        )
+    )
+
+    noticed brain Stop[] (
+        Window.unwatchFullscreen("Main"):
+        Main.State.content.set: "Watching has stopped and this longer label should wrap onto several lines":
+        Main.Stop.text.set: "Stopped":
+    )
+)

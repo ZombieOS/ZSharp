@@ -1,0 +1,115 @@
+zsharp = type.script
+
+noticed room Actions[] (
+    import desktop_services.Main():
+    import ZSharp.Window():
+    import ZSharp.Timer():
+    import ZSharp.Hardware():
+
+    silent number Interval = 1000:
+    silent status Paused = dead:
+    silent status Covered = dead:
+
+    noticed brain Start[] (
+        try (
+            Window.watchFullscreen([Controls:Actions:Coverage]):
+        ) catch[Reason] (
+            Main.Hint.content.set: "Fullscreen hiding and system menus require Windows. Sampling is still available.":
+        )
+        // Prime rate counters before the second sample. The delay yields to clicks.
+        Function.call(Controls:Actions:Sample):
+        Timer.afterMs(Interval / 2):
+        Function.call(Controls:Actions:Refresh):
+    )
+
+    silent number Whole[number Value] ( feed(Value - Value % 1): )
+
+    silent brain Sample[] (
+        text Cpu = "--":
+        text Ram = "--":
+        text Gpu = "--":
+        text Down = "--":
+        text Up = "--":
+        text Layout = "Keyboard":
+        if[Hardware.available("cpuPercent")] ( Cpu = "" + Hardware.cpuPercent() + "%": ) else ()
+        if[Hardware.available("gpuPercent")] ( Gpu = "" + Hardware.gpuPercent() + "%": ) else ()
+        if[Hardware.available("memoryTotalBytes") and Hardware.available("memoryUsedBytes")] (
+            number Total = Hardware.memoryTotalBytes():
+            if[Total > 0] (
+                number Used = Hardware.memoryUsedBytes() * 100 / Total:
+                Ram = "" + Function.call(Controls:Actions:Whole[Used]) + "%":
+            ) else ()
+        ) else ()
+        if[Hardware.available("receiveBytesPerSecond")] (
+            Down = "" + Function.call(Controls:Actions:Whole[Hardware.receiveBytesPerSecond() / 1024]):
+        ) else ()
+        if[Hardware.available("sendBytesPerSecond")] (
+            Up = "" + Function.call(Controls:Actions:Whole[Hardware.sendBytesPerSecond() / 1024]):
+        ) else ()
+        if[Hardware.available("keyboardLayout")] ( Layout = "Keyboard  " + Hardware.keyboardLayout(): ) else ()
+        Main.Stats.content.set: ("CPU " + Cpu + "     RAM " + Ram + "     GPU " + Gpu + "     Down " + Down + "   Up " + Up + " KiB/s"):
+        Main.Keyboard.text.set: Layout:
+    )
+
+    // Schedule one callback at a time and account for time spent reading counters.
+    noticed brain Refresh[] (
+        if[Paused or Covered] ( feed: ) else ()
+        number Began = Timer.monotonicMs():
+        Function.call(Controls:Actions:Sample):
+        number Elapsed = Timer.monotonicMs() - Began:
+        number Delay = Math.max(1, Interval - Elapsed):
+        Timer.scheduleMs(Delay, [Controls:Actions:Refresh]):
+    )
+
+    noticed brain Toggle[] (
+        if[Paused] (
+            Paused = dead:
+            Main.Toggle.text.set: "Pause":
+            Function.call(Controls:Actions:Refresh):
+        ) else (
+            Paused = alive:
+            Timer.cancel():
+            Main.Toggle.text.set: "Resume":
+        )
+    )
+
+    noticed brain ChangeSpeed[] (
+        if[Interval == 1000] ( Interval = 250: Main.Speed.text.set: "250 ms": )
+        else ( Interval = 1000: Main.Speed.text.set: "1 s": )
+        Timer.cancel():
+        Function.call(Controls:Actions:Refresh):
+    )
+
+    noticed brain Coverage[text Panel, status CoveredNow] (
+        if[Covered == CoveredNow] ( feed: ) else ()
+        Covered = CoveredNow:
+        if[Covered] (
+            Timer.cancel():
+            Window.hidePreservingWorkArea(Panel):
+        ) else (
+            Window.show(Panel):
+            Function.call(Controls:Actions:Refresh):
+        )
+    )
+
+    noticed brain Exit[] ( Timer.cancel(): Window.close(): )
+)
+
+// Keep menu callbacks separate so an open layout picker does not block refresh.
+noticed room Menus[] (
+    import desktop_services.Main():
+    import ZSharp.Desktop():
+
+    noticed brain Networks[] (
+        try ( Desktop.openWifi(): ) catch[Reason] ( Main.Hint.content.set: Reason: )
+    )
+    noticed brain Devices[] (
+        try ( Desktop.openBluetooth(): ) catch[Reason] ( Main.Hint.content.set: Reason: )
+    )
+    noticed brain Overflow[] (
+        try ( Desktop.openTray(): ) catch[Reason] ( Main.Hint.content.set: Reason: )
+    )
+    noticed brain Layouts[] (
+        try ( Desktop.openKeyboardLayout(): ) catch[Reason] ( Main.Hint.content.set: Reason: )
+    )
+)

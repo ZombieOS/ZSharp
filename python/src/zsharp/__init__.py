@@ -18,7 +18,7 @@ import sys
 import tempfile
 
 __all__ = ["ZSharp", "ZSharpError", "call"]
-__version__ = "1.5.0.0"
+__version__ = "2.0.0.0"
 
 _LIMIT = 1024 * 1024
 _RESPONSE_LIMIT = _LIMIT + 8192  # bounded room for the CLI's result envelope
@@ -158,7 +158,10 @@ def _run(command, *, cwd, timeout):
         def snapshot(stream):
             size = os.fstat(stream.fileno()).st_size
             stream.seek(0)
-            return stream.read(size).decode("utf-8", "replace")
+            # Forward text through Python's stdout/stderr exactly once. On
+            # Windows a second translation turns CRLF into CRCRLF.
+            text = stream.read(size).decode("utf-8", "replace")
+            return text.replace("\r\n", "\n")
 
         def stop():
             try:

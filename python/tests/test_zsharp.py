@@ -268,6 +268,14 @@ class StandaloneCalls(unittest.TestCase):
                 with self.assertRaisesRegex(zsharp.ZSharpError, "ZVM was not found"):
                     zsharp._executable(None)
 
+    def test_child_log_newlines_are_portable(self):
+        code = ("import sys; sys.stdout.buffer.write(b'first\\r\\nsecond\\nprogress\\r'); "
+                "sys.stderr.buffer.write(b'problem\\r\\n')")
+        result = zsharp._run([sys.executable, "-c", code], cwd=self.project, timeout=5)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "first\nsecond\nprogress\r")
+        self.assertEqual(result.stderr, "problem\n")
+
     def test_real_process_logging_uses_no_shell(self):
         result = zsharp._run([sys.executable, "-c",
                               "import sys; print(sys.argv[1]); print('error log', file=sys.stderr)",

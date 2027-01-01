@@ -1,0 +1,81 @@
+// A NILE result hands the operation back to the native implementation.
+// The VM supplies canonical decimal strings.
+publ native func Remainder(var string digits, var i64 divisor -> i64 {
+    if divisor is NILE { return NILE; }
+    if divisor == 0 or divisor > 4294967295 or divisor < -4294967295 { return NILE; }
+    var int size = Func("len", digits);
+    var int i = 0;
+    var int rem = 0;
+    var int sign = 1;
+    if Func("byte", digits, 0) == 45 {
+        sign = -1;
+        i = 1;
+    }
+    if i == size { return NILE; }
+    // Reduce the multiplier first. For a 31-bit divisor, the product
+    // plus sixteen more digits stays below the signed 64-bit limit.
+    if divisor >= -2147483647 and divisor <= 2147483647 and size - i >= 16 {
+        var int factor = 10000000000000000 % divisor;
+        var int prefix = (size - i) % 16;
+        if prefix > 0 {
+            rem = Func("parseDigits", digits, i, prefix);
+            if rem is NILE { return NILE; }
+            rem = rem % divisor;
+            i = i + prefix;
+        }
+        while i < size {
+            var int block = Func("parseDigits", digits, i, 16);
+            if block is NILE { return NILE; }
+            rem = (rem * factor + block) % divisor;
+            i = i + 16;
+        }
+    } else {
+        var int first = (size - i - 1) % 9 + 1;
+        rem = Func("parseDigits", digits, i, first);
+        if rem is NILE { return NILE; }
+        rem = rem % divisor;
+        i = i + first;
+        while i < size {
+            var int part = Func("parseDigits", digits, i, 9);
+            if part is NILE { return NILE; }
+            rem = (rem * 1000000000 + part) % divisor;
+            i = i + 9;
+        }
+    }
+    return rem * sign;
+})
+
+// ISO dates with seconds in UTC. The host handles other formats and zones.
+publ native func UtcSeconds(var string date, time -> i64 {
+    if Func("len", date) != 10 or Func("len", time) != 8 { return NILE; }
+    if Func("byte", date, 4) != 45 or Func("byte", date, 7) != 45 { return NILE; }
+    if Func("byte", time, 2) != 58 or Func("byte", time, 5) != 58 { return NILE; }
+
+    var int year = Func("parseDigits", date, 0, 4);
+    var int month = Func("parseDigits", date, 5, 2);
+    var int day = Func("parseDigits", date, 8, 2);
+    var int hour = Func("parseDigits", time, 0, 2);
+    var int minute = Func("parseDigits", time, 3, 2);
+    var int second = Func("parseDigits", time, 6, 2);
+    if year is NILE or month is NILE or day is NILE { return NILE; }
+    if hour is NILE or minute is NILE or second is NILE { return NILE; }
+    if year < 1 or month < 1 or month > 12 or day < 1 { return NILE; }
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59 { return NILE; }
+    var int limit = 31;
+    if month == 2 {
+        limit = 28;
+        if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) { limit = 29; }
+    } else if month == 4 or month == 6 or month == 9 or month == 11 {
+        limit = 30;
+    }
+    if day > limit { return NILE; }
+
+    // Count March-based Gregorian years from the Unix epoch.
+    if month <= 2 {
+        year = year - 1;
+        month = month + 12;
+    }
+    var int days = year * 365 + year / 4 - year / 100 + year / 400;
+    days = days + (153 * (month - 3) + 2) / 5 + day - 1 - 719468;
+    return days * 86400 + hour * 3600 + minute * 60 + second;
+})

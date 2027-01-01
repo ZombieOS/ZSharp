@@ -9,12 +9,14 @@
 .zpip.install-*/
 /native/interop/csharp/bin/
 /native/interop/csharp/obj/
-/tests/interop-managed/bin/
-/tests/interop-managed/obj/
+/tests/interop/managed/bin/
+/tests/interop/managed/obj/
 *.obj
 *.o
 *.exe
 *.zbc
+*.zbc.mutation
+*.zbc.python-worker.pid
 !java/src/main/resources/META-INF/zsharp/runtime/windows-x86_64/zsharp.exe
 !java/src/main/resources/META-INF/zsharp/runtime/windows-aarch64/zsharp.exe
 /examples/**/Packages/
@@ -35,6 +37,7 @@ __pycache__/
 
 # Editors and operating systems
 .idea/
+*.iml
 .vscode/
 .DS_Store
 Thumbs.db

@@ -1,0 +1,9 @@
+zsharp = type.script
+
+// This intentionally has the same target as mathlib's helper. A relative call
+// from mathlib must use mathlib's source, rather than this root-project room.
+noticed room Math[] (
+ noticed u64 Sum[u64 Left, u64 Right] (
+  feed(999):
+ )
+)

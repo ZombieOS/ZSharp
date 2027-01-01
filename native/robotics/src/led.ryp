@@ -1,0 +1,94 @@
+// Execute the validated, fixed-width instructions from loader.c. Record a
+// complete finite schedule before the host is allowed to request any GPIO.
+// The output is a succession of three-byte events: kind, low byte, high byte.
+// Kind 0/1 sets the LED to that state. Kind 2 waits for an unsigned ms count.
+publ native func Schedule(var buffer code, var i64 initial, var buffer events -> i64 {
+    var int length = Func("len",code);
+    if length < 5 or length % 5 != 0 or length > 1280 { return -1; }
+    var int count = length / 5;
+    var [int; 32] stack;
+    var [int; 32] kind;
+    if stack is NILE or kind is NILE { return -1; }
+    var int value = initial;
+    var int pc = 0;
+    var int sp = 0;
+    var int pos = 0;
+    var int led = 0;
+    var int writes = 0;
+    var int elapsed = 0;
+    var int budget = 32768;
+    while pc < count {
+        if budget == 0 { return -2; }
+        budget = budget-1;
+        var int p = pc*5;
+        var int op = code[p];
+        var int n = code[p+1] | (code[p+2] << 8) | (code[p+3] << 16) | (code[p+4] << 24);
+        pc = pc+1;
+        if op == 1 or op == 15 or op == 3 {
+            if sp >= 32 { return -3; }
+            kind[sp] = 1;
+            if op == 3 {
+                stack[sp] = value;
+            } else {
+                if op == 15 {
+                    if n > 1 { return -3; }
+                    kind[sp] = 15;
+                }
+                stack[sp] = n;
+            }
+            sp = sp+1;
+        } else if op == 4 {
+            if sp == 0 or kind[sp-1] != 1 { return -3; }
+            sp = sp-1;
+            value = stack[sp];
+        } else if op == 6 or op == 7 {
+            if sp < 2 or kind[sp-1] != 1 or kind[sp-2] != 1 { return -3; }
+            sp = sp-1;
+            var int a = stack[sp-1];
+            var int b = stack[sp];
+            if op == 6 {
+                if a > 2147483647-b { return -4; }
+                stack[sp-1] = a+b;
+            } else {
+                kind[sp-1] = 15;
+                if a >= b { stack[sp-1] = 1; } else { stack[sp-1] = 0; }
+            }
+        } else if op == 13 or op == 14 {
+            if n > count { return -3; }
+            if op == 14 { pc = n; }
+            else {
+                if sp == 0 or kind[sp-1] != 15 { return -3; }
+                sp = sp-1;
+                if stack[sp] == 0 { pc = n; }
+            }
+        } else if op == 32 or op == 48 {
+            if pos+3 > Func("len",events) { return -2; }
+            if op == 32 {
+                if n == 2 {
+                    if sp == 0 or kind[sp-1] != 15 { return -3; }
+                    sp = sp-1;
+                    led = stack[sp];
+                } else if n == 1 { led = 1-led; }
+                else { return -3; }
+                if sp == 0 or kind[sp-1] != 1 { return -3; }
+                sp = sp-1;
+                if stack[sp] != 17 { return -5; }
+                events[pos] = led;
+                events[pos+1] = 0;
+                events[pos+2] = 0;
+                writes = writes+1;
+            } else {
+                if n < 1 or n > 60000-elapsed { return -6; }
+                elapsed = elapsed+n;
+                events[pos] = 2;
+                events[pos+1] = n & 255;
+                events[pos+2] = n >> 8;
+            }
+            pos = pos+3;
+        } else { return -1; }
+    }
+    if sp != 0 or writes == 0 { return -3; }
+    Func("free",stack);
+    Func("free",kind);
+    return pos;
+})

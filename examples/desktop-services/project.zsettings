@@ -1,0 +1,16 @@
+zsharp = type.settings
+
+Project: "Pulse":
+PID: "desktop_services":
+Version: [1.0.0.0]:
+Authors: ["Z# examples"]:
+Description: "A live desktop monitor with a fullscreen-aware toolbar.":
+ZSharp: [2.0.0.0]:
+
+Dependencies (
+    zsharpwindow:1.0.0.0
+):
+
+Window (
+    Startup: "Main.zsharp":
+):

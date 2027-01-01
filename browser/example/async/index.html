@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Async greeting · Z#</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #eff4f6; color: #162941; font: 1rem/1.5 system-ui, sans-serif; }
+    main { max-width: 36rem; margin: clamp(2rem, 13vh, 9rem) auto; padding: 1.5rem; }
+    header { display: flex; gap: .7rem; align-items: center; font-weight: 650; }
+    header b { background: #133332; color: #aefad6; border-radius: .5rem; padding: .3rem .6rem; font-size: 1.3rem; }
+    h1 { margin: 1.8rem 0 .3rem; letter-spacing: -.04em; font-size: clamp(2rem,7vw,2.8rem); }
+    p, small { color: #465b70; }
+    p { margin: 0 0 1.5rem; }
+    form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+    label, small { width: 100%; }
+    label { font-weight: 600; }
+    input, button { font: inherit; border: 1px solid #a5b9c4; border-radius: .5rem; padding: .7rem 1rem; }
+    input { flex: 2; min-width: 8rem; }
+    button { background: #12604e; color: white; border-color: transparent; font-weight: 600; cursor: pointer; }
+    button:hover { background: #0f503f; }
+    button:disabled { opacity: .6; cursor: wait; }
+    output { display: block; margin: 1.5rem 0; font: 1rem/1.6 monospace; color: #b4fbdc; background: #133332; border-radius: .6rem; padding: 1rem; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <main>
+    <header><b>Z#</b> bZVM · Generation 2</header>
+    <h1>Async greeting</h1>
+    <p>Enter a name. Z# waits for a JavaScript Promise and displays its reply here.</p>
+    <form id="greetingForm">
+      <label for="nameField">Name</label>
+      <input id="nameField" value="Alex" maxlength="80" autocomplete="given-name">
+      <button id="runButton" disabled>Get greeting</button>
+      <small>Clear the name to test a rejected Promise.</small>
+    </form>
+    <output id="result" aria-live="polite">Ready</output>
+  </main>
+  <script src="greeting.js"></script>
+  <script type="text/zsharp" src="Main.zsharp"></script>
+  <script src="../../dist/bzvm.js" data-javascript="getGreeting" data-sources="false" defer></script>
+</body>
+</html>

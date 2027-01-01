@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -46,6 +47,12 @@ class EmbeddedRuntimeTest {
                 "macos-x86_64", "macos-aarch64");
 
         for (String platform : platforms) {
+            String versionPath = "/META-INF/zsharp/runtime/" + platform + "/zsharp.version";
+            try (InputStream version = EmbeddedRuntimeTest.class.getResourceAsStream(versionPath)) {
+                assertNotNull(version, versionPath);
+                assertEquals(ZSharp.VERSION, new String(version.readAllBytes(), StandardCharsets.UTF_8).trim(),
+                        "Stage the matching Z# runtime for " + platform);
+            }
             String executableName = platform.startsWith("windows-")
                     ? "zsharp.exe"
                     : "zsharp";

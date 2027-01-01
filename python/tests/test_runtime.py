@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from zsharp import ZSharp, ZSharpError, call
 
 _EXECUTABLE = os.environ.get("ZSHARP_TEST_EXECUTABLE")
-_FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "standalone_python_call"
+_FIXTURE = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "standalone_python_call"
 
 
 @unittest.skipUnless(_EXECUTABLE and _FIXTURE.is_dir(), "set ZSHARP_TEST_EXECUTABLE for native integration")

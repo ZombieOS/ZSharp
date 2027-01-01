@@ -1,0 +1,14 @@
+zsharp = type.script
+
+noticed room Kernel[] (
+ noticed brain Start[] (
+  Kernel.console.write("Z# KERNEL DEPENDENCY TEST\n"):
+  u64 Answer = Function.call(mathlib.Main:Arithmetic:Add [20, 22]):
+  if[Answer != 42] (
+   Kernel.console.write("DEPENDENCY TEST FAILED\n"):
+   Kernel.test.exit(9):
+  ) else()
+  Kernel.console.write("ZSHARP_KERNEL_DEPENDENCIES_OK\n"):
+  Kernel.cpu.halt():
+ )
+)

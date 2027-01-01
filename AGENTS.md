@@ -8,10 +8,14 @@
 
 ## Development
 
+Start with the [repository map](README.md#where-to-find-things). Keep native code in the matching [source folder](native/README.md), tests in the matching [test suite](tests/README.md), and guides in [docs](docs/README.md). Browser-only tests live in [browser/tests](browser/tests/README.md).
+
 1. Check the workspace and existing changes. Read the relevant project docs, code, and tests before editing.
 2. Implement the requested behavior through the normal entry points. Preserve existing behavior outside the requested change and keep the user's existing edits.
 3. Run the relevant build and tests. If the change affects Z# syntax, APIs, or behavior, also try a small Z# program that uses it and update the relevant docs or examples.
 4. Summarize what changed, which checks passed, and anything that still needs attention.
+
+Keep repository PowerShell and shell scripts in [commands](commands/). [Development](mobile/android/mobile/development/), [Player](mobile/android/mobile/player/) and [Quest](mobile/android/vr/) share [Kotlin sources](mobile/android/shared/src/). Keep Google Play dependencies exclusive to the phone Player and the APK updater exclusive to development builds. See the [Android guide](docs/ANDROID_PORT.md) for builds and tests.
 
 ### CMake
 

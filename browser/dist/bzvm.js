@@ -1,4 +1,4 @@
-/* Z# 1.5.0.0 browser prototype. JavaScript is host glue, not a Z# interpreter. */
+/* Z# 2.0.0.0 browser loader. WebAssembly runs the Z# program. */
 (() => {
   "use strict";
   const loader = document.currentScript;
@@ -35,8 +35,28 @@
     let stopped = false;
     let instance, hostError;
     let project;
+    let readySent = false;
+    let awaitingPageStartup = false;
+    const announceReady = () => {
+      if (stopped || readySent) return;
+      // Existing pages can use ready to supply data for a pending JSON.load.
+      // Only defer it when a page function suspends room initialization.
+      if ((awaitingPageStartup || jsCalls.size) && instance.exports.bzvm_initializing?.()) {
+        awaitingPageStartup = true;
+        return;
+      }
+      readySent = true;
+      window.dispatchEvent(new CustomEvent("bzvm:ready", {detail: {project}}));
+    };
+    const resumeError = error => {
+      if (!readySent) dispose();
+      report(error);
+    };
     const jsonFiles = new Map();
     const requests = new Map(), sockets = new Map();
+    const jsCalls = new Map();
+    const allowedNames = loader?.dataset?.javascript;
+    const jsAllowlist = allowedNames === undefined ? null : new Set(allowedNames.split(/[\s,]+/));
     const jsonFile = path => {
       if (!path || /[\u0000-\u001f]/.test(path) || path.includes('\\') || path.includes('%') || path.includes('?') || path.includes('#') ||
           path.split('/').some(part => !part || part === '.' || part === '..' || part.includes(':')))
@@ -108,6 +128,8 @@
       }
       for (const entry of sockets.values()) try { entry.socket.close(1000); } catch (_) {}
       requests.clear(); sockets.clear();
+      for (const call of jsCalls.values()) { clearTimeout(call.timer); clearTimeout(call.yieldTimer); }
+      jsCalls.clear();
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear(); instance?.exports.bzvm_cancel();
       for (const unbind of bindings.values()) unbind();
@@ -302,7 +324,114 @@
       if(method==='close'){entry.state='closing';entry.socket.close(1000);return null;}
       throw new Error('Unknown network operation');
     };
+    // Resolve literal paths without evaluating source, following prototypes or
+    // invoking accessors. A method must receive the object that owns it.
+    const invokePage = (name, args) => {
+      if (jsAllowlist && !jsAllowlist.has(name)) throw new Error('not permitted by data-javascript');
+      let owner, fn = window;
+      for (const key of name.split('.')) {
+        if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ||
+            ['constructor', 'prototype', '__proto__'].includes(key)) throw new Error('invalid function name');
+        owner = fn;
+        const property = owner != null && Object.getOwnPropertyDescriptor(owner, key);
+        if (!property || !Object.hasOwn(property, 'value')) throw new Error('missing function or inaccessible property');
+        fn = property.value;
+      }
+      if (typeof fn !== 'function') throw new Error('target is not a function');
+      if (['eval', 'Function', 'setTimeout', 'setInterval'].some(
+          key => fn === Object.getOwnPropertyDescriptor(window, key)?.value))
+        throw new Error('dynamic code entry points are not supported');
+      return Reflect.apply(fn, owner, args);
+    };
+    const checkNumber = value => {
+      if (typeof value === 'number' && (!Number.isFinite(value) ||
+          (Number.isInteger(value) && !Number.isSafeInteger(value)))) {
+        throw new Error('expected a finite number within the JavaScript safe integer range; use text for large IDs');
+      }
+      return value;
+    };
+    // Only plain JSON data crosses into WASM. Reject unsupported values rather
+    // than silently dropping fields, calling toJSON or converting NaN to null.
+    const encodePageValue = value => {
+      const limit = 1048576, seen = new Set();
+      let remaining = limit;
+      const copy = (item, depth) => {
+        if (--remaining < 0 || depth > 33) throw new Error('result exceeds the size or nesting limit');
+        if (item === null || typeof item === 'boolean') return item;
+        if (typeof item === 'number') return checkNumber(item);
+        if (typeof item === 'string') {
+          if ((remaining -= item.length) < 0) throw new Error('result exceeds 1 MiB');
+          if (item.includes('\0')) throw new Error('NUL is not supported in Z# text');
+          return item;
+        }
+        if (typeof item !== 'object') throw new Error('result must be JSON-compatible');
+        if (seen.has(item)) throw new Error('cyclic result');
+        seen.add(item);
+        const array = Array.isArray(item), proto = Object.getPrototypeOf(item);
+        if (!array && proto !== null && proto !== Object.prototype)
+          throw new Error('expected a plain object or array');
+        if (array && item.length > 65536) throw new Error('too many array items');
+        const keys = array ? null : Object.keys(item);
+        if (keys && keys.length > 4096) throw new Error('too many object fields');
+        const target = array ? [] : Object.create(null);
+        const length = array ? item.length : keys.length;
+        for (let i = 0; i < length; i++) {
+          const key = array ? i : keys[i];
+          if (!array && ((remaining -= key.length) < 0 || key.includes('\0')))
+            throw new Error('invalid or oversized result key');
+          const property = Object.getOwnPropertyDescriptor(item, key);
+          if (!property || !Object.hasOwn(property, 'value')) throw new Error('expected plain data properties');
+          target[key] = copy(property.value, depth + 1);
+        }
+        seen.delete(item);
+        return target;
+      };
+      const encoded = JSON.stringify(copy(value === undefined ? null : value, 0));
+      if (encoder.encode(encoded).length > limit) throw new Error('result exceeds 1 MiB');
+      return encoded;
+    };
+    const settlePageCall = (task, call, success, payload) => {
+      if (stopped || jsCalls.get(task) !== call) return;
+      jsCalls.delete(task);
+      clearTimeout(call.timer);
+      let pointer = 0;
+      try {
+        hostError = undefined;
+        try { pointer = allocate(payload); } catch { success = false; }
+        if (!instance.exports.bzvm_js_settle(task, +success, pointer))
+          throw hostError || new Error(read(instance.exports.bzvm_error()));
+        announceReady();
+      } catch (error) { resumeError(error); }
+      finally { if (pointer) instance.exports.free(pointer); }
+    };
+    const startPageCall = (task, namePointer, argsPointer, wantsValue) => {
+      if (stopped || jsCalls.has(task)) return 0;
+      const name = read(namePointer), encoded = read(argsPointer);
+      const call = {};
+      call.timer = setTimeout(() => settlePageCall(task, call, false, 'timed out after 30 seconds'), 30000);
+      jsCalls.set(task, call);
+      // Unwind the WASM stack before page code can trigger another DOM event.
+      // Yield periodically so a loop of immediate results cannot starve rendering.
+      const session = inputSessions.get(task);
+      const invoke = () => {
+        if (stopped || jsCalls.get(task) !== call) return;
+        const args = JSON.parse(encoded, (_, value) => checkNumber(value));
+        return invokePage(name, args);
+      };
+      const ready = session && ++session.calls % 64 === 0
+        ? new Promise(resolve => { call.yieldTimer = setTimeout(resolve, 0); }) : Promise.resolve();
+      ready.then(invoke).then(value => {
+        if (stopped || jsCalls.get(task) !== call) return;
+        settlePageCall(task, call, true, wantsValue ? encodePageValue(value) : 'null');
+      }).catch(error => {
+        let message = 'page function failed';
+        try { message = String(error?.message ?? error).slice(0, 512).replaceAll('\0', ' '); } catch {}
+        settlePageCall(task, call, false, message);
+      });
+      return 1;
+    };
     const imports = {bzvm: {
+      javascript: guard(startPageCall, 0),
       network: guard((operation,argumentsPointer,output,capacity) => {
         const result=JSON.stringify(network(read(operation),JSON.parse(read(argumentsPointer))));
         const bytes=encoder.encode(result);
@@ -311,8 +440,12 @@
       },0),
       now: () => globalThis.performance?.now?.() ?? Date.now(),
       input_session: (task, begin) => {
-        if(begin) inputSessions.set(task, {base:new Map([...keys].map(([name,key]) => [name,{pressed:key.pressed,released:key.released}])),sites:new Map()});
-        else inputSessions.delete(task);
+        if(begin) inputSessions.set(task, {base:new Map([...keys].map(([name,key]) => [name,{pressed:key.pressed,released:key.released}])),sites:new Map(),calls:0});
+        else {
+          inputSessions.delete(task);
+          const call = jsCalls.get(task);
+          if (call) { clearTimeout(call.timer); clearTimeout(call.yieldTimer); jsCalls.delete(task); }
+        }
       },
       wall_time: () => Date.now(),
       local_time: (timestamp, field) => {
@@ -345,7 +478,8 @@
           try {
             hostError = undefined;
             if (!instance.exports.bzvm_resume(task)) throw hostError || new Error(read(instance.exports.bzvm_error()));
-          } catch (error) { report(error); }
+            announceReady();
+          } catch (error) { resumeError(error); }
         }, Math.ceil(milliseconds)));
         return 1;
       }, 0),
@@ -517,9 +651,11 @@
         const path = read(instance.exports.bzvm_import(moduleIndex,i));
         if (path === 'ZSharp.Application') throw new Error('ZSharp.Application requires a desktop app/game and is not supported in bZVM.');
         if (path === 'ZSharp.Multiplayer') throw new Error('ZSharp.Multiplayer requires a native ZVM and is not supported in bZVM.');
-        if (['ZSharp.Speech','ZSharp.Microphone','ZSharp.Speaker','ZSharp.Desktop'].includes(path))
+        if (['ZSharp.Speech','ZSharp.Microphone','ZSharp.Speaker','ZSharp.Desktop','ZSharp.Window','ZSharp.Hardware','ZSharp.Timer'].includes(path))
           throw new Error(`${path} is a desktop-only API and is not supported in bZVM.`);
-        if (['ZSharp.Browser','ZSharp.HTTP','ZSharp.Websocket','ZSharp.JSON'].includes(path)) continue;
+        if (path === 'ZSharp.JavaScript' && typeof instance.exports.bzvm_js_settle !== 'function')
+          throw new Error('JavaScript.call requires matching Gen 2 bzvm.js and bzvm.wasm files.');
+        if (['ZSharp.Browser','ZSharp.JavaScript','ZSharp.HTTP','ZSharp.Websocket','ZSharp.JSON'].includes(path)) continue;
         if (!project) throw new Error('File imports require project.zsettings in the project root.');
         const parts = path.split('.');
         if (parts.shift() !== project.id) throw new Error(`Import '${path}' is not part of project '${project.id}'; external dependencies are not supported yet.`);
@@ -548,7 +684,7 @@
       if (!instance.exports.bzvm_entry(entry.index)) throw new Error(read(instance.exports.bzvm_error()));
     }
     if (!instance.exports.bzvm_run()) throw hostError || new Error(read(instance.exports.bzvm_error()));
-    window.dispatchEvent(new CustomEvent("bzvm:ready", {detail: {project}}));
+    announceReady();
   }
   const start = () => boot().catch(error => { dispose(); report(error); });
   if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",start,{once:true});

@@ -1,7 +1,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 
-#include "hash.h"
-#include "update_version.h"
+#include "language/hash.h"
+#include "desktop/update_version.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1518,7 +1518,7 @@ static int installer_core_main(int argc, char **argv) {
         goto done;
     }
     if (!zsharp_release_version(current_version, &installed_version)) {
-        strcpy(error, "the current Z# version must have four numeric parts and may end in -betaN");
+        strcpy(error, "the current Z# version must have four numeric parts and may end in -betaN or -betaN.R");
         goto done;
     }
     if (!custom_manifest) {

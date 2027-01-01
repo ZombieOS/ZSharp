@@ -53,5 +53,5 @@ call thread; re-entering the same active worker is rejected. Asynchronous
 `Task`-returning methods are not automatically awaited. Use synchronous exported
 entry points. `Console.WriteLine` goes to stderr, not the protocol stream.
 
-Run `node tests/interop-managed/run.mjs` from the repository root to build the
+Run `node tests/interop/managed/run.mjs` from the repository root to build the
 SDKs and run standalone Java/C# worker regression tests.

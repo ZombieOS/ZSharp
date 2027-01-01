@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "files": {
+    "LICENSE": "c9e49522a35a8d1f3c59ed71be8b8e7ec7f4e12e39492cdb98ac4d2635dd7b98",
+    "kernel_runtime.c": "e790c3ec400eebfee0df3c63f33c6007c3ac5c7aa196fbbb2c2ab9b6dab59f8e",
+    "limine-protocol/LICENSE": "e2b1c35814afb22acbddf7ff567d2b05a467e503628ffea62752bc1f3fa2595c",
+    "limine-protocol/limine.h": "bd2fa78d45353725952d7f9bd1fec17e3e19e4721af95f961d4d6b9285a1ffeb",
+    "limine/3RDPARTY.md": "0679ea74956096d343f4fb2330c3b302541aceab18b606c103b09b67f8e9911a",
+    "limine/BOOTX64.EFI": "e486ae7abd7d5b88f98f43cfd6e8f9057ff975ecd667dfb33f1581de36e00982",
+    "limine/LICENSE": "5372ada69c825812b93b9e3f222253be3919bed3489372e797c9a85cd4e37fbc",
+    "limine/limine-bios-cd.bin": "7d6a387859cf702b43ec6fe448d803ef5941ededf780461d2c0f3eac3beb5834",
+    "limine/limine-bios-hdd.h": "1254dc070382b3ec5be374265eb975ee1ac7507d55c6a7345e2ef745ef446054",
+    "limine/limine-bios.sys": "95eed1ce394904e26167c43bb94c2a233de5fc3b26135f865ae6d43e2cdf80d4",
+    "limine/limine-uefi-cd.bin": "7c2206f72ed356c388d63e7c40364611f5972171e935a9954bde339c3494d081",
+    "limine/limine.c": "5f64d1657139227c569930bd584a69fed9544fe2442103f6d7b5a5d40ee91e8a",
+    "linker.ld": "7d054663140f9ebd75dafb32f904bee4859a5327f4b2d13ef57811f246155690",
+    "zsharp_kernel_assets.h": "37a618b738e62c7bb93f4ceff68ec7222aa3db527fd9a12a7ec215cf41c13757",
+    "zsharp_kernel_memory.h": "28313e3a306faf7db867702ac036fe5c453e96b5004605f547301b59bb36b095",
+    "zsharp_kernel_efi.h": "db5af3c3b84ad6540b9b8ad439f1ac420a6cfbaeb463ffbd92f33798c42226ac",
+    "build_efi.py": "67c28fadfa5b99129129ffc28f2296677626f78cbfc52cc3068a935a507f1aee",
+    "zsharp_kernel_runtime.h": "190a900c157b367f841b7b7e9759df2e40325c61bf202f802953d050b762432e"
+  },
+  "bootloader": {
+    "name": "Limine",
+    "version": "12.9.6",
+    "url": "https://github.com/Limine-Bootloader/Limine/releases/download/v12.9.6/limine-binary.tar.xz",
+    "sha256": "939f670e0831cc940453fd3a0ddfb2b324c0b4e3c5d0e741c190aa0d13df0103"
+  },
+  "protocol": {
+    "commit": "877c2d4c50e170575f8b8e7fbf7b8fa89b1dc157",
+    "baseRevision": 3,
+    "headerSHA256": "bd2fa78d45353725952d7f9bd1fec17e3e19e4721af95f961d4d6b9285a1ffeb"
+  }
+}

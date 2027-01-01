@@ -1,0 +1,10 @@
+zsharp = type.settings
+
+Project: "Kernel Common Library":
+PID: "common":
+Version: [1.0.0.0]:
+Authors: ["ZombieOS"]:
+Description: "A transitive source dependency used by mathlib.":
+ZSharp: [1.5.0.0]:
+Dependencies (
+):

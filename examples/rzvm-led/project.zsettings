@@ -1,0 +1,11 @@
+zsharp = type.settings
+Project: "Blink":
+PID: "blink":
+Version: [0.1.0.0]:
+Authors: ["Z#"]:
+Description: "Pi Zero 2 W LED preview":
+ZSharp: [2.0.0.0]:
+
+Dependencies (
+    rzvm:1.0.0.0
+):

@@ -34,7 +34,20 @@ final class EmbeddedRuntime {
 
         try (InputStream checksumInput = open(checksumResource)) {
             if (checksumInput == null) {
+                if (EmbeddedRuntime.class.getResource(resource) != null) {
+                    throw new IOException("missing embedded runtime checksum");
+                }
                 return Optional.empty();
+            }
+            // Validate the artifact before consulting the per-version cache.
+            try (InputStream version = open(RESOURCE_ROOT + platform + "/zsharp.version")) {
+                if (version == null) {
+                    throw new IOException("missing embedded runtime version");
+                }
+                String actual = new String(version.readAllBytes(), StandardCharsets.UTF_8).trim();
+                if (!ZSharp.VERSION.equals(actual)) {
+                    throw new IOException("expected embedded Z# " + ZSharp.VERSION + ", found " + actual);
+                }
             }
 
             String expectedHash = new String(

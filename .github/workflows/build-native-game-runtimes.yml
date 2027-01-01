@@ -159,6 +159,7 @@ jobs:
             "-B", "build-native",
             "-DCMAKE_BUILD_TYPE=Release",
             "-DBUILD_TESTING=OFF",
+            "-DZSHARP_GEN2_PREVIEW=ON",
             "-DZSHARP_BUILD_GAME_RUNTIME=ON"
           )
           if ("${{ matrix.platform }}".StartsWith("windows-")) {
@@ -184,8 +185,10 @@ jobs:
       - name: Verify the game runtime
         shell: pwsh
         run: |
-          & "${{ matrix.runtime }}" --version
-          if ($LASTEXITCODE -ne 0) { throw "ZVM version check failed" }
+          $version = (& "${{ matrix.runtime }}" --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -ne 'Z# 2.0.0.0') {
+            throw "Expected the stable Z# 2.0.0.0 runtime, got '$version'"
+          }
           & "${{ matrix.runtime }}" game-info
           if ($LASTEXITCODE -ne 0) { throw "game runtime is unavailable" }
 
@@ -210,7 +213,7 @@ jobs:
       - name: Bundle language interop helpers and SDKs
         shell: pwsh
         run: |
-          & ./scripts/build-interop-archive.ps1 `
+          & ./commands/build-interop-archive.ps1 `
             -SourceDirectory stage/bin/interop `
             -Archive stage/bin/interop-runtime.zip
 
@@ -224,15 +227,11 @@ jobs:
           }
           $support += "stage/bin/python-runtime.tar.gz"
           $support += "stage/bin/interop-runtime.zip"
-          & ./scripts/stage-native-runtime.ps1 `
+          & ./commands/stage-native-runtime.ps1 `
             -Platform "${{ matrix.platform }}" `
             -Runtime "${{ matrix.runtime }}" `
+            -ResourceRoot "build/runtime-artifact" `
             -Support $support
-          $artifactRoot = "build/runtime-artifact"
-          New-Item -ItemType Directory -Path $artifactRoot -Force | Out-Null
-          Copy-Item -Recurse -Force `
-            "java/src/main/resources/META-INF/zsharp/runtime/${{ matrix.platform }}" `
-            $artifactRoot
 
       - name: Upload native runtime
         uses: actions/upload-artifact@v4

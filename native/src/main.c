@@ -2,29 +2,33 @@
 
 #include "zsharp.h"
 
-#include "bytecode.h"
-#include "cli_fs.h"
-#include "cli_launcher.h"
-#include "compileccpp.h"
-#include "app_icon.h"
-#include "audio_api.h"
-#include "speech_input.h"
-#include "desktop.h"
-#include "desktop_api.h"
-#include "game_runtime.h"
-#include "game_addons.h"
-#include "hub.h"
-#include "package.h"
-#include "project.h"
-#include "provider_loader.h"
-#include "publisher.h"
-#include "registry.h"
-#include "runtime_report.h"
-#include "terminal.h"
-#include "updater.h"
-#include "vm.h"
-#include "window.h"
-#include "zattributes.h"
+#include "language/bytecode.h"
+#include "cli/cli_fs.h"
+#include "cli/cli_launcher.h"
+#include "interop/compileccpp.h"
+#include "desktop/app_icon.h"
+#include "media/audio_api.h"
+#include "media/speech_input.h"
+#include "desktop/desktop.h"
+#include "desktop/desktop_api.h"
+#include "game/game_runtime.h"
+#include "game/game_addons.h"
+#include "desktop/hub.h"
+#include "kernel/kernel_package.h"
+#include "projects/package.h"
+#include "projects/project.h"
+#include "interop/provider_loader.h"
+#include "projects/publisher.h"
+#include "projects/registry.h"
+#include "vm/runtime_report.h"
+#include "cli/terminal.h"
+#include "desktop/updater.h"
+#ifdef ZSHARP_RYPE_BETA
+#include "../rype/bridge.h"
+#endif
+#include "vm/vm.h"
+#include "window/window.h"
+#include "projects/zattributes.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,6 +93,7 @@ static void print_help(void) {
     puts("");
     puts("Usage:");
     puts("  zsharp --version");
+    puts("  zsharp runtime-info");
     puts("  zsharp game-info");
     puts("  zsharp check <file.zsharp|file.zsmod|project.zsettings>");
     puts("  zsharp check-bytecode <file.zbc>");
@@ -96,7 +101,9 @@ static void print_help(void) {
     puts("  zsharp compileccpp <project> \"<source.c>,<source.cpp>,<source.kt>\" [--target SXR]");
     puts("  zsharp pip <install|list|show|freeze|uninstall> [arguments]  (project Python packages)");
     puts("  zsharp package <app|game> <project> <filename> [--target SXR|Android|universal] [--unbytecode]");
-    puts("  zsharp package pack <project> <filename> (source-only dependency)");
+    puts("  zsharp package pack <project> <filename> [--kernel] (source-only dependency)");
+    puts("  zsharp package iso <project> <filename> [--link-object file.o|lib.a]... [--cc compiler] [--host-cc compiler] [--xorriso path] [--wsl]");
+    puts("  zsharp package efi <project> <filename> [--zig path]");
     puts("  zsharp package <mod|dlc> <project> <filename>");
     puts("  zsharp addon <install|inspect> <file.zmod|file.zdlc>");
     puts("  zsharp addon list <game-pid>");
@@ -876,7 +883,10 @@ static int execute_entry(ZSharpProgram *program, const char *root,
                          const ZSharpProviderBinding *providers, size_t count,
                          int argc, char **argv, int first, const PackageLaunch *package,
                          int *exit_code, char *error, size_t error_size) {
-    prepare_audio_for_program(program);
+    /* Console scripts run on the owner thread and can initialize audio at
+     * first use. Avoid starting a hotplug worker for a non-audio command. */
+    if (program->script_type != ZSCRIPT_NORMAL || (package && !package->console))
+        prepare_audio_for_program(program);
     if (package && package->console) {
         int ok = zsharp_vm_run_console(program, root, providers, count, package->console,
                                        error, error_size);
@@ -1901,8 +1911,35 @@ int main(int argc, char **argv) {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
 #endif
+#ifdef ZSHARP_RYPE_BETA
+    ZSharpUpdatePreferences startup = {0};
+    zsharp_rype_initialize(zsharp_update_preferences_load(&startup, NULL, 0) &&
+                           startup.beta_updates);
+#endif
+    if (argc > 2 && !strcmp(argv[1], "package") &&
+        (!strcmp(argv[2], "iso") || !strcmp(argv[2], "efi") ||
+         (argc == 6 && !strcmp(argv[2], "pack") && !strcmp(argv[5], "--kernel"))))
+        return zsharp_kernel_package_command(argc, argv);
+    if (argc > 1) {
+        if (!strcmp(argv[1], "kernel-emit")) return zsharp_kernel_emit_command(argc, argv);
+        if (!strcmp(argv[1], "kernel-settings")) return zsharp_kernel_settings_command(argc, argv);
+        if (!strcmp(argv[1], "kernel-dependencies")) return zsharp_kernel_dependencies_command(argc, argv);
+        if (!strcmp(argv[1], "kernel-pack")) return zsharp_kernel_pack_command(argc, argv);
+    }
     int launched = zsharp_cli_launcher(argc, argv, launch_console_package);
     if (launched >= 0) return launched;
+    if (argc == 2 && !strcmp(argv[1], "runtime-info")) {
+#ifdef ZSHARP_RYPE_BETA
+        puts(zsharp_rype_active()
+            ? "ZVM: C23 + RYPE (experimental integer remainder)"
+            : "ZVM: C23 (RYPE inactive, beta updates off)");
+#elif defined(ZSHARP_RYPE_LOCAL_TRIAL)
+        puts("ZVM: C23 + RYPE (local comparison)");
+#else
+        puts("ZVM: C23");
+#endif
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "cli")) {
         if (argc != 4 || (strcmp(argv[2], "install") && strcmp(argv[2], "uninstall")) ||
             !strrchr(argv[3], '.') || strcmp(strrchr(argv[3], '.'), ".zapp")) {
@@ -2108,7 +2145,7 @@ int main(int argc, char **argv) {
         int include_unbytecoded = 0;
         unsigned build_target = 0;
         if (argc < 5) {
-            fputs("error: use 'zsharp package <app|game|pack|mod|dlc> <project> <filename>'\n", stderr);
+            fputs("error: use 'zsharp package <app|game|pack|mod|dlc|iso|efi> <project> <filename>'\n", stderr);
             return 2;
         }
         for (int index = 5; index < argc; index++) {

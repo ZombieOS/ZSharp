@@ -1,0 +1,14 @@
+publ func Add(var int a, b {
+    return a + b;
+})
+
+publ func Greeting(var string name {
+    return Func("cat", "Hello, ", name, "!");
+})
+
+publ func Divide(var int a, b {
+    if b == 0 {
+        return NILE;
+    }
+    return a / b;
+})

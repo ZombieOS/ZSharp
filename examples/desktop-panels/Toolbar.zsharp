@@ -1,0 +1,30 @@
+zsharp = type.script:window
+
+noticed Window Toolbar[] (
+    import ZSharp.Window.*():
+    import panel_studio.Controls():
+
+    noticed design Design[] (
+        title: "Panel Studio - Toolbar":
+        titleBar: custom: scalable: dead:
+        background: #191B23: height: 44px:
+        alwaysOnTop: alive: noActivate: alive:
+        showInTaskbar: dead: showInAltTab: dead:
+        monitor: 1: edge: top:
+        reserveWorkArea: dead:
+    )
+    noticed text Brand[] (
+        content: "PANEL STUDIO":
+        color: #8DE6CD: fontSize: 13px: width: 140px: height: 22px:
+        anchorX: left: locationX: 18px:
+    )
+    noticed text Counter[] (
+        content: "Count  0": textAlign: center:
+        color: #F5F6FA: fontSize: 16px: width: 200px: height: 24px:
+    )
+    noticed button Add[] (
+        text: "Add one": textColor: #F5F6FA: buttonColor: #323746:
+        width: 96px: height: 30px: anchorX: right: locationX: 12px:
+        Click[left: [Controls:Actions:Add]: right: []:]:
+    )
+)

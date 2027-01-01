@@ -1,0 +1,73 @@
+zsharp = type.script
+
+noticed room Kernel[] (
+ u64 Scratch = 0:
+
+ noticed brain Start[] (
+  Kernel.console.write("Z# TEST KERNEL\nStandalone x86_64 / Z# 1.5.0.0\n"):
+
+  u64 Answer = Function.call(Math:Arithmetic:Add [20, 22]):
+  u8 Wrapped = 255:
+  Wrapped = Wrapped + 1:
+  if[Answer != 42 or Wrapped != 0] (
+   Kernel.console.write("SELFTEST FAIL: arithmetic\n"):
+   feed:
+  ) else()
+
+  usize Address = Kernel.memory.addressOf(Scratch):
+  Kernel.memory.write64(Address, 123456789):
+  if[Kernel.memory.read64(Address) != 123456789] (
+   Kernel.console.write("SELFTEST FAIL: memory\n"):
+   feed:
+  ) else()
+
+  u64 Sum = 0:
+  u8 Index = 0:
+  loop (
+   Index = Index + 1:
+   if[Index == 2] (continue:) else()
+   Sum = Sum + u64(Index):
+   if[Index >= 4] (loop.end:) else()
+  )
+  if[Sum != 8] (
+   Kernel.console.write("SELFTEST FAIL: loop\n"):
+   feed:
+  ) else()
+
+  // COM1's line-status register: reading does not alter the device setup.
+  u8 SerialStatus = Kernel.io.read8(0x3fd):
+  Kernel.serial.write("UART_STATUS="):
+  Kernel.serial.number(u64(SerialStatus)):
+  Kernel.serial.write("\n"):
+
+  usize Count = Kernel.boot.memoryMapCount():
+  Kernel.console.write("Memory-map entries: "):
+  Kernel.console.number(u64(Count)):
+  Kernel.console.write("\n"):
+  if[Count > 0] (
+   Kernel.serial.write("First memory range: base="):
+   Kernel.serial.number(Kernel.boot.memoryMapBase(0)):
+   Kernel.serial.write(" length="):
+   Kernel.serial.number(Kernel.boot.memoryMapLength(0)):
+   Kernel.serial.write(" type="):
+   Kernel.serial.number(Kernel.boot.memoryMapType(0)):
+   Kernel.serial.write("\n"):
+  ) else()
+
+  Kernel.console.write("Framebuffer: "):
+  Kernel.console.number(u64(Kernel.boot.framebufferWidth())):
+  Kernel.console.write(" x "):
+  Kernel.console.number(u64(Kernel.boot.framebufferHeight())):
+  Kernel.console.write(" / pitch "):
+  Kernel.console.number(u64(Kernel.boot.framebufferPitch())):
+  Kernel.console.write("\n"):
+  Kernel.serial.write("HHDM="):
+  Kernel.serial.number(u64(Kernel.boot.directMapOffset())):
+  Kernel.serial.write(" FRAMEBUFFER="):
+  Kernel.serial.number(u64(Kernel.boot.framebufferAddress())):
+  Kernel.serial.write("\n"):
+
+  Kernel.console.write("ZSHARP_KERNEL_SELFTEST_OK\n"):
+  Kernel.cpu.halt():
+ )
+)

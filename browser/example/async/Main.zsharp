@@ -1,0 +1,15 @@
+zsharp = type.script
+
+noticed room Main[] (
+    import ZSharp.Browser():
+    import ZSharp.JavaScript():
+
+    noticed brain Start[] (
+        Browser.greetingForm.submitted: (
+            text Name = Browser.nameField.getInput:
+            Browser.result.content.set: "Waiting...":
+            text Result = await JavaScript.call("getGreeting", [Name]):
+            Browser.result.content.set: Result:
+        ):
+    )
+)

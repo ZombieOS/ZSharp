@@ -12,7 +12,7 @@ cinterop -def native/kotlin/zsharp_interop.def -compiler-option -Inative/include
 
 Build a dynamic library with `-library zsharp_interop` and an entry annotated
 `@CName("zsharp_kotlin_call_v2")`. See
-`tests/native-interop-v2/Fixture.kt` for the complete C entry scaffold. Native
+`tests/interop/native-v2/Fixture.kt` for the complete C entry scaffold. Native
 imports remain `kt:` and the library suffix remains `.zkt.dll`, `.zkt.so` or
 `.zkt.dylib`, depending on the operating system.
 

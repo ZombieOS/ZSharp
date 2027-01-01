@@ -11,6 +11,14 @@ file(COPY "${SOURCE}/" DESTINATION "${DESTINATION}"
     PATTERN "*_test.go" EXCLUDE
     PATTERN "*_test.rb" EXCLUDE)
 get_filename_component(NATIVE_SOURCE "${SOURCE}" DIRECTORY)
+# The installer replaces the entire interop tree on update. Keep the
+# freestanding build helper and boot assets in that same versioned archive.
+if(NOT EXISTS "${NATIVE_SOURCE}/kernel/build_iso.py" OR
+   NOT EXISTS "${NATIVE_SOURCE}/kernel/manifest.json")
+    message(FATAL_ERROR "The kernel build helper or asset manifest is missing")
+endif()
+file(COPY "${NATIVE_SOURCE}/kernel/" DESTINATION "${DESTINATION}/kernel"
+    PATTERN "__pycache__" EXCLUDE PATTERN "*.pyc" EXCLUDE)
 file(MAKE_DIRECTORY "${DESTINATION}/include" "${DESTINATION}/rust" "${DESTINATION}/kotlin")
 foreach(header IN ITEMS zsharp_interop.h zsharp_c.h zsharp_cpp.h zsharp_rust.h zsharp_kotlin.h)
     file(COPY "${NATIVE_SOURCE}/include/${header}" DESTINATION "${DESTINATION}/include")

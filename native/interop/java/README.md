@@ -51,7 +51,7 @@ cached until worker shutdown; restart the ZVM to reload a rebuilt module.
 Standalone validation, from the repository root:
 
 ```powershell
-node tests/interop-managed/run.mjs
+node tests/interop/managed/run.mjs
 ```
 
 That script compiles both SDKs and fixture modules into an isolated build

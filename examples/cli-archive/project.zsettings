@@ -1,0 +1,8 @@
+zsharp = type.settings
+Project: "Stored ZIP example":
+PID: "cli_archive":
+Version: [1.0.0.0]:
+Authors: ["Z#"]:
+Description: "Store files in argument order with a reproducible timestamp.":
+ZSharp: [2.0.0.0]:
+Dependencies ():

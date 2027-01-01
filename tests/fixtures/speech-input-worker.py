@@ -92,8 +92,12 @@ def main():
                 sys.stderr.buffer.write(b"bounded diagnostic output\n" * 200)
                 sys.stderr.buffer.flush()
         elif mode == "unsolicited":
-            respond({"ok": True})
-            respond({"ok": True})
+            # The check is for extra bytes already queued at completion.
+            # Two separate writes can let the reader finish before the extra
+            # frame exists. Send both small frames in one pipe write.
+            payload = json.dumps({"ok": True}).encode("utf-8")
+            sys.stdout.buffer.write((struct.pack("<I", len(payload)) + payload) * 2)
+            sys.stdout.buffer.flush()
         else:
             if mode == "sleep":
                 with open(destination, "w", encoding="utf-8") as output:

@@ -19,6 +19,13 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+        with:
+          # An absent build artifact must never fall back to a checked-in runtime.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /LICENSE
+            /java/
+            !/java/src/main/resources/META-INF/zsharp/runtime/
 
       - name: Set up Java 17 and Maven authentication
         uses: actions/setup-java@v4
@@ -30,12 +37,37 @@ jobs:
           server-username: GITHUB_ACTOR
           server-password: GITHUB_TOKEN
 
-      - name: Assemble all native runtimes
+      - name: Check that the runtime directory is clean
+        run: test ! -e java/src/main/resources/META-INF/zsharp/runtime
+
+      - name: Download native runtimes
         uses: actions/download-artifact@v4
         with:
           pattern: zsharp-runtime-*
-          path: java/src/main/resources/META-INF/zsharp/runtime
-          merge-multiple: true
+          path: ${{ runner.temp }}/native-artifacts
+
+      - name: Verify and assemble the six runtime artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=java/src/main/resources/META-INF/zsharp/runtime
+          for platform in {windows,linux,macos}-{x86_64,aarch64}; do
+            source="$RUNNER_TEMP/native-artifacts/zsharp-runtime-$platform/$platform"
+            destination="$root/$platform"
+            executable=zsharp
+            if [[ $platform == windows-* ]]; then executable=zsharp.exe; fi
+            files=("$executable" python-runtime.tar.gz interop-runtime.zip)
+            if [[ $platform == macos-* ]]; then files+=(libMoltenVK.dylib); fi
+            mkdir -p "$destination"
+            cp "$source/zsharp.version" "$destination/"
+            for file in "${files[@]}"; do
+              test -s "$source/$file"
+              expected=$(tr -d '\r\n' < "$source/$file.sha256")
+              [[ $expected =~ ^[0-9a-f]{64}$ ]]
+              printf '%s  %s\n' "$expected" "$source/$file" | sha256sum --check -
+              cp "$source/$file" "$source/$file.sha256" "$destination/"
+            done
+          done
 
       - name: Verify Java library and bundled runtimes
         working-directory: java

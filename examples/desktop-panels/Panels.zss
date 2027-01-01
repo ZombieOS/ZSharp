@@ -1,0 +1,15 @@
+.Settings Heading { font-family: Segoe UI Semibold; }
+.Settings Add { border: none; border-radius: 8px; }
+.Settings Add:hover { background: #B2F7E3; }
+.Settings Toggle { border: none; border-radius: 8px; }
+.Settings Toggle:hover { background: #484E61; }
+.Settings Hide { border: none; border-radius: 8px; }
+.Settings Hide:hover { background: #484E61; }
+.Toolbar Add { border: none; border-radius: 6px; }
+.Toolbar Add:hover { background: #484E61; }
+.Taskbar Add { border: none; border-radius: 8px; }
+.Taskbar Add:hover { background: #B2F7E3; }
+.Taskbar Preferences { border: none; border-radius: 8px; }
+.Taskbar Preferences:hover { background: #484E61; }
+.Taskbar Quit { border: none; border-radius: 8px; }
+.Taskbar Quit:hover { background: #693948; }

@@ -1,0 +1,35 @@
+zsharp = type.script:window
+
+noticed Window Taskbar[] (
+    import ZSharp.Window.*():
+    import panel_studio.Controls():
+
+    noticed design Design[] (
+        title: "Panel Studio - Taskbar":
+        titleBar: custom: scalable: dead:
+        background: #191B23: width: 480px: height: 56px:
+        alwaysOnTop: alive: noActivate: alive:
+        showInTaskbar: dead: showInAltTab: dead:
+        monitor: 1: edge: bottom: locationY: 12px:
+        reserveWorkArea: dead:
+    )
+    noticed button Preferences[] (
+        text: "Settings": textColor: #F5F6FA: buttonColor: #323746:
+        width: 100px: height: 34px: locationX: -176px:
+        Click[left: [Controls:Actions:ShowSettings]: right: []:]:
+    )
+    noticed text Counter[] (
+        content: "Count  0": textAlign: center:
+        color: #F5F6FA: fontSize: 15px: width: 120px: height: 24px: locationX: -57px:
+    )
+    noticed button Add[] (
+        text: "Add one": textColor: #112822: buttonColor: #8DE6CD:
+        width: 100px: height: 34px: locationX: 61px:
+        Click[left: [Controls:Actions:Add]: right: []:]:
+    )
+    noticed button Quit[] (
+        text: "Quit all": textColor: #F7BEC9: buttonColor: #3C2A36:
+        width: 100px: height: 34px: locationX: 176px:
+        Click[left: [Controls:Actions:Exit]: right: []:]:
+    )
+)

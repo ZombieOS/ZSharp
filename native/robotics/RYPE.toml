@@ -1,0 +1,5 @@
+[RYPE]
+Project = "RzLed"
+Version = "0.1.0"
+Kind = "library"
+Description = "rZVM bounded LED bytecode interpreter"

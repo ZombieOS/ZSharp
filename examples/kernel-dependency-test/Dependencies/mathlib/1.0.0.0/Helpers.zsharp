@@ -1,0 +1,7 @@
+zsharp = type.script
+
+noticed room Math[] (
+ noticed u64 Sum[u64 Left, u64 Right] (
+  feed(Left + Right):
+ )
+)

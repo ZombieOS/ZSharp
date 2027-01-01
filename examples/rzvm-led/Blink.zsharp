@@ -1,0 +1,20 @@
+zsharp = type.script
+
+noticed room Blink[] (
+    import rzvm.GPIO():
+    noticed number Count = 0:
+
+    noticed brain Start[] (
+        loop (
+            rzvm.GPIO.Pins.LED.Write[17, alive]:
+            wait(500ms):
+            rzvm.GPIO.Pins.LED.Write[17, dead]:
+            wait(500ms):
+            number.set:Count = Count + 1:
+            if[Count >= 5] (
+                loop.end:
+            ) else (
+            )
+        )
+    )
+)

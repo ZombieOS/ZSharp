@@ -1,0 +1,22 @@
+zsharp = type.script
+
+noticed room Firmware[] (
+    // The imported signature describes a protocol method, not a linked symbol.
+    silent usize OutputString[usize Console, usize Text] import[efi_output_string]:
+
+    noticed usize Entry[usize Image, usize System] export[efi_main] (
+        // EFI_SYSTEM_TABLE, x86_64. HeaderSize must include the ConOut field.
+        usize Unsupported = 0x8000000000000003:
+        if[System == 0] (feed(Unsupported):) else()
+        if[Kernel.ram.read64(System) != 0x5453595320494249] (feed(Unsupported):) else()
+        if[Kernel.ram.read32(System + 12) < 72] (feed(Unsupported):) else()
+        usize Console = usize(Kernel.ram.read64(System + 64)):
+        if[Console == 0] (feed(Unsupported):) else()
+
+        // EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL.OutputString follows Reset.
+        usize Write = usize(Kernel.ram.read64(Console + 8)):
+        if[Write == 0] (feed(Unsupported):) else()
+        usize Message = Kernel.memory.utf16("Hello from Z# UEFI!\r\n"):
+        feed(Function.invoke(Firmware:OutputString, Write [Console, Message])):
+    )
+)

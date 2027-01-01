@@ -1,0 +1,11 @@
+zsharp = type.script
+
+noticed room Archive[] (
+    import ZSharp.CLI():
+
+    noticed brain Start[] (
+        text() Inputs = CLI.args():
+        FS.storeZip("archive.zip", Inputs):
+        Print(FS.sha256("archive.zip")):
+    )
+)

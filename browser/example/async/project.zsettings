@@ -1,0 +1,9 @@
+zsharp = type.settings
+
+Project: "Async greeting":
+PID: "async_greeting":
+Version: [1.0.0.0]:
+Authors: ["ZombieOS"]:
+Description: "Call a page function and wait for its result from Z#.":
+ZSharp: [2.0.0.0]:
+Dependencies ():

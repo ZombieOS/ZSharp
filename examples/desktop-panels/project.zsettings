@@ -1,0 +1,17 @@
+zsharp = type.settings
+
+Project: "Panel Studio":
+PID: "panel_studio":
+Version: [1.0.0.0]:
+Authors: ["Z# examples"]:
+Description: "A settings window, toolbar and taskbar sharing one counter.":
+ZSharp: [2.0.0.0]:
+
+Dependencies (
+    zsharpwindow:1.0.0.0
+):
+
+Window (
+    Startup: "Settings.zsharp":
+    AlsoOpen: ["Toolbar.zsharp", "Taskbar.zsharp"]:
+):

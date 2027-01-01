@@ -1,5 +1,43 @@
 # Changelog
 
+## 2.0.0.0 - 2027-01-01
+
+### Generation 2
+
+- Build with C23 by default. The packager reuses unchanged scripts and
+  eligible functions in `.ztemp`. The first build fills the cache.
+- Build [named command-line tools](examples/cli/) with arguments, file
+  operations, exit codes and child processes. Use `zsharp pip` to record
+  Python dependencies in a project.
+- Catch errors with `try`, `catch` and `finally`. Crash reports include
+  source locations when available.
+- Build [native web applications](docs/NATIVE_WEB.md) with HTTP routes,
+  environment variables, sessions, structured logging and JSON. Use
+  [SQLite transactions and cryptography](docs/NATIVE_DATA.md) from Z#.
+- Create multiple native windows with shared state and custom title bars.
+  Windows apps can position panels per monitor and limit redraws to
+  changed areas.
+- Attach scripts and attributes to game objects, respond to scene changes,
+  host multiplayer games with `--headless`, and package
+  [mods and DLC](docs/GAME_ADDONS.md).
+- Package games for multiple devices. See the
+  [Android and standalone VR player guide](docs/ANDROID_PORT.md) for
+  device support and testing limits.
+- Build [bootable x86_64 kernels](docs/KERNEL.md), call
+  [RYPE functions](examples/rype/README.md), and try the
+  [Raspberry Pi LED preview](native/robotics/README.md).
+
+### bZVM
+
+- Call page functions with `await JavaScript.call("getGreeting", ["Alex"])`.
+  Both immediate values and Promises work. Page authors can limit the
+  callable functions with `data-javascript`. See the
+  [working example](browser/example/async/).
+- Check browser element reads and writes with the desktop compiler.
+- Parse and serialize dynamic JSON, including nulls and nested arrays.
+- Opt into same-origin credentials and redirects for HTTP requests and
+  transfer binary bodies using hexadecimal encoding.
+
 ## 1.5.0.0 - 2026-12-01
 
 - Add nested objects and typed `text()` and `number()` arrays to JSON schemas

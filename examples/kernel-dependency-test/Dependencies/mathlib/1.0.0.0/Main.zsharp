@@ -1,0 +1,13 @@
+zsharp = type.script
+
+noticed room Arithmetic[] (
+ noticed u64 Add[u64 Left, u64 Right] (
+  u64 Sum = Function.call(Helpers:Math:Sum [Left, Right]):
+  feed(Function.call(common.Main:Numbers:Identity [Sum])):
+ )
+
+ // Libraries have no automatic entry. The root Kernel.zkern controls startup.
+ noticed brain Start[] (
+  Kernel.serial.write("UNEXPECTED_LIBRARY_START\n"):
+ )
+)

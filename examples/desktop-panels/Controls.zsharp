@@ -1,0 +1,39 @@
+zsharp = type.script
+
+noticed room Actions[] (
+    import ZSharp.Window():
+    import ZSharp.Application():
+    import panel_studio.Settings():
+    import panel_studio.Taskbar():
+    import panel_studio.Toolbar():
+
+    silent number Count = 0:
+
+    noticed brain Start[] (
+        Settings.Display.content.set: ("Display " + Window.monitor("Settings") + " of " + Window.monitorCount() + "   /   " + Window.dpi("Settings") + " DPI"):
+    )
+
+    noticed brain Add[] (
+        Count = Count + 1:
+        text Label = "Count  " + Count:
+        if[Window.isOpen("Settings")] ( Settings.Counter.content.set: Label: ) else ()
+        if[Window.isOpen("Toolbar")] ( Toolbar.Counter.content.set: Label: ) else ()
+        if[Window.isOpen("Taskbar")] ( Taskbar.Counter.content.set: Label: ) else ()
+    )
+
+    noticed brain ToggleToolbar[] (
+        if[Window.isOpen("Toolbar")] (
+            if[Window.isVisible("Toolbar")] ( Window.hide("Toolbar"): )
+            else ( Window.show("Toolbar"): )
+        ) else ()
+    )
+
+    noticed brain HideSettings[] ( Window.hide(): )
+    noticed brain ShowSettings[] (
+        if[Window.isOpen("Settings")] (
+            Window.show("Settings"):
+            Function.call(Controls:Actions:Start):
+        ) else ()
+    )
+    noticed brain Exit[] ( Application.Quit("regular"): )
+)

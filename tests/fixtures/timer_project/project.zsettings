@@ -1,0 +1,13 @@
+zsharp = type.settings
+Project: "Window timers":
+PID: "timer_test":
+Version: [1.0.0.0]:
+Authors: ["Z# tests"]:
+Description: "Window group timers":
+ZSharp: [2.0.0.0]:
+Dependencies (
+    zsharpwindow:1.0.0.0
+):
+Window (
+    Startup: "Main.zsharp":
+):

@@ -1,0 +1,7 @@
+zsharp = type.script
+
+noticed room Arithmetic[] (
+ noticed u64 Add[u64 Left, u64 Right] (
+  feed(Left + Right):
+ )
+)

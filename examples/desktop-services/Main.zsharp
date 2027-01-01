@@ -1,0 +1,65 @@
+zsharp = type.script:window
+
+noticed Window Main[] (
+    import ZSharp.Window.*():
+    import desktop_services.Controls():
+
+    noticed design Design[] (
+        title: "Pulse":
+        titleBar: custom: scalable: dead:
+        width: 704px: height: 116px: background: #171E2D:
+        alwaysOnTop: alive: noActivate: alive:
+        monitor: 1: edge: top:
+        reserveWorkArea: dead:
+    )
+
+    noticed text Heading[] (
+        content: "PULSE": fontSize: 15px: textAlign: left: color: #64E4C3:
+        width: 78px: height: 24px: locationX: -293px: locationY: 34px:
+    )
+    noticed text Stats[] (
+        content: "Reading system counters": fontSize: 15px: textAlign: left: color: #F0F4FF:
+        width: 566px: height: 24px: locationX: 49px: locationY: 34px:
+    )
+
+    noticed button Wifi[] (
+        text: "Wi-Fi": textColor: #E4EDFF: buttonColor: #2A364D:
+        width: 80px: height: 32px: locationX: -292px:
+        Click[left: [Controls:Menus:Networks]: right: []:]:
+    )
+    noticed button Bluetooth[] (
+        text: "Bluetooth": textColor: #E4EDFF: buttonColor: #2A364D:
+        width: 108px: height: 32px: locationX: -190px:
+        Click[left: [Controls:Menus:Devices]: right: []:]:
+    )
+    noticed button Tray[] (
+        text: "Tray": textColor: #E4EDFF: buttonColor: #2A364D:
+        width: 76px: height: 32px: locationX: -90px:
+        Click[left: [Controls:Menus:Overflow]: right: []:]:
+    )
+    noticed button Keyboard[] (
+        text: "Keyboard": textColor: #E4EDFF: buttonColor: #2A364D:
+        width: 132px: height: 32px: locationX: 22px:
+        Click[left: [Controls:Menus:Layouts]: right: []:]:
+    )
+    noticed button Speed[] (
+        text: "1 s": textColor: #E4EDFF: buttonColor: #2A364D:
+        width: 70px: height: 32px: locationX: 131px:
+        Click[left: [Controls:Actions:ChangeSpeed]: right: []:]:
+    )
+    noticed button Toggle[] (
+        text: "Pause": textColor: #112926: buttonColor: #64E4C3:
+        width: 88px: height: 32px: locationX: 218px:
+        Click[left: [Controls:Actions:Toggle]: right: []:]:
+    )
+    noticed button Quit[] (
+        text: "Quit": textColor: #FFD6DB: buttonColor: #443041:
+        width: 62px: height: 32px: locationX: 301px:
+        Click[left: [Controls:Actions:Exit]: right: []:]:
+    )
+
+    noticed text Hint[] (
+        content: "Select the interval to change refresh speed.": fontSize: 13px: textAlign: left: color: #A5B7D4:
+        width: 664px: height: 22px: locationY: -34px:
+    )
+)

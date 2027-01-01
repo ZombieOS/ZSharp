@@ -1,11 +1,11 @@
 /* Experimental browser VM: executes canonical parser bytecode, not generated JS. */
-#include "parser.h"
-#include "web_ops.h"
-#include "settings.h"
+#include "language/parser.h"
+#include "web/web_ops.h"
+#include "projects/settings.h"
 #include "zsharp.h"
-#include "decimal.h"
+#include "language/decimal.h"
 #include "quickjs.h"
-#include "time_api.h"
+#include "language/time_api.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +19,8 @@ __attribute__((import_module("bzvm"), import_name("write")))
 extern int host_write(const char *, const char *);
 __attribute__((import_module("bzvm"), import_name("network")))
 extern int host_network(const char *,const char *,char *,int);
+__attribute__((import_module("bzvm"), import_name("javascript")))
+extern int host_javascript(unsigned, const char *, const char *, int);
 __attribute__((import_module("bzvm"), import_name("bind")))
 extern int host_bind(const char *, const char *);
 __attribute__((import_module("bzvm"), import_name("raw")))
@@ -70,6 +72,8 @@ typedef struct Frame {
 typedef struct Task {
     unsigned id; double delay; Frame *head, *tail; struct Task *next;
     Value returned; int has_return;
+    const char *js_name; /* Borrowed from the instruction until settlement. */
+    char *js_arguments;
     int initializing_text;
     size_t initializer_module, initializer_room;
 } Task;
@@ -182,7 +186,7 @@ static int safe_asset_path(const char *path) {
         }
     }
 }
-#include "json_text.inc"
+#include "language/json_text.inc"
 
 static int json_object_text(const char *source) {
     source = json_skip_space(source);
@@ -376,13 +380,23 @@ static int browser_json_value(const char **cursor, const ZSharpJsonField *rule,
     }
 }
 
+static int decode_json(const char *source, size_t length, const ZSharpJsonField *rule,
+                       int flexible, Value *out) {
+    JsonBudget budget = {JSON_MAX_VALUES, JSON_MAX_KEY_WORK, JSON_MAX_SIZE};
+    const char *cursor = json_skip_space(source);
+    if (length <= JSON_MAX_SIZE && !memchr(source, 0, length) &&
+        json_valid_utf8(source, length) &&
+        browser_json_value(&cursor, rule, flexible, 0, &budget, out) &&
+        json_skip_space(cursor) == source + length) return 1;
+    drop(out);
+    return 0;
+}
+
 static int parse_schema_json(const ZSharpRoom *room, const char *schema_name,
                             const char *source, size_t length, Value *out) {
     ZSharpJsonField root = {.type = ZVALUE_OBJECT};
-    JsonBudget budget = {JSON_MAX_VALUES, JSON_MAX_KEY_WORK, JSON_MAX_SIZE};
     int flexible = *schema_name == '?';
     int typed = *schema_name != '\0';
-    const char *cursor = json_skip_space(source);
     size_t index;
     for (index = 0; index < room->import_count; index++)
         if (!strcmp(room->imports[index].path, "ZSharp.JSON")) break;
@@ -398,11 +412,7 @@ static int parse_schema_json(const ZSharpRoom *room, const char *schema_name,
         root.fields = schema->fields;
         root.field_count = schema->field_count;
     }
-    if (length <= JSON_MAX_SIZE && !memchr(source, 0, length) &&
-        json_valid_utf8(source, length) &&
-        browser_json_value(&cursor, typed ? &root : NULL, flexible, 0, &budget, out) &&
-        json_skip_space(cursor) == source + length) return 1;
-    drop(out);
+    if (decode_json(source, length, typed ? &root : NULL, flexible, out)) return 1;
     return fail(typed ? "JSON data does not match schema" :
                         "invalid JSON or JSON exceeds the supported limits");
 }
@@ -437,6 +447,27 @@ static int stringify_json(const Value *v, JsonOutput *output, unsigned depth) {
     if (v->type == ZVALUE_TEXT) return v->text && json_output_string(output, v->text);
     if (v->type == ZVALUE_NUMBER) return v->text && json_output_add(output, v->text, strlen(v->text));
     return 0;
+}
+
+enum { JS_TRANSFER_LIMIT = 1024 * 1024 };
+
+/* Keep only a JSON snapshot until all calling frames have been suspended.
+   No WASM pointer may be retained by page code across the asynchronous call. */
+static int prepare_javascript(Task *task, const ZSharpInstruction *in, Value *args) {
+    JsonOutput output = {0};
+    int ok = json_output_add(&output, "[", 1);
+    for (size_t i = 0; ok && i < in->argument_count; ++i) {
+        ok = (!i || json_output_add(&output, ",", 1)) &&
+             stringify_json(&args[i], &output, 0) && output.length < JS_TRANSFER_LIMIT;
+    }
+    if (!ok || !json_output_add(&output, "]", 1)) {
+        free(output.text);
+        snprintf(failure, sizeof(failure), "JavaScript.call(%s) requires JSON-compatible arguments within 1 MiB", in->operand);
+        return 0;
+    }
+    task->js_name = in->operand;
+    task->js_arguments = output.text;
+    return 1;
 }
 
 static int load_json(ZSharpRoom *room,const char *schema_name,const char *path,Value *out) {
@@ -927,6 +958,19 @@ static int execute_frame(ZSharpRoom *room, ZSharpFunction *function, Frame *save
             else snprintf(target,sizeof(target),"@%s:%s:%s",module->source_name,in->call_room,in->call_function);
             if(!host_bind(in->operand,target))ok=fail("browser event binding failed");break;
         }
+        case ZOP_BROWSER_AWAIT_JS: {
+            size_t count = in->argument_count;
+            if (count > ZSHARP_BROWSER_JS_ARGUMENT_LIMIT || sp < count ||
+                !zsharp_browser_js_valid_name(in->operand) || !zsharp_room_imports_javascript(room)) {
+                ok = fail("invalid JavaScript.call or missing import ZSharp.JavaScript()");
+                break;
+            }
+            if (!prepare_javascript(active, in, stack + sp - count)) { ok = 0; break; }
+            while (count--) drop(&stack[--sp]);
+            waiting_return = !in->index_operand;
+            ok = 2;
+            break;
+        }
         case ZOP_BROWSER_JS: case ZOP_BROWSER_CSS:
             if(!host_raw(in->op==ZOP_BROWSER_JS ? 1:2,in->operand))ok=fail("embedded browser block failed");break;
         case ZOP_CALL_QUALIFIED: case ZOP_CALL_QUALIFIED_VALUE: case ZOP_CALL_LOCAL: {
@@ -1046,11 +1090,19 @@ static int finish_task(Task *task,int result) {
     if(result==2){size_t count=0;Frame *frame;
         for(frame=task->head;frame;frame=frame->next)count++;
         if(count>64)result=fail("browser suspended call depth exceeded");}
+    if (result == 2 && task->js_name) {
+        int started = host_javascript(task->id, task->js_name, task->js_arguments,
+                                      task->head->waiting_return);
+        free(task->js_arguments);
+        task->js_arguments = NULL;
+        if (started) return 1;
+        result = fail("could not start JavaScript.call");
+    }
     if(result==2 && host_schedule(task->id,task->delay))return 1;
     if(result==2)result=fail("could not schedule browser wait");
     {Task **link=&tasks;while(*link && *link!=task)link=&(*link)->next;
         if(*link)*link=task->next;}
-    host_input_session(task->id,0);free_frames(task->head);drop(&task->returned);free(task);return result;
+    host_input_session(task->id,0);free(task->js_arguments);free_frames(task->head);drop(&task->returned);free(task);return result;
 }
 static Task *new_task(void) {
     Task *task,*other;size_t count=0;
@@ -1095,10 +1147,14 @@ static int continue_text_startup(Task *task, int result) {
     return !completed || start_entry_programs();
 }
 
-__attribute__((visibility("default"))) int bzvm_resume(unsigned id) {
-    Task *task;int result=1;
-    for(task=tasks;task && task->id!=id;task=task->next){}
-    if(!task)return fail("browser task no longer exists");
+static Task *find_task(unsigned id) {
+    for (Task *task = tasks; task; task = task->next)
+        if (task->id == id) return task;
+    return NULL;
+}
+
+static int resume_task(Task *task) {
+    int result=1;
     active=task;budget=100000;failure[0]=0;
     while(task->head && result==1){
         Frame *frame=task->head,*remaining=frame->next,*tail=task->tail;
@@ -1110,8 +1166,50 @@ __attribute__((visibility("default"))) int bzvm_resume(unsigned id) {
     if (task->initializing_text) return continue_text_startup(task, result);
     return finish_task(task,result);
 }
+__attribute__((visibility("default"))) int bzvm_initializing(void) {
+    for (Task *task = tasks; task; task = task->next)
+        if (task->initializing_text) return 1;
+    return 0;
+}
+__attribute__((visibility("default"))) int bzvm_resume(unsigned id) {
+    Task *task = find_task(id);
+    if (!task) return fail("browser task no longer exists");
+    if (task->js_name) return fail("browser task is awaiting JavaScript");
+    return resume_task(task);
+}
+
+__attribute__((visibility("default"))) int bzvm_js_settle(unsigned id, int success, const char *payload) {
+    Task *task = find_task(id);
+    if (!task || !task->js_name || !task->head) return fail("no matching JavaScript call");
+    const char *name = task->js_name;
+    task->js_name = NULL;
+    if (!success || !payload) {
+        snprintf(failure, sizeof(failure), "JavaScript.call(%s): %s", name, payload ? payload : "result transport failed");
+        return finish_task(task, 0);
+    }
+    if (task->head->waiting_return) {
+        size_t size = strlen(payload);
+        Value result = {0};
+        if (size > JS_TRANSFER_LIMIT || !decode_json(payload, size, NULL, 0, &result)) {
+            snprintf(failure, sizeof(failure), "JavaScript.call(%s): invalid or oversized JSON result", name);
+            return finish_task(task, 0);
+        }
+        if (result.array) {
+            int type = result.array->count ? result.array->items[0].type : ZVALUE_TEXT;
+            size_t i = 0;
+            while (i < result.array->count && result.array->items[i].type == type) ++i;
+            if (i == result.array->count && (type == ZVALUE_TEXT || type == ZVALUE_NUMBER))
+                result.type = type == ZVALUE_TEXT ? ZVALUE_TEXT_ARRAY : ZVALUE_NUMBER_ARRAY;
+        }
+        drop(&task->returned);
+        task->returned = result;
+        task->has_return = 1;
+    }
+    return resume_task(task);
+}
+
 __attribute__((visibility("default"))) void bzvm_cancel(void) {
-    while(tasks){Task *next=tasks->next;host_input_session(tasks->id,0);free_frames(tasks->head);drop(&tasks->returned);free(tasks);tasks=next;}
+    while(tasks){Task *next=tasks->next;host_input_session(tasks->id,0);free(tasks->js_arguments);free_frames(tasks->head);drop(&tasks->returned);free(tasks);tasks=next;}
     active=NULL;
 }
 __attribute__((visibility("default"))) const char *bzvm_error(void){return failure;}
@@ -1162,6 +1260,15 @@ __attribute__((visibility("default"))) int bzvm_load(const char *source,const ch
             }
             for(i=0;i<modules[module_count].rooms[r].import_count;i++) {
                 const char *import = modules[module_count].rooms[r].imports[i].path;
+                if (!strcmp(import, "ZSharp.JavaScript") &&
+                    (ZSHARP_VERSION_MAJOR < 2 || (has_settings && settings.zsharp_version[0] < 2))) {
+                    zsharp_program_free(&modules[module_count]);
+                    return fail("ZSharp.JavaScript requires Generation 2 and ZSharp: [2.0.0.0]: or newer");
+                }
+                if (!strncmp(import, "ryp:", 4)) {
+                    zsharp_program_free(&modules[module_count]);
+                    return fail("RYPE requires a native desktop ZVM");
+                }
                 if (!strcmp(import, "ZSharp.Mod")) {
                     zsharp_program_free(&modules[module_count]);
                     return fail("Mods require a native ZVM");
@@ -1181,7 +1288,15 @@ __attribute__((visibility("default"))) int bzvm_load(const char *source,const ch
             }
             for(f=0;f<modules[module_count].rooms[r].function_count;f++)
                 for(i=0;i<modules[module_count].rooms[r].functions[f].instruction_count;i++) {
-                    ZSharpOpCode op=modules[module_count].rooms[r].functions[f].instructions[i].op;
+                    const ZSharpInstruction *instruction = &modules[module_count].rooms[r].functions[f].instructions[i];
+                    ZSharpOpCode op=instruction->op;
+                    if (instruction->operand &&
+                        (((op == ZOP_CALL_QUALIFIED || op == ZOP_CALL_QUALIFIED_VALUE) &&
+                          !strcmp(instruction->operand, "@ryp")) ||
+                         (op == ZOP_PUSH_FUNCTION && !strncmp(instruction->operand, "ryp:", 4)))) {
+                        zsharp_program_free(&modules[module_count]);
+                        return fail("RYPE requires a native desktop ZVM");
+                    }
                     if (op == ZOP_MOD_RUN || op == ZOP_MOD_FEED ||
                         op == ZOP_MOD_FEED_GROUPED) {
                         zsharp_program_free(&modules[module_count]);

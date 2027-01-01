@@ -7,3 +7,7 @@ project.zsettings linguist-language=JavaScript
 *.zobject linguist-language=JavaScript
 *.zaudio linguist-language=JavaScript
 *.zss linguist-language=CSS
+*.ryp linguist-language=Rust
+commands/*.sh text eol=lf
+# The freestanding SDK manifest pins exact asset bytes, including text.
+native/kernel/** -text
