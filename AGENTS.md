@@ -21,6 +21,16 @@ Keep repository PowerShell and shell scripts in [commands](commands/). [Developm
 
 Configure with `cmake -S . -B build`, build with `cmake --build build`, and test with `ctest --test-dir build --output-on-failure`. For a multi-config generator, pass the chosen configuration to the build with `--config` and to CTest with `-C`. Use a fresh build directory if an existing CMake cache records an older workspace path.
 
+## Commit credits
+
+Include these three trailers exactly once on every commit Codex creates in this repository, including fixes, documentation, merges and releases. Keep the primary author and any additional credits. Verify the trailers with `git log -1 --format=%B` before pushing.
+
+```text
+Co-authored-by: Codex <noreply@openai.com>
+Co-authored-by: SirGoofington <SirGoofington@users.noreply.github.com>
+Co-authored-by: ruby-kt-kotlin <ruby-kt-kotlin@users.noreply.github.com>
+```
+
 ## Publishing
 
 - Wait until the user says it is time to release the version. The user will provide the publishing steps.
