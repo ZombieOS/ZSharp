@@ -408,8 +408,25 @@ add_dependencies(zsharp zsharp_interop_helpers)
 
 if(MSVC)
     get_filename_component(ZSHARP_MSVC_TOOL_DIRECTORY "${CMAKE_LINKER}" DIRECTORY)
+    # ClangCL can select lld-link outside the MSVC bin directory. Visual
+    # Studio generators know their installation even without a developer
+    # shell. Prefer a native host binary, then a compatible x64/x86 tool.
+    set(zsharp_dumpbin_hints "${ZSHARP_MSVC_TOOL_DIRECTORY}")
+    if(CMAKE_GENERATOR_INSTANCE)
+        string(REGEX REPLACE ",.*$" "" zsharp_vs_root "${CMAKE_GENERATOR_INSTANCE}")
+        file(GLOB zsharp_msvc_dirs LIST_DIRECTORIES true
+             "${zsharp_vs_root}/VC/Tools/MSVC/*")
+        list(SORT zsharp_msvc_dirs COMPARE NATURAL ORDER DESCENDING)
+        foreach(toolset IN LISTS zsharp_msvc_dirs)
+            if(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+                list(APPEND zsharp_dumpbin_hints "${toolset}/bin/Hostarm64/arm64")
+            endif()
+            list(APPEND zsharp_dumpbin_hints "${toolset}/bin/Hostx64/x64"
+                 "${toolset}/bin/Hostx86/x86")
+        endforeach()
+    endif()
     find_program(ZSHARP_DUMPBIN_EXECUTABLE NAMES dumpbin
-        HINTS "${ZSHARP_MSVC_TOOL_DIRECTORY}" REQUIRED)
+        HINTS ${zsharp_dumpbin_hints} REQUIRED)
     # Also runs in release CI, where BUILD_TESTING is off. A developer machine
     # already has the redistributable and cannot otherwise expose this omission.
     add_custom_command(TARGET zsharp POST_BUILD

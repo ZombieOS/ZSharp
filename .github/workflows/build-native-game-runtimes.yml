@@ -8,6 +8,8 @@ on:
       - "main"
     paths:
       - "native/include/zsharp.h"
+      - "CMakeLists.txt"
+      - ".github/workflows/build-native-game-runtimes.yml"
     tags:
       - "v*"
 
